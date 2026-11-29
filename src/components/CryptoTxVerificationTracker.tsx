@@ -15,6 +15,7 @@ import {
   getCryptoVerificationProgress,
   validateCryptoTxHash,
 } from '../utils/cryptoPayments';
+import { CryptoWalletQrPanel } from './CryptoWalletQrPanel';
 
 type CryptoTxVerificationTrackerProps = {
   order: AdminOrderDetailRecord;
@@ -192,6 +193,20 @@ export function CryptoTxVerificationTracker({
           )}
         </div>
       </div>
+
+      {progress.canSubmitTxHash &&
+        (progress.stage === 'awaiting_tx_hash' || progress.stage === 'rejected') &&
+        order.cryptoAddress && (
+          <CryptoWalletQrPanel
+            address={order.cryptoAddress}
+            coin={order.cryptoCoin || 'Tether USDT'}
+            symbol={order.cryptoSymbol || 'USDT'}
+            network={order.cryptoNetwork || 'TRC20'}
+            amountUsdt={order.cryptoTotalUsdt ? Number(order.cryptoTotalUsdt) : undefined}
+            compact
+            defaultMode="qr"
+          />
+        )}
 
       {showSubmitForm && (
         <form className="crypto-tx-submit-form" onSubmit={handleSubmit}>

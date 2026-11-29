@@ -150,7 +150,7 @@ export function ShopDirectoryPage<T extends ShopProductLike>({
       <nav className="breadcrumb" aria-label="Breadcrumb">
         <button type="button" onClick={onNavigateHome}>Marketplace Home</button>
         <span aria-hidden="true">/</span>
-        <strong>Vendor Shops &amp; Favorite Storefronts</strong>
+        <strong>View Shops &amp; Favorite Storefronts</strong>
       </nav>
 
       <section className="page-banner shop-directory-banner">
@@ -159,7 +159,7 @@ export function ShopDirectoryPage<T extends ShopProductLike>({
             <span className="page-banner-icon"><Store size={24} /></span>
             <div>
               <span className="eyebrow">MARKETPLACE STOREFRONTS · CURATED SELLERS</span>
-              <h1>Vendor Shops &amp; Favorites</h1>
+              <h1>View Shops &amp; Favorites</h1>
               <p>
                 Discover independent sellers, look for the blue verified tick on KYC-verified shops, and follow your favorite storefronts.
               </p>
@@ -463,11 +463,11 @@ export function ShopStorefrontPage<T extends ShopProductLike>({
     return (
       <main className="ydh-container">
         <button type="button" className="back-link" onClick={onBackToShops}>
-          <ArrowLeft size={16} /> Back to Vendor Shops
+          <ArrowLeft size={16} /> Back to View Shops
         </button>
         <div className="panel centered">
           <Store size={38} />
-          <h2>Vendor shop not found</h2>
+          <h2>Shop not found</h2>
           <p>This storefront may have been deactivated or is no longer available.</p>
           <button type="button" className="primary-btn" onClick={onBackToShops}>
             Browse all shops
@@ -482,7 +482,7 @@ export function ShopStorefrontPage<T extends ShopProductLike>({
       <nav className="breadcrumb" aria-label="Breadcrumb">
         <button type="button" onClick={onNavigateHome}>Marketplace Home</button>
         <span aria-hidden="true">/</span>
-        <button type="button" onClick={onBackToShops}>Vendor Shops</button>
+        <button type="button" onClick={onBackToShops}>View Shops</button>
         <span aria-hidden="true">/</span>
         <strong>{shop.shopName}</strong>
       </nav>

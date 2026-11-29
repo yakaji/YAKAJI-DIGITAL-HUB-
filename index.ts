@@ -50,6 +50,19 @@ import {
   type CryptoSettings,
   type CryptoWalletConfig,
 } from './src/utils/cryptoPayments';
+import {
+  classifyPaymentMethod,
+  isEmailActivityEnabled,
+  normalizeEmailActivitySettings,
+  type EmailActivitySettings,
+} from './src/utils/cryptoQrAndEmail';
+import {
+  buildChatConversationPreview,
+  normalizeChatAttachments,
+  validateChatMediaUpload,
+  validateChatMessageInput,
+  type ChatAttachment,
+} from './src/utils/notificationAndChat';
 
 const ADMIN_EMAILS = ['salimaminu103@gmail.com'];
 const ADMIN_OWNER_ID = 'owner-salimaminu103';
@@ -356,9 +369,30 @@ async function recordEmailLog(entry: {
   }
 }
 
+async function getEmailActivitySettings(): Promise<EmailActivitySettings> {
+  const [saved] = await db.get<Record<string, unknown>>('settings', ['email_activities']);
+  return normalizeEmailActivitySettings(saved);
+}
+
 async function sendEmail(to: string, subject: string, html: string, context: EmailContext = {}): Promise<EmailSendResult> {
   const role: EmailRole = context.role || 'other';
   const recipient = String(to || '').trim();
+  const activitySettings = await getEmailActivitySettings();
+  if (!isEmailActivityEnabled(activitySettings, context.trigger)) {
+    const reason = `Email trigger (${context.trigger || 'system'}) is currently paused in Admin SendGrid activity controls.`;
+    await recordEmailLog({
+      role,
+      recipient,
+      recipientName: context.recipientName,
+      subject,
+      orderId: context.orderId,
+      orderNumber: context.orderNumber,
+      status: 'skipped',
+      reason,
+      trigger: context.trigger
+    });
+    return { sent: false, status: 'skipped', role, recipient, reason };
+  }
   if (!recipient || !isValidEmail(recipient)) {
     const reason = recipient ? 'Recipient email address format is invalid.' : 'Recipient email address is missing.';
     await recordEmailLog({
@@ -549,6 +583,40 @@ async function notifyNewOrder(order: OrderRecord) {
       trigger: 'new_order'
     }));
   }
+  if (customerEmail) {
+    const methodType = classifyPaymentMethod(order.paymentMethod);
+    const paymentInstructionHtml =
+      methodType === 'crypto' && (order as Record<string, unknown>).cryptoAddress
+        ? `<div style="margin:14px 0;padding:12px 16px;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:10px;font-size:13px;">
+            <b>USDT / Cryptocurrency Payment Details</b><br/>
+            Send exact amount: <b>${htmlSafe(formatUsdt(Number((order as Record<string, unknown>).cryptoTotalUsdt || 0)))}</b> (${htmlSafe(String((order as Record<string, unknown>).cryptoSymbol || 'USDT'))} · ${htmlSafe(String((order as Record<string, unknown>).cryptoNetwork || 'TRC20'))})<br/>
+            Wallet address: <code style="word-break:break-all;">${htmlSafe(String((order as Record<string, unknown>).cryptoAddress || ''))}</code>
+          </div>`
+        : methodType === 'bank'
+          ? `<div style="margin:14px 0;padding:12px 16px;background:#fff7ed;border:1px solid #fed7aa;border-radius:10px;font-size:13px;">
+              <b>Manual Bank Transfer Instructions</b><br/>
+              Amount due: <b>${money(order.total)}</b><br/>
+              Account name: <b>Yakaji Digital Hub</b> · Account number: <b>3005758913</b> · Bank: <b>Moniepoint MFB</b>
+            </div>`
+          : '';
+    const customerOrderHtml = emailShell(
+      'YAKAJI DIGITAL HUB · ORDER RECEIVED',
+      `Order ${String(order.orderNumber || '')} placed`,
+      `Total ${money(order.total)} · ${String(order.paymentMethod || '')}`,
+      `<p>Hello <b>${htmlSafe(order.customerName || 'Customer')}</b>,</p>
+       <p>Thank you for placing order <b>${htmlSafe(order.orderNumber)}</b> on <b>Yakaji Digital Hub</b>.</p>
+       ${paymentInstructionHtml}
+       <h3 style="margin:16px 0 8px;">Ordered items</h3><ul>${lines}</ul>
+       <p style="font-size:12px;color:#64748b;">Payment status: <b>Pending Payment</b>. You will receive another confirmation email as soon as your payment is verified.</p>`
+    );
+    tasks.push(sendEmail(customerEmail, `Order ${order.orderNumber} received — Yakaji Digital Hub`, customerOrderHtml, {
+      role: 'customer',
+      orderId: order.id,
+      orderNumber: String(order.orderNumber || ''),
+      recipientName: String(order.customerName || 'Customer'),
+      trigger: 'new_order'
+    }));
+  }
   await Promise.all(tasks);
 }
 
@@ -565,6 +633,9 @@ async function notifyUser(
   const id = safeId();
   await db.tx.add('user_notifications', [{ id, userId, title: title.slice(0, 120), message: message.slice(0, 500), kind, link, ...(extraFields || {}), read: false, pushStatus: 'pending', createdAt }]);
   try {
+    await notifySupportSubscribers('user_notifications', userId, { id, title: title.slice(0, 120), message: message.slice(0, 220), kind, link, createdAt });
+  } catch { /* websocket push is best-effort */ }
+  try {
     const delivery = await notifications.send({
       userIds: [userId],
       notification: { title: title.slice(0, 120), body: message.slice(0, 180), url: link || '/' },
@@ -578,6 +649,22 @@ async function notifyUser(
     console.error('Push notification delivery failed:', e);
     await db.tx.update('user_notifications', [{ id, record: { pushStatus: 'failed', pushError: 'Push delivery unavailable' } }], { patch: true });
     return { stored: true, pushSent: 0, pushFailed: 1 };
+  }
+}
+
+async function notifyAdmin(
+  title: string,
+  message: string,
+  kind = 'marketplace',
+  link = '/?view=admin',
+  extraFields?: Record<string, unknown>
+) {
+  try {
+    const status = await getAdminAuthStatus();
+    const adminIds = [...new Set([ADMIN_OWNER_ID, String(status.adminRecord?.id || '').trim()].filter(Boolean))];
+    await Promise.all(adminIds.map((adminId) => notifyUser(adminId, title, message, kind, link, extraFields)));
+  } catch (e) {
+    console.error('Admin notification error:', e);
   }
 }
 
@@ -1433,6 +1520,7 @@ async function recordAffiliateCommissions(order: OrderRecord) {
   const [affiliate] = await db.get<Record<string, unknown>>('affiliates', [affiliateId]);
   if (!affiliate || !['approved','active'].includes(String(affiliate.status || '').toLowerCase())) return 0;
   let created = 0;
+  let totalCommissionAdded = 0;
   for (const item of orderSettlement(order)) {
     const rate = Number(item.affiliateRate || 0);
     if (rate === 0 || rate < 10 || rate > 25 || item.affiliateCommission <= 0) continue;
@@ -1440,7 +1528,19 @@ async function recordAffiliateCommissions(order: OrderRecord) {
     const [existing] = await db.get<Record<string, unknown>>('affiliate_commissions', [id], { consistent: true });
     if (existing) continue;
     const [saved] = await db.tx.add('affiliate_commissions', [{ id, affiliateId, affiliateName: String(affiliate.fullName || affiliate.name || ''), affiliateEmail: String(affiliate.email || ''), orderId: order.id, orderNumber: order.orderNumber, productId: item.productId, productName: item.name, vendorId: item.vendorId, saleAmount: item.gross, commissionPercent: rate, commissionAmount: item.affiliateCommission, status: 'approved', createdAt: new Date().toISOString() }]);
-    if (saved) created++;
+    if (saved) {
+      created++;
+      totalCommissionAdded += item.affiliateCommission;
+    }
+  }
+  if (created > 0) {
+    await notifyUser(
+      affiliateId,
+      'Affiliate commission earned',
+      `You earned ${money(totalCommissionAdded)} affiliate commission from completed order ${String(order.orderNumber || order.id)}.`,
+      'affiliate',
+      '/?view=affiliate'
+    );
   }
   return created;
 }
@@ -1510,8 +1610,9 @@ async function applyOrderStatusEffects(
         vendorId,
         'Order status updated',
         'Order ' + String(existing.orderNumber) + ' is now ' + nextStatus + '.',
-        'order',
-        '/'
+        'vendor',
+        '/?view=vendor&tab=orders',
+        { orderId: existing.id, tab: 'orders' }
       );
     }
   }
@@ -1520,11 +1621,11 @@ async function applyOrderStatusEffects(
     await recordAffiliateCommissions(latestOrder);
   }
 
-  const completedCustomerEmail = await resolveOrderCustomerEmail(latestOrder);
+  const statusCustomerEmail = await resolveOrderCustomerEmail(latestOrder);
   if (
     nextStatus !== existing.status &&
     nextStatus === 'Completed' &&
-    completedCustomerEmail &&
+    statusCustomerEmail &&
     !existing.customerCompletedEmailSentAt
   ) {
     const html = emailShell(
@@ -1534,7 +1635,7 @@ async function applyOrderStatusEffects(
       `<p>Hello <b>${htmlSafe(existing.customerName)}</b>,</p><p>Your Yakaji Digital Hub order <b>${htmlSafe(existing.orderNumber)}</b> (Total: <b>${money(existing.total)}</b>) has been marked as <b>Completed</b>.</p><p>Thank you for choosing Yakaji Digital Hub!</p>`
     );
     const sent = await sendEmail(
-      completedCustomerEmail,
+      statusCustomerEmail,
       `Your order ${existing.orderNumber} is completed`,
       html,
       {
@@ -1552,6 +1653,32 @@ async function applyOrderStatusEffects(
         { patch: true }
       );
     }
+  } else if (nextStatus !== existing.status && statusCustomerEmail) {
+    const trackingParts = [
+      String((latestOrder as Record<string, unknown>).courier || '').trim(),
+      String((latestOrder as Record<string, unknown>).trackingNumber || '').trim(),
+    ].filter(Boolean);
+    const statusHtml = emailShell(
+      'YAKAJI DIGITAL HUB · ORDER STATUS UPDATE',
+      `Order ${String(existing.orderNumber || '')} is now ${nextStatus}`,
+      `Payment status: ${existing.paymentStatus === 'completed' ? 'Successfully Paid' : 'Pending Payment'}`,
+      `<p>Hello <b>${htmlSafe(existing.customerName || 'Customer')}</b>,</p>
+       <p>Your order <b>${htmlSafe(existing.orderNumber)}</b> has moved to <b>${htmlSafe(nextStatus)}</b>.</p>
+       ${trackingParts.length ? `<p><b>Tracking:</b> ${htmlSafe(trackingParts.join(' · '))}</p>` : ''}
+       <p style="font-size:12px;color:#64748b;">Sign in to My Orders &amp; History anytime to track live progress.</p>`
+    );
+    void sendEmail(
+      statusCustomerEmail,
+      `Order ${existing.orderNumber} update: ${nextStatus}`,
+      statusHtml,
+      {
+        role: 'customer',
+        orderId: existing.id,
+        orderNumber: String(existing.orderNumber || ''),
+        recipientName: String(existing.customerName || ''),
+        trigger: 'order_status_update',
+      }
+    );
   }
 }
 
@@ -1701,6 +1828,25 @@ export const handler = router({
       isAdmin: false,
     });
     const token = signSessionToken(cleanUser);
+    await notifyUser(
+      userId,
+      'Welcome to Yakaji Digital Hub',
+      `Your customer account (${email}) is ready. Explore verified products, track orders, manage your wallet, and chat live with shops.`,
+      'profile',
+      '/?view=profile'
+    );
+    void sendEmail(
+      email,
+      'Welcome to Yakaji Digital Hub',
+      emailShell(
+        'ACCOUNT CREATED · YAKAJI DIGITAL HUB',
+        `Welcome, ${fullName}`,
+        'Your marketplace account is ready',
+        `<p>Hello <b>${htmlSafe(fullName)}</b>,</p>
+         <p>Your account on <b>Yakaji Digital Hub</b> has been created. You can now shop with Wallet, Paystack, Manual Bank Transfer, or USDT Crypto, track orders in real time, and manage your profile.</p>`
+      ),
+      { role: 'customer', recipientName: fullName, trigger: 'account_welcome' }
+    );
     return jsonWithCookie(
       {
         user: cleanUser,
@@ -1952,13 +2098,22 @@ export const handler = router({
       html,
       { role: 'customer', recipientName: customerName, trigger: 'password_reset' }
     );
+    if (!emailRes.sent) {
+      await notifyAdmin(
+        'Password reset code requested',
+        `Customer ${customerName} (${email}) requested a password reset code, but email delivery failed (${emailRes.reason || 'SendGrid not configured'}). Generate or share their reset code in User Directory.`,
+        'marketplace',
+        '/?view=admin&section=admin-users',
+        { section: 'admin-users' }
+      );
+    }
 
     return json({
       sent: true,
       emailed: emailRes.sent,
       message: emailRes.sent
-        ? 'A 6-digit verification code has been sent to your email. Enter it below with your new password.'
-        : 'Verification code prepared. Email delivery is currently unavailable on this server — please contact store support to receive your 6-digit verification code.',
+        ? `A 6-digit verification code has been sent to ${email}. Enter it below with your new password.`
+        : 'Verification code generated, but SendGrid could not deliver the email right now. Check server email settings or contact support.',
     });
   }],
   'POST /api/auth/reset-password': [async ({ req, body }) => {
@@ -2048,6 +2203,26 @@ export const handler = router({
       isAdmin: false,
     });
     const token = signSessionToken(cleanUser);
+    await notifyUser(
+      userRec.id,
+      'Account password updated',
+      'Your Yakaji Digital Hub password was just changed using your 6-digit verification code.',
+      'security',
+      '/?view=profile'
+    );
+    void sendEmail(
+      email,
+      'Your Yakaji Digital Hub password was changed',
+      emailShell(
+        'ACCOUNT SECURITY · PASSWORD UPDATED',
+        'Password reset complete',
+        `Updated on ${new Date(now).toLocaleString('en-NG')}`,
+        `<p>Hello <b>${htmlSafe(fullName)}</b>,</p>
+         <p>Your <b>Yakaji Digital Hub</b> password has just been updated using your verification code.</p>
+         <p style="font-size:12px;color:#64748b;">If you did not perform this change, contact store support immediately.</p>`
+      ),
+      { role: 'customer', recipientName: fullName, trigger: 'password_changed' }
+    );
     return jsonWithCookie(
       {
         user: cleanUser,
@@ -2167,8 +2342,9 @@ export const handler = router({
   'POST /api/subscriptions': [requireAuth(), async ({ body, user }) => {
     const b = body as { entity_type?: string; entity_id?: string; connection_id?: string };
     const entityType = String(b.entity_type || ''), entityId = String(b.entity_id || ''), connectionId = String(b.connection_id || '');
-    if (!connectionId || !['support_conversation','support_admin_queue'].includes(entityType)) return fail('Invalid live support subscription.');
+    if (!connectionId || !['support_conversation','support_admin_queue','user_notifications'].includes(entityType)) return fail('Invalid live support subscription.');
     if (entityType === 'support_admin_queue' && !ADMIN_EMAILS.includes(String(user!.email || '').trim().toLowerCase())) return fail('Admin access required.', 403);
+    if (entityType === 'user_notifications' && entityId !== user!.userId) return fail('Notification subscription access denied.', 403);
     if (entityType === 'support_conversation') {
       const [conversation] = await db.get<Record<string, unknown>>('support_conversations', [entityId]);
       if (!conversation || conversation.customerId !== user!.userId && !ADMIN_EMAILS.includes(String(user!.email || '').trim().toLowerCase())) return fail('Conversation access denied.', 403);
@@ -2184,7 +2360,7 @@ export const handler = router({
   'POST /api/subscriptions/remove': [requireAuth(), async ({ body, user }) => {
     const b = body as { entity_type?: string; entity_id?: string; connection_id?: string };
     const entityType = String(b.entity_type || ''), entityId = String(b.entity_id || ''), connectionId = String(b.connection_id || '');
-    if (!connectionId || !['support_conversation','support_admin_queue'].includes(entityType)) return fail('Invalid live support subscription.');
+    if (!connectionId || !['support_conversation','support_admin_queue','user_notifications'].includes(entityType)) return fail('Invalid live support subscription.');
     const id = 'sub_' + entityType + '_' + entityId.replace(/[^a-zA-Z0-9_-]/g, '_') + '_' + connectionId.replace(/[^a-zA-Z0-9_-]/g, '_');
     const [existing] = await db.get<Record<string, unknown>>('entity_subscriptions', [id], { consistent: true });
     if (existing && existing.user_id === user!.userId) await db.delete('entity_subscriptions', [id]);
@@ -2267,6 +2443,22 @@ export const handler = router({
     }
     const [saved] = await db.tx.add('wallet_topups', [topup]);
     if (!saved) return fail('Could not create wallet top-up. Please try again.', 500);
+    await notifyUser(
+      user!.userId,
+      'Wallet funding request created',
+      paymentMethod === 'Bank transfer'
+        ? `Manual bank funding request for ${money(amount)} (Total ${money(amount + fee)}) created. It will be credited once owner confirms receipt.`
+        : `Paystack wallet top-up for ${money(amount)} initiated. Complete checkout to credit your wallet.`,
+      'wallet',
+      '/?view=wallet'
+    );
+    await notifyAdmin(
+      'New wallet funding request',
+      `${String(topup.userName)} requested ${money(amount)} wallet credit via ${paymentMethod} (Total ${money(amount + fee)}).`,
+      'wallet',
+      '/?view=admin&section=admin-topups',
+      { section: 'admin-topups' }
+    );
     return json({ topupId: id, reference: id, amount, fee, total: amount + fee, authorizationUrl, paymentMethod, message: paymentMethod === 'Bank transfer' ? 'Transfer the exact total. Your wallet will be credited after owner confirmation.' : 'Continue to Paystack to fund your wallet.' }, 201);
   }],
   'POST /api/wallet/topups/paystack/verify': [requireAuth(), async ({ body, user }) => {
@@ -2284,6 +2476,20 @@ export const handler = router({
     if (!response.ok || !result.status || result.data?.status !== 'success' || result.data.currency !== 'NGN' || Number(result.data.amount) !== Math.round(Number(topup.total) * 100) || result.data.reference !== reference) return fail('Paystack has not confirmed this wallet top-up. If money was deducted, contact support.');
     try { await completeWalletTopup(topup, user!.userId); }
     catch (e) { return fail(e instanceof Error ? e.message : 'Could not credit wallet. Please contact support.', 500); }
+    await notifyUser(
+      user!.userId,
+      'Wallet funded via Paystack',
+      `${money(Number(topup.amount || 0))} has been verified and credited to your wallet.`,
+      'wallet',
+      '/?view=wallet'
+    );
+    await notifyAdmin(
+      'Wallet top-up paid via Paystack',
+      `${String(topup.userName || user!.name || 'Customer')} funded ${money(Number(topup.amount || 0))} via Paystack.`,
+      'wallet',
+      '/?view=admin&section=admin-topups',
+      { section: 'admin-topups' }
+    );
     return json({ verified: true, message: 'Payment verified and your wallet has been credited.' });
   }],
   'GET /api/profile': [requireAuth(), async ({ user }) => {
@@ -2530,6 +2736,31 @@ export const handler = router({
       if (product) writes.push(db.tx.update('products', [{ id: item.productId, record: { stock: Number(product.stock || 0) + item.quantity } }], { patch: true }));
     }
     await db.transact(writes);
+    const cancelEmail = await resolveOrderCustomerEmail(order);
+    if (cancelEmail) {
+      void sendEmail(
+        cancelEmail,
+        `Order ${order.orderNumber} cancelled`,
+        emailShell(
+          'ORDER CANCELLED · YAKAJI DIGITAL HUB',
+          `Order ${String(order.orderNumber || '')} was cancelled`,
+          'Unpaid order cancellation confirmed',
+          `<p>Hello <b>${htmlSafe(order.customerName || 'Customer')}</b>,</p><p>Your unpaid order <b>${htmlSafe(order.orderNumber)}</b> has been cancelled as requested.</p>`
+        ),
+        { role: 'customer', orderId: order.id, orderNumber: String(order.orderNumber || ''), recipientName: String(order.customerName || ''), trigger: 'order_cancelled' }
+      );
+    }
+    void sendEmail(
+      ADMIN_EMAILS[0],
+      `Customer cancelled unpaid order ${order.orderNumber}`,
+      emailShell(
+        'ORDER CANCELLED BY CUSTOMER',
+        `Order ${String(order.orderNumber || '')} cancelled`,
+        `Total ${money(order.total)}`,
+        `<p>Customer <b>${htmlSafe(order.customerName || 'Customer')}</b> cancelled unpaid order <b>${htmlSafe(order.orderNumber)}</b>. Reserved product stock has been restored.</p>`
+      ),
+      { role: 'admin', orderId: order.id, orderNumber: String(order.orderNumber || ''), recipientName: 'Marketplace Admin', trigger: 'order_cancelled' }
+    );
     return json({ cancelled: true, message: 'Your unpaid order has been cancelled.' });
   }],
   'PUT /api/customer/orders/:id/crypto-tx-hash': [requireAuth(), async ({ user, params, body }) => {
@@ -2540,7 +2771,7 @@ export const handler = router({
       (userEmail && String(order.email || '').trim().toLowerCase() === userEmail)
     );
     if (!ownsOrder) return fail('Order not found for this account.', 404);
-    if (order.paymentMethod !== 'Crypto') {
+    if (classifyPaymentMethod(order.paymentMethod) !== 'crypto') {
       return fail('Transaction hashes can only be submitted for cryptocurrency orders.');
     }
     if (order.paymentStatus === 'completed') {
@@ -2563,13 +2794,51 @@ export const handler = router({
       updatedAt: submittedAt,
     };
     await db.tx.update('orders', [{ id: order.id, record: patch }], { patch: true });
-    await notifyUser(
-      ADMIN_OWNER_ID,
+    await notifyAdmin(
       'Crypto TX hash submitted',
       `Customer submitted TX hash ${checked.txHash} for order ${String(order.orderNumber || order.id)}.`,
       'order',
-      '/?view=admin&orderId=' + encodeURIComponent(order.id)
+      '/?view=admin&section=admin-payments&orderId=' + encodeURIComponent(order.id),
+      { orderId: order.id, section: 'admin-payments' }
     );
+    if (order.customerUserId) {
+      await notifyUser(
+        String(order.customerUserId),
+        'Crypto TX hash queued for verification',
+        `Your transaction hash for order ${String(order.orderNumber || order.id)} was submitted. Tap to track verification progress.`,
+        'order',
+        '/?view=orders&orderId=' + encodeURIComponent(order.id),
+        { orderId: order.id }
+      );
+    }
+    const txCustomerEmail = await resolveOrderCustomerEmail(order);
+    void sendEmail(
+      ADMIN_EMAILS[0],
+      `Crypto TX hash submitted for ${order.orderNumber}`,
+      emailShell(
+        'CRYPTO VERIFICATION · TX HASH RECEIVED',
+        `Verify USDT transfer for ${String(order.orderNumber || '')}`,
+        `${formatUsdt(Number((order as Record<string, unknown>).cryptoTotalUsdt || 0))} · ${String((order as Record<string, unknown>).cryptoNetwork || 'Crypto')}`,
+        `<p>Customer <b>${htmlSafe(order.customerName)}</b> submitted TX hash:</p>
+         <p><code style="word-break:break-all;">${htmlSafe(checked.txHash)}</code></p>
+         <p>Open Admin Order Payment Management to verify on-chain receipt and mark payment successful.</p>`
+      ),
+      { role: 'admin', orderId: order.id, orderNumber: String(order.orderNumber || ''), recipientName: 'Marketplace Admin', trigger: 'crypto_tx_submitted' }
+    );
+    if (txCustomerEmail) {
+      void sendEmail(
+        txCustomerEmail,
+        `Transaction hash received for order ${order.orderNumber}`,
+        emailShell(
+          'CRYPTO PAYMENT · VERIFICATION QUEUED',
+          `TX hash received for ${String(order.orderNumber || '')}`,
+          'Pending Admin On-Chain Review',
+          `<p>Hello <b>${htmlSafe(order.customerName || 'Customer')}</b>,</p>
+           <p>We received your transaction hash <code>${htmlSafe(checked.txHash)}</code>. Our team will verify receipt on-chain and email your payment confirmation shortly.</p>`
+        ),
+        { role: 'customer', orderId: order.id, orderNumber: String(order.orderNumber || ''), recipientName: String(order.customerName || ''), trigger: 'crypto_tx_submitted' }
+      );
+    }
     const { commissionPercent, ...sanitizedOrder } = { ...order, ...patch };
     return json({
       updated: true,
@@ -2642,6 +2911,26 @@ export const handler = router({
     const average = updatedReviews.length
       ? updatedReviews.reduce((sum, r) => sum + Number(r.rating || 0), 0) / updatedReviews.length
       : 0;
+    const productVendorId = String(product.vendorId || '').trim();
+    if (productVendorId && productVendorId !== user!.userId) {
+      await notifyUser(
+        productVendorId,
+        `New ${rating}★ review on ${String(product.name || 'your product')}`,
+        `${customerName} left a ${rating}-star review: "${comment.slice(0, 140)}"`,
+        'product',
+        '/?view=product&productId=' + encodeURIComponent(params.id),
+        { productId: params.id }
+      );
+    }
+    if (!productVendorId || productVendorId === ADMIN_OWNER_ID) {
+      await notifyAdmin(
+        `New ${rating}★ product review`,
+        `${customerName} reviewed "${String(product.name || 'Product')}": "${comment.slice(0, 140)}"`,
+        'product',
+        '/?view=product&productId=' + encodeURIComponent(params.id),
+        { productId: params.id }
+      );
+    }
     return json({
       review,
       updated: Boolean(existing),
@@ -2704,6 +2993,13 @@ export const handler = router({
       const aiId = safeId();
       await db.tx.add('support_messages', [{ id: aiId, conversationId, sender: 'assistant', senderId: 'marketplace-ai', message: handoffText, createdAt: new Date().toISOString() }]);
       await notifySupportSubscribers('support_conversation', conversationId, { event: 'human_handoff', messageId: aiId });
+      await notifyAdmin(
+        'Customer requested live support',
+        `${String(user!.name || user!.email || 'Customer')} asked to speak with a human agent: "${message.slice(0, 140)}"`,
+        'support',
+        '/?view=admin&section=admin-support',
+        { section: 'admin-support', conversationId }
+      );
       return json({ sent: true, handedOff: true, id, createdAt, status: nextStatus, mode }, 201);
     }
     if (mode === 'human' || conversation.status === 'on_hold') {
@@ -2924,8 +3220,15 @@ export const handler = router({
       writes.push(db.tx.add('wallet_transactions', [{ id: 'wallet-order-' + orderId, userId: user!.userId, amount: -total, type: 'debit', description: 'Payment for order ' + orderNumber, reference: orderNumber, actorId: user!.userId, createdAt: new Date().toISOString() }]));
     }
     await db.transact(writes);
-    if (user?.userId) await notifyUser(user.userId, 'Order placed successfully', 'Your order ' + orderNumber + ' has been received.', 'order', '/?view=orders&orderId=' + encodeURIComponent(orderId));
-    for (const vendorId of [...new Set(lineItems.map(item => item.vendorId).filter(Boolean))]) await notifyUser(vendorId, 'New customer order', 'A customer ordered items from your shop in order ' + orderNumber + '.', 'order', '/');
+    if (user?.userId) await notifyUser(user.userId, 'Order placed successfully', `Your order ${orderNumber} (${money(total)} via ${paymentMethod}) has been received. Tap to track order & payment details.`, 'order', '/?view=orders&orderId=' + encodeURIComponent(orderId), { orderId });
+    await notifyAdmin(
+      `New order ${orderNumber}`,
+      `${b.customerName.trim()} placed order ${orderNumber} for ${money(total)} via ${paymentMethod}.`,
+      'order',
+      (paymentMethod === 'Bank transfer' || paymentMethod === 'Crypto' ? '/?view=admin&section=admin-payments&orderId=' : '/?view=admin&section=admin-orders&orderId=') + encodeURIComponent(orderId),
+      { orderId, section: paymentMethod === 'Bank transfer' || paymentMethod === 'Crypto' ? 'admin-payments' : 'admin-orders' }
+    );
+    for (const vendorId of [...new Set(lineItems.map(item => item.vendorId).filter(Boolean))]) await notifyUser(vendorId, 'New customer order', 'A customer ordered items from your shop in order ' + orderNumber + '.', 'vendor', '/?view=vendor&tab=orders', { orderId, tab: 'orders' });
     let paymentEmailResult: Awaited<ReturnType<typeof notifyPaymentCompleted>> | null = null;
     if (paymentMethod === 'Wallet') {
       paymentEmailResult = await notifyPaymentCompleted(order, { trigger: 'wallet_checkout' });
@@ -3025,8 +3328,9 @@ export const handler = router({
       console.error('Wallet checkout transaction failed:', e);
       return fail('Wallet payment could not be completed. No order confirmation was issued. Please refresh your wallet and try again.', 409);
     }
-    await notifyUser(user!.userId, 'Payment confirmed', 'Your wallet payment for order ' + orderNumber + ' has been confirmed.', 'order', '/?view=orders&orderId=' + encodeURIComponent(orderId));
-    for (const vendorId of [...new Set(lineItems.map(item => item.vendorId).filter(Boolean))]) await notifyUser(vendorId, 'New paid order', 'A customer paid for items from your shop in order ' + orderNumber + '.', 'order', '/');
+    await notifyUser(user!.userId, 'Payment confirmed', `Your wallet payment for order ${orderNumber} (${money(total)}) has been confirmed.`, 'order', '/?view=orders&orderId=' + encodeURIComponent(orderId), { orderId });
+    await notifyAdmin('New paid wallet order ' + orderNumber, `${b.customerName.trim()} paid ${money(total)} via Wallet for order ${orderNumber}.`, 'order', '/?view=admin&section=admin-orders&orderId=' + encodeURIComponent(orderId), { orderId, section: 'admin-orders' });
+    for (const vendorId of [...new Set(lineItems.map(item => item.vendorId).filter(Boolean))]) await notifyUser(vendorId, 'New paid order', 'A customer paid for items from your shop in order ' + orderNumber + '.', 'vendor', '/?view=vendor&tab=orders', { orderId, tab: 'orders' });
     const notification = await notifyPaymentCompleted(order, { trigger: 'wallet_checkout' });
     if (notification.sent) await db.tx.update('orders', [{ id: orderId, record: { paymentNotificationSentAt: new Date().toISOString() } }], { patch: true });
     return json({ orderId, orderNumber, total, couponDiscount, paymentMethod: 'Wallet', paymentStatus: 'completed', emailDelivery: notification, message: 'Your wallet was charged successfully for this order.' }, 201);
@@ -3054,8 +3358,12 @@ export const handler = router({
     if (order.status === 'Completed') await recordAffiliateCommissions({ ...order, paymentStatus: 'completed' } as OrderRecord);
     if (notification.sent) await db.tx.update('orders', [{ id: order.id, record: { paymentNotificationSentAt: new Date().toISOString() } }], { patch: true });
     if (order.customerUserId && !(order as Record<string, unknown>).paymentInAppNotificationSentAt) {
-      await notifyUser(String(order.customerUserId), 'Payment confirmed', 'Payment for order ' + String(order.orderNumber) + ' has been confirmed.', 'order', '/?view=orders&orderId=' + encodeURIComponent(order.id));
+      await notifyUser(String(order.customerUserId), 'Payment confirmed', 'Payment for order ' + String(order.orderNumber) + ' is now Successfully Paid.', 'order', '/?view=orders&orderId=' + encodeURIComponent(order.id), { orderId: order.id });
       await db.tx.update('orders', [{ id: order.id, record: { paymentInAppNotificationSentAt: new Date().toISOString() } }], { patch: true });
+    }
+    const paystackVendorIds = [...new Set((Array.isArray(order.items) ? order.items : []).map(item => String(item.vendorId || '')).filter(Boolean))];
+    for (const vendorId of paystackVendorIds) {
+      await notifyUser(vendorId, 'Order payment confirmed', `Customer payment for order ${String(order.orderNumber)} was verified.`, 'vendor', '/?view=vendor&tab=orders', { orderId: order.id, tab: 'orders' });
     }
     return json({ verified: true, notificationsSent: notification.sent, emailDelivery: notification, message: 'Paystack payment verified. Your order is confirmed.' });
   }],
@@ -3092,6 +3400,20 @@ export const handler = router({
     const id = safeId();
     const [saved] = await db.tx.add('affiliate_withdrawals', [{ id, affiliateId: user!.userId, affiliateName: String(affiliate.fullName || affiliate.name || user!.name || ''), affiliateEmail: String(user!.email || ''), amount, bankName, accountNumber, accountName, status: 'pending', createdAt: new Date().toISOString() }]);
     if (!saved) return fail('Could not submit your withdrawal request. Please try again.', 500);
+    await notifyUser(
+      user!.userId,
+      'Affiliate withdrawal submitted',
+      `Your ${money(amount)} affiliate withdrawal request to ${bankName} (${accountNumber}) is pending owner approval.`,
+      'affiliate',
+      '/?view=affiliate'
+    );
+    await notifyAdmin(
+      'New affiliate withdrawal request',
+      `${String(affiliate.fullName || user!.name || 'Affiliate')} requested a ${money(amount)} affiliate payout to ${bankName} (${accountNumber}).`,
+      'affiliate',
+      '/?view=admin&section=admin-affiliate-marketing',
+      { section: 'admin-affiliate-marketing' }
+    );
     return json({ withdrawal: { id, amount, status: 'pending' }, message: 'Your affiliate withdrawal request has been submitted for owner review.' }, 201);
   }],
   'GET /api/affiliate/me': [requireAuth(), async ({ user }) => {
@@ -3175,6 +3497,22 @@ export const handler = router({
     if (!saved) return fail('Could not save your affiliate application. Refresh and try again.', 409);
     const [confirmedAffiliate] = await db.get<Record<string, unknown>>('affiliates', [user!.userId], { consistent: true });
     if (!confirmedAffiliate) return fail('Could not verify saved affiliate record in database. Please try again.', 500);
+    await notifyUser(
+      user!.userId,
+      'Affiliate application received',
+      paymentMethod === 'Bank transfer'
+        ? `Your affiliate application (${reference}) was submitted. Complete the ₦2,000 bank transfer for owner verification.`
+        : 'Your affiliate application has been submitted and is awaiting owner approval.',
+      'affiliate',
+      '/?view=affiliate'
+    );
+    await notifyAdmin(
+      'New affiliate application',
+      `${fullName} applied to join the Affiliate Program (${paymentMethod}).`,
+      'affiliate',
+      '/?view=admin&section=admin-affiliate-marketing',
+      { section: 'admin-affiliate-marketing' }
+    );
     return json({ affiliate: confirmedAffiliate, authorizationUrl, bankTransfer: paymentMethod === 'Bank transfer' ? { bankName: 'Moniepoint MFB', accountName: 'Yakaji Digital Hub', accountNumber: '3005758913', amount: fee, reference } : null }, 201);
   }],
   'POST /api/affiliate/paystack/verify': [requireAuth(), async ({ user, body }) => {
@@ -3189,6 +3527,8 @@ export const handler = router({
     const [ok] = await db.tx.update('affiliates', [{ id: user!.userId, record: { registrationPaymentStatus: 'paid', paidAt: new Date().toISOString() }, if: { registrationPaymentStatus: 'pending' } }], { patch: true });
     if (!ok) return fail('Payment was verified but application update needs review. Contact support.', 409);
     const [updated] = await db.get<Record<string, unknown>>('affiliates', [user!.userId], { consistent: true });
+    await notifyUser(user!.userId, 'Affiliate registration paid', 'Your ₦2,000 affiliate registration payment was verified via Paystack and is awaiting owner approval.', 'affiliate', '/?view=affiliate');
+    await notifyAdmin('Affiliate Paystack fee paid', `${String(affiliate.fullName || user!.name || 'Applicant')} paid the affiliate fee and is ready for approval.`, 'affiliate', '/?view=admin&section=admin-affiliate-marketing', { section: 'admin-affiliate-marketing' });
     return json({ verified: true, affiliate: updated });
   }],
   'POST /api/admin/affiliates/:id/confirm-transfer': [...admin, async ({ params, user }) => {
@@ -3197,6 +3537,9 @@ export const handler = router({
     if (affiliate.registrationPaymentStatus === 'paid') return json({ confirmed: true, alreadyConfirmed: true });
     if (affiliate.registrationPaymentStatus !== 'pending_confirmation') return fail('This affiliate payment is not awaiting transfer confirmation.');
     const [ok] = await db.tx.update('affiliates', [{ id: params.id, record: { registrationPaymentStatus: 'paid', paidAt: new Date().toISOString(), paymentConfirmedBy: user!.userId }, if: { registrationPaymentStatus: 'pending_confirmation' } }], { patch: true });
+    if (ok) {
+      await notifyUser(params.id, 'Affiliate transfer confirmed', 'Your affiliate registration bank transfer has been confirmed. Your application is ready for final approval.', 'affiliate', '/?view=affiliate');
+    }
     return ok ? json({ confirmed: true }) : fail('Could not confirm the affiliate transfer.', 409);
   }],
   'GET /api/shops': [async ({ user }) => {
@@ -3258,7 +3601,8 @@ export const handler = router({
           'New shop follower',
           `${String(user!.name || 'A customer')} started following ${String(vendor.shopName || 'your shop')}.`,
           'shop',
-          '/'
+          '/?view=shop&shopId=' + encodeURIComponent(params.id),
+          { shopId: params.id }
         );
       }
     }
@@ -3391,6 +3735,20 @@ export const handler = router({
     if (!id) return fail('Could not submit your vendor application.', 500);
     const savedVendor = await getVendor(user!.userId);
     if (!savedVendor) return fail('Could not verify saved vendor application in database. Please try again.', 500);
+    await notifyUser(
+      user!.userId,
+      'Vendor application submitted',
+      `Your shop application for "${b.shopName.trim()}" is under review by marketplace operations.`,
+      'vendor',
+      '/?view=vendor'
+    );
+    await notifyAdmin(
+      'New vendor shop application',
+      `${String(user!.name || user!.email || 'Seller')} applied to open shop "${b.shopName.trim()}".`,
+      'vendor',
+      '/?view=admin&section=admin-vendors',
+      { section: 'admin-vendors' }
+    );
     return json({ vendor: savedVendor }, 201);
   }],
   'GET /api/vendor/verification': [requireAuth(), async ({ user }) => {
@@ -3534,6 +3892,32 @@ export const handler = router({
     }], { patch: true });
 
     const [confirmed] = await db.get<VendorVerificationRecord>('vendor_verifications', [user!.userId], { consistent: true });
+    if (paymentMethod === 'Bank transfer') {
+      await notifyUser(
+        user!.userId,
+        'Verification bank transfer pending',
+        `Complete your ${money(feeBreakdown.totalAmount)} bank transfer for ${feeBreakdown.tier.name} verification (${reference}). Step 2 unlocks after owner confirmation.`,
+        'vendor_verification',
+        '/?view=vendor&tab=verification',
+        { tab: 'verification' }
+      );
+      await notifyAdmin(
+        'Shop verification transfer pending',
+        `${String(vendor.shopName || 'Vendor')} chose bank transfer (${money(feeBreakdown.totalAmount)}) for ${feeBreakdown.tier.name} shop verification.`,
+        'vendor_verification',
+        '/?view=admin&section=admin-verifications',
+        { section: 'admin-verifications' }
+      );
+    } else if (paymentMethod === 'Wallet') {
+      await notifyUser(
+        user!.userId,
+        'Verification payment confirmed',
+        `Your wallet payment for ${feeBreakdown.tier.name} verification succeeded. Upload your CAC certificate and National ID to finish verification.`,
+        'vendor_verification',
+        '/?view=vendor&tab=verification',
+        { tab: 'verification' }
+      );
+    }
     return json({
       verification: confirmed,
       authorizationUrl,
@@ -3597,6 +3981,14 @@ export const handler = router({
       id: user!.userId,
       record: { verificationStatus: 'paid_awaiting_details', updatedAt: now },
     }], { patch: true });
+    await notifyUser(
+      user!.userId,
+      'Verification payment confirmed',
+      `Your ${String(verification.tierName || 'Starter')} verification payment is confirmed. Attach your CAC certificate & National ID to complete verification.`,
+      'vendor_verification',
+      '/?view=vendor&tab=verification',
+      { tab: 'verification' }
+    );
     const [updated] = await db.get<VendorVerificationRecord>('vendor_verifications', [user!.userId], { consistent: true });
     return json({ verified: true, verification: updated });
   }],
@@ -3680,12 +4072,20 @@ export const handler = router({
       },
     }], { patch: true });
 
-    await notifyUser(
-      ADMIN_OWNER_ID,
+    await notifyAdmin(
       'New shop verification request',
       `${String(vendor.shopName || 'A vendor shop')} completed ${String(verification.tierName || 'Starter')} payment and submitted CAC & National ID for approval.`,
       'vendor_verification',
-      '/admin'
+      '/?view=admin&section=admin-verifications',
+      { section: 'admin-verifications' }
+    );
+    await notifyUser(
+      user!.userId,
+      'Verification documents submitted',
+      `Your CAC certificate and National ID for ${String(vendor.shopName || 'your shop')} are awaiting owner approval.`,
+      'vendor_verification',
+      '/?view=vendor&tab=verification',
+      { tab: 'verification' }
     );
 
     const [updated] = await db.get<VendorVerificationRecord>('vendor_verifications', [user!.userId], { consistent: true });
@@ -3745,6 +4145,21 @@ export const handler = router({
     const settings = await marketSettings();
     const id = safeId();
     await db.tx.add('withdrawals', [{ id, vendorId: user!.userId, shopName: vendor.shopName, amount, fee: settings.withdrawalFee, netAmount: Math.max(0, amount - settings.withdrawalFee), bankName: String(b.bankName), accountNumber: String(b.accountNumber), accountName: String(b.accountName), status: 'pending', createdAt: new Date().toISOString() }]);
+    await notifyUser(
+      user!.userId,
+      'Vendor withdrawal request submitted',
+      `Your payout request of ${money(amount)} (net ${money(Math.max(0, amount - settings.withdrawalFee))}) is pending owner approval.`,
+      'vendor',
+      '/?view=vendor&tab=payouts',
+      { tab: 'payouts' }
+    );
+    await notifyAdmin(
+      'New vendor withdrawal request',
+      `${String(vendor.shopName || 'Vendor')} requested a ${money(amount)} payout to ${String(b.bankName)} (${String(b.accountNumber)}).`,
+      'withdrawal',
+      '/?view=admin&section=admin-withdrawals',
+      { section: 'admin-withdrawals' }
+    );
     return json({ id, status: 'pending', fee: settings.withdrawalFee, netAmount: Math.max(0, amount - settings.withdrawalFee) }, 201);
   }],
   'GET /api/customer/withdrawals': [requireAuth(), async ({ user }) => json({ withdrawals: (await listAll<Record<string, unknown>>('customer_withdrawals')).filter(w => w.userId === user!.userId).sort((a,b) => String(b.createdAt).localeCompare(String(a.createdAt))) })],
@@ -3774,6 +4189,20 @@ export const handler = router({
       console.error('Customer withdrawal reservation failed:', e);
       return fail('Withdrawal could not be submitted. Refresh your wallet and try again.', 409);
     }
+    await notifyUser(
+      user!.userId,
+      'Wallet withdrawal request submitted',
+      `Your ${money(amount)} withdrawal to ${bankName} (${accountNumber}) has been submitted for owner review.`,
+      'wallet',
+      '/?view=wallet'
+    );
+    await notifyAdmin(
+      'New customer withdrawal request',
+      `${String(request.customerName)} requested a ${money(amount)} wallet withdrawal to ${bankName} (${accountNumber}).`,
+      'withdrawal',
+      '/?view=admin&section=admin-withdrawals',
+      { section: 'admin-withdrawals' }
+    );
     return json({ id, status: 'pending', amount, fee, totalDebited, message: 'Withdrawal request submitted. The amount and fee are reserved until the owner reviews it.' }, 201);
   }],
   'GET /api/customer/refunds': [requireAuth(), async ({ user }) => json({ requests: (await listAll<Record<string, unknown>>('refund_requests')).filter(r => r.userId === user!.userId).sort((a,b) => String(b.createdAt).localeCompare(String(a.createdAt))) })],
@@ -3789,6 +4218,21 @@ export const handler = router({
     if (existing) return fail('A refund request already exists for this order.');
     const id = safeId();
     await db.tx.add('refund_requests', [{ id, orderId, orderNumber: order.orderNumber, userId: user!.userId, customerName: order.customerName, amount: order.total, paymentMethod: order.paymentMethod, reason, status: 'pending', createdAt: new Date().toISOString() }]);
+    await notifyUser(
+      user!.userId,
+      'Refund request submitted',
+      `Your refund request for order ${order.orderNumber} (${money(order.total)}) has been sent for owner review.`,
+      'order',
+      '/?view=orders&orderId=' + encodeURIComponent(orderId),
+      { orderId }
+    );
+    await notifyAdmin(
+      'New customer refund request',
+      `${order.customerName} requested a ${money(order.total)} refund on order ${order.orderNumber}.`,
+      'order',
+      '/?view=admin&section=admin-orders&orderId=' + encodeURIComponent(orderId),
+      { orderId, section: 'admin-orders' }
+    );
     return json({ id, status: 'pending', message: 'Refund request sent for owner review. It is not approved until reviewed.' }, 201);
   }],
   'GET /api/admin/refunds': [...admin, async () => json({ requests: (await listAll<Record<string, unknown>>('refund_requests')).sort((a,b) => String(b.createdAt).localeCompare(String(a.createdAt))) })],
@@ -3813,6 +4257,16 @@ export const handler = router({
     await db.tx.update('orders', [{ id: order.id, record: { status: status === 'approved' ? 'Refunded' : order.status, ...(status === 'approved' ? { refundStatus: 'completed', refundedAt: new Date().toISOString() } : {}) } }], { patch: true });
     if (status === 'approved') { const commissions = (await listAll<Record<string, unknown>>('affiliate_commissions')).filter(row => row.orderId === order.id && row.status !== 'reversed'); for (const commission of commissions) await db.tx.update('affiliate_commissions', [{ id: String(commission.id), record: { status: 'reversed', reversedAt: new Date().toISOString(), reversalReason: 'Customer refund approved' } }], { patch: true }); }
     await db.tx.update('refund_requests', [{ id: params.id, record: { status, reviewedBy: user!.userId, reviewedAt: new Date().toISOString(), adminNote: String(b.adminNote || '') } }], { patch: true });
+    await notifyUser(
+      String(request.userId),
+      status === 'approved' ? 'Refund request approved' : 'Refund request update',
+      status === 'approved'
+        ? `Your refund for order ${String(order.orderNumber)} (${money(Number(request.amount || order.total))}) was approved.`
+        : `Your refund request for order ${String(order.orderNumber)} was rejected.${b.adminNote ? ' Note: ' + String(b.adminNote) : ''}`,
+      'order',
+      '/?view=orders&orderId=' + encodeURIComponent(order.id),
+      { orderId: order.id }
+    );
     return json({ updated: true, status, message: status === 'approved' ? (order.paymentMethod === 'Wallet' ? 'Refund approved and returned to the customer wallet.' : 'Refund approved. Return funds through the original payment method and record the transfer.') : 'Refund request rejected.' });
   }],
   'GET /api/admin/wallet-topups': [...admin, async () => json({ topups: (await listAll<Record<string, unknown>>('wallet_topups')).sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt))) })],
@@ -3852,11 +4306,51 @@ export const handler = router({
       }
       try { await completeWalletTopup({ ...topup, id: params.id }, user!.userId); }
       catch (e) { return fail(e instanceof Error ? e.message : 'Could not credit the verified Paystack top-up.', 409); }
+      if (topup.email) {
+        void sendEmail(
+          String(topup.email),
+          `Wallet funded: ${money(Number(topup.amount || 0))}`,
+          emailShell(
+            'WALLET CREDITED · YAKAJI DIGITAL HUB',
+            `${money(Number(topup.amount || 0))} added to your wallet`,
+            'Paystack verification successful',
+            `<p>Hello <b>${htmlSafe(String(topup.userName || 'Customer'))}</b>,</p><p>Your wallet top-up of <b>${money(Number(topup.amount || 0))}</b> via Paystack has been verified and credited to your Yakaji Digital Hub wallet.</p>`
+          ),
+          { role: 'customer', recipientName: String(topup.userName || ''), trigger: 'wallet_topup_confirmed' }
+        );
+      }
+      await notifyUser(
+        String(topup.userId || ''),
+        'Wallet funded via Paystack',
+        `${money(Number(topup.amount || 0))} has been verified and credited to your Yakaji Digital Hub wallet.`,
+        'wallet',
+        '/?view=wallet'
+      );
       return json({ confirmed: true, verifiedByPaystack: true, message: 'Paystack payment verified successfully. Customer wallet credited.' });
     }
     if (topup.paymentMethod !== 'Bank transfer') return fail('This payment method requires its own verification process. No wallet credit was applied.');
     try { await completeWalletTopup({ ...topup, id: params.id }, user!.userId); }
     catch (e) { return fail(e instanceof Error ? e.message : 'Could not confirm top-up.', 409); }
+    await notifyUser(
+      String(topup.userId || ''),
+      'Wallet funded successfully',
+      `Your manual bank transfer top-up of ${money(Number(topup.amount || 0))} has been confirmed and credited to your wallet.`,
+      'wallet',
+      '/?view=wallet'
+    );
+    if (topup.email) {
+      void sendEmail(
+        String(topup.email),
+        `Wallet funded: ${money(Number(topup.amount || 0))}`,
+        emailShell(
+          'WALLET CREDITED · YAKAJI DIGITAL HUB',
+          `${money(Number(topup.amount || 0))} added to your wallet`,
+          'Manual bank transfer confirmed',
+          `<p>Hello <b>${htmlSafe(String(topup.userName || 'Customer'))}</b>,</p><p>Your manual bank transfer top-up of <b>${money(Number(topup.amount || 0))}</b> has been confirmed and credited to your wallet.</p>`
+        ),
+        { role: 'customer', recipientName: String(topup.userName || ''), trigger: 'wallet_topup_confirmed' }
+      );
+    }
     return json({ confirmed: true, message: 'Manual bank transfer confirmed and customer wallet credited.' });
   }],
   'PUT /api/admin/wallet-topups/:id/reject': [...admin, async ({ params, user }) => {
@@ -3865,6 +4359,13 @@ export const handler = router({
     if (topup.status === 'rejected') return json({ rejected: true, alreadyRejected: true });
     if (topup.status !== 'pending') return fail('Only pending wallet top-ups can be rejected.');
     await db.tx.update('wallet_topups', [{ id: params.id, record: { status: 'rejected', reviewedBy: user!.userId, reviewedAt: new Date().toISOString() } }], { patch: true });
+    await notifyUser(
+      String(topup.userId || ''),
+      'Wallet top-up request not confirmed',
+      `Your pending wallet funding request of ${money(Number(topup.amount || 0))} was rejected by admin.`,
+      'wallet',
+      '/?view=wallet'
+    );
     return json({ rejected: true, message: 'Pending wallet top-up request rejected. No wallet money was deducted or credited.' });
   }],
   'POST /api/admin/customers/:id/wallet-credit': [...admin, async ({ params, body, user }) => {
@@ -3877,6 +4378,13 @@ export const handler = router({
     try {
       const reference = 'admin-customer-credit-' + safeId();
       const result = await creditWallet(params.id, amount, 'Manual customer wallet funding by marketplace owner', reference, user!.userId);
+      await notifyUser(
+        params.id,
+        'Wallet credited by owner',
+        `${money(amount)} was added to your spendable wallet balance (New balance: ${money(result.balance)}).`,
+        'wallet',
+        '/?view=wallet'
+      );
       return json({ credited: true, amount, balance: result.balance, alreadyApplied: result.alreadyApplied });
     } catch (e) { return fail(e instanceof Error ? e.message : 'Could not fund customer wallet.', 500); }
   }],
@@ -3887,6 +4395,14 @@ export const handler = router({
     if (!Number.isSafeInteger(amount) || amount < 1 || amount > 10000000) return fail('Enter a valid credit amount from ₦1 to ₦10,000,000.');
     try {
       const result = await creditWallet(params.id, amount, 'Manual wallet funding by marketplace owner', 'admin-credit-' + safeId(), user!.userId);
+      await notifyUser(
+        params.id,
+        'Vendor wallet credited',
+        `${money(amount)} was added to your seller wallet (New balance: ${money(result.balance)}).`,
+        'vendor',
+        '/?view=vendor&tab=payouts',
+        { tab: 'payouts' }
+      );
       return json({ credited: true, amount, balance: result.balance });
     } catch (e) { return fail(e instanceof Error ? e.message : 'Could not fund vendor wallet.', 500); }
   }],
@@ -3917,11 +4433,30 @@ export const handler = router({
         ]);
       }
       await db.tx.update('customer_withdrawals', [{ id: params.id, record: { status, reviewedAt: new Date().toISOString(), reviewedBy: user!.userId, ...(status === 'paid' ? { paidAt: new Date().toISOString() } : {}) } }], { patch: true });
+      await notifyUser(
+        String(customerRequest.userId),
+        status === 'approved' ? 'Wallet withdrawal approved' : status === 'paid' ? 'Wallet withdrawal paid' : 'Wallet withdrawal rejected',
+        status === 'rejected'
+          ? `Your ${money(Number(customerRequest.amount || 0))} withdrawal was rejected and the reserved funds were returned to your wallet.`
+          : `Your ${money(Number(customerRequest.amount || 0))} withdrawal status is now ${status}.`,
+        'wallet',
+        '/?view=wallet'
+      );
       return json({ updated: true, withdrawalType: 'customer', status });
     }
     const [vendorRequest] = await db.get<Record<string,unknown>>('withdrawals', [params.id], { consistent: true });
     if (!vendorRequest) return fail('Withdrawal request not found.', 404);
     const [ok] = await db.tx.update('withdrawals', [{ id: params.id, record: { status, reviewedAt: new Date().toISOString(), reviewedBy: user!.userId, ...(status === 'paid' ? { paidAt: new Date().toISOString() } : {}) } }], { patch: true });
+    if (ok && vendorRequest.vendorId) {
+      await notifyUser(
+        String(vendorRequest.vendorId),
+        status === 'approved' ? 'Vendor payout approved' : status === 'paid' ? 'Vendor payout marked paid' : 'Vendor payout rejected',
+        `Your withdrawal of ${money(Number(vendorRequest.amount || 0))} is now ${status}.`,
+        'vendor',
+        '/?view=vendor&tab=payouts',
+        { tab: 'payouts' }
+      );
+    }
     return ok ? json({ updated: true, withdrawalType: 'vendor', status }) : fail('Could not update withdrawal.', 500);
   }],
   'GET /api/vendor/coupons': [requireAuth(), async ({ user }) => {
@@ -4044,6 +4579,13 @@ export const handler = router({
       images, videos,
       vendorId: user!.userId, vendorName: String(v.shopName), status: 'pending', createdAt: new Date().toISOString() }]);
     if (!saved) return fail('Could not save product.', 500);
+    await notifyAdmin(
+      'New vendor product awaiting approval',
+      `${String(v.shopName || 'Vendor')} submitted "${String(b.name).trim()}" (${money(standardPrice)}) for review.`,
+      'product',
+      '/?view=admin&section=admin-products',
+      { productId: id, section: 'admin-products' }
+    );
     return json({ id, status: 'pending' }, 201);
   }],
   'PUT /api/vendor/products/:id': [requireAuth(), async ({ user, params, body }) => {
@@ -4092,6 +4634,15 @@ export const handler = router({
       images, videos,
       status: 'pending', updatedAt: new Date().toISOString()
     } }], { patch: true });
+    if (ok) {
+      await notifyAdmin(
+        'Vendor updated product for review',
+        `${String(v.shopName || 'Vendor')} updated "${String(b.name || old.name)}" for admin re-approval.`,
+        'product',
+        '/?view=admin&section=admin-products',
+        { productId: params.id, section: 'admin-products' }
+      );
+    }
     return ok ? json({ updated: true }) : fail('Could not update product.', 500);
   }],
   'DELETE /api/vendor/products/:id': [requireAuth(), async ({ user, params }) => {
@@ -4386,6 +4937,28 @@ export const handler = router({
     const status = b.status === 'active' ? 'approved' : b.status;
     if (status === 'approved' && affiliate.registrationPaymentStatus !== 'paid') return fail('Confirm the affiliate registration payment before approving this application.');
     const [ok] = await db.tx.update('affiliates', [{ id: params.id, record: { status, reviewedAt: new Date().toISOString(), reviewedBy: user!.userId } }], { patch: true });
+    if (ok) {
+      await notifyUser(
+        params.id,
+        `Affiliate application ${status}`,
+        `Your Affiliate Program application is now ${status}. Tap to open your Affiliate Dashboard.`,
+        'affiliate',
+        '/?view=affiliate'
+      );
+    }
+    if (ok && affiliate.email) {
+      void sendEmail(
+        String(affiliate.email),
+        `Affiliate application ${status} — Yakaji Digital Hub`,
+        emailShell(
+          'AFFILIATE PROGRAM UPDATE',
+          `Affiliate application ${status}`,
+          'Yakaji Digital Hub Partner Program',
+          `<p>Hello <b>${htmlSafe(String(affiliate.fullName || affiliate.name || 'Partner'))}</b>,</p><p>Your affiliate application status has been updated to <b>${htmlSafe(String(status))}</b>.</p>`
+        ),
+        { role: 'other', recipientName: String(affiliate.fullName || ''), trigger: 'affiliate_review' }
+      );
+    }
     return ok ? json({ updated: true, status }) : fail('Could not update affiliate status.', 500);
   }],
   'PUT /api/admin/affiliate-withdrawals/:id': [...admin, async ({ params, body, user }) => {
@@ -4398,14 +4971,39 @@ export const handler = router({
     if (previous === 'paid' || previous === 'rejected') return fail('This affiliate withdrawal is already closed.');
     if (status === 'paid' && previous !== 'approved') return fail('Approve the withdrawal before marking it paid.');
     const [ok] = await db.tx.update('affiliate_withdrawals', [{ id: params.id, record: { status, reviewedAt: new Date().toISOString(), reviewedBy: user!.userId, ...(status === 'paid' ? { paidAt: new Date().toISOString() } : {}) } }], { patch: true });
+    if (ok && withdrawal.affiliateId) {
+      await notifyUser(
+        String(withdrawal.affiliateId),
+        status === 'approved' ? 'Affiliate payout approved' : status === 'paid' ? 'Affiliate payout paid' : 'Affiliate payout rejected',
+        `Your affiliate withdrawal request of ${money(Number(withdrawal.amount || 0))} is now ${status}.`,
+        'affiliate',
+        '/?view=affiliate'
+      );
+    }
     return ok ? json({ updated: true, status }) : fail('Could not update affiliate withdrawal.', 500);
   }],
   'GET /api/admin/vendors': [...admin, async () => json({ vendors: await listAll<Record<string, unknown>>('vendors') })],
   'PUT /api/admin/vendors/:id': [...admin, async ({ params, body }) => {
     const b = body as { status?: string };
     if (!['pending', 'approved', 'rejected', 'suspended'].includes(String(b.status))) return fail('Invalid vendor status.');
+    const [vendor] = await db.get<Record<string, unknown>>('vendors', [params.id]);
     const [ok] = await db.tx.update('vendors', [{ id: params.id, record: { status: b.status, reviewedAt: new Date().toISOString() } }], { patch: true });
-    if (ok) await notifyUser(params.id, 'Vendor application update', 'Your vendor application status is now: ' + String(b.status) + '.', 'vendor', '/');
+    if (ok) {
+      await notifyUser(params.id, 'Vendor application update', 'Your vendor application status is now: ' + String(b.status) + '. Tap to open Seller Centre.', 'vendor', '/?view=vendor');
+      if (vendor?.email) {
+        void sendEmail(
+          String(vendor.email),
+          `Vendor shop status: ${String(b.status)} — Yakaji Digital Hub`,
+          emailShell(
+            'SELLER CENTRE UPDATE',
+            `Shop status updated to ${String(b.status)}`,
+            String(vendor.shopName || 'Vendor Shop'),
+            `<p>Hello <b>${htmlSafe(String(vendor.ownerName || vendor.shopName || 'Vendor'))}</b>,</p><p>Your shop <b>${htmlSafe(String(vendor.shopName || ''))}</b> status has been updated to <b>${htmlSafe(String(b.status))}</b>.</p>`
+          ),
+          { role: 'vendor', recipientName: String(vendor.shopName || ''), trigger: 'vendor_review' }
+        );
+      }
+    }
     return ok ? json({ updated: true }) : fail('Vendor not found.', 404);
   }],
   'GET /api/admin/verifications': [...admin, async () => {
@@ -4484,9 +5082,10 @@ export const handler = router({
     await notifyUser(
       params.id,
       'Verification payment confirmed',
-      'Your shop verification payment is confirmed. Open Seller Centre -> Verification to attach your CAC certificate, National ID, and business details.',
+      'Your shop verification payment is confirmed. Tap to open Seller Centre -> Verification and attach your CAC certificate & National ID.',
       'vendor_verification',
-      '/'
+      '/?view=vendor&tab=verification',
+      { tab: 'verification' }
     );
     const [updated] = await db.get<VendorVerificationRecord>('vendor_verifications', [params.id], { consistent: true });
     return json({ confirmed: true, verification: updated });
@@ -4554,7 +5153,8 @@ export const handler = router({
         'Shop verified — Blue tick activated',
         `Congratulations! ${String(vendor.shopName)} is now verified on ${String(verification.tierName || 'Starter')}. Your blue verified tick is live on your shop profile and storefront.`,
         'vendor_verification',
-        '/'
+        '/?view=vendor&tab=verification',
+        { tab: 'verification' }
       );
       if (vendor.email) {
         void sendEmail(
@@ -4604,7 +5204,8 @@ export const handler = router({
       decision === 'rejected' ? 'Shop verification needs updates' : 'Shop verification revoked',
       reason || 'Your shop verification status was updated by marketplace operations.',
       'vendor_verification',
-      '/'
+      '/?view=vendor&tab=verification',
+      { tab: 'verification' }
     );
     const [updated] = await db.get<VendorVerificationRecord>('vendor_verifications', [params.id], { consistent: true });
     return json({ updated: true, verification: updated });
@@ -4681,7 +5282,7 @@ export const handler = router({
     if (!['pending', 'approved', 'rejected'].includes(String(b.status))) return fail('Invalid product review status.');
     const [product] = await db.get<Record<string, unknown>>('products', [params.id]);
     const [ok] = await db.tx.update('products', [{ id: params.id, record: { status: b.status, reviewedAt: new Date().toISOString() } }], { patch: true });
-    if (ok && product?.vendorId) await notifyUser(String(product.vendorId), 'Product review update', 'Your product "' + String(product.name || 'product') + '" was ' + String(b.status) + ' by marketplace admin.', 'product', '/');
+    if (ok && product?.vendorId) await notifyUser(String(product.vendorId), 'Product review update', 'Your product "' + String(product.name || 'product') + '" was ' + String(b.status) + ' by marketplace admin.', 'vendor', '/?view=vendor&tab=products', { productId: params.id, tab: 'products' });
     return ok ? json({ updated: true }) : fail('Product not found.', 404);
   }],
   'PUT /api/admin/products/:id': [...admin, async ({ params, body }) => {
@@ -4844,27 +5445,47 @@ export const handler = router({
         : 'Payment for order ' + String(existing.orderNumber) + ' is still awaiting verification. Your order has not been marked as paid.';
       await notifyUser(String(existing.customerUserId), title, message, 'order', '/?view=orders&orderId=' + encodeURIComponent(params.id));
     }
+    if (decision === 'rejected') {
+      const rejectedEmail = await resolveOrderCustomerEmail(existing);
+      if (rejectedEmail) {
+        void sendEmail(
+          rejectedEmail,
+          `Action needed: Payment not confirmed for order ${existing.orderNumber}`,
+          emailShell(
+            'PAYMENT VERIFICATION UPDATE',
+            `Payment could not be verified for ${String(existing.orderNumber || '')}`,
+            'Please review payment details',
+            `<p>Hello <b>${htmlSafe(existing.customerName || 'Customer')}</b>,</p>
+             <p>Our team could not verify payment for order <b>${htmlSafe(existing.orderNumber)}</b>.</p>
+             ${reason ? `<p><b>Admin note:</b> ${htmlSafe(reason)}</p>` : ''}
+             <p>Open <b>My Orders &amp; History</b> to check your payment details or resubmit your transaction reference.</p>`
+          ),
+          { role: 'customer', orderId: existing.id, orderNumber: String(existing.orderNumber || ''), recipientName: String(existing.customerName || ''), trigger: 'payment_rejected' }
+        );
+      }
+    }
     return json({ updated: true, paymentStatus: nextStatus, message: decision === 'rejected' ? 'Payment rejected. The order remains unpaid.' : 'Payment left pending. The order remains unpaid.' });
   }],
   'PUT /api/admin/orders/:id/payment': [...admin, async ({ params, user, body }) => {
     const [existing] = await db.get<OrderRecord>('orders', [params.id], { consistent: true });
     if (!existing) return fail('Order not found.', 404);
     if (existing.paymentStatus === 'completed') {
-      return json({ updated: true, alreadyPaid: true, notificationsSent: !!existing.paymentNotificationSentAt, message: 'This order is already marked as paid.' });
+      return json({ updated: true, alreadyPaid: true, order: existing, notificationsSent: !!existing.paymentNotificationSentAt, message: 'This order is already marked Successfully Paid.' });
     }
     if (existing.status === 'Cancelled' || existing.status === 'Refunded' || (existing as Record<string, unknown>).refundedAt) {
       return fail('A cancelled or refunded order cannot be marked as paid.');
     }
-    const b = body as { manualConfirmation?: boolean; confirmationNote?: string };
-    const manualPaystackConfirmation = existing.paymentMethod === 'Paystack' && b.manualConfirmation === true;
+    const b = (body && typeof body === 'object' ? body : {}) as { manualConfirmation?: boolean; confirmationNote?: string };
+    const methodKind = classifyPaymentMethod(existing.paymentMethod);
+    const manualPaystackConfirmation = methodKind === 'paystack' && b.manualConfirmation === true;
     const confirmationNote = String(b.confirmationNote || '').trim().slice(0, 500);
     if (manualPaystackConfirmation && confirmationNote.length < 8) return fail('Add a short audit note confirming that you checked the matching successful transaction in your Paystack dashboard.');
     let paymentGatewayFee = Number((existing as Record<string, unknown>).paymentGatewayFee || 0);
     let paymentGatewayFeeSource = String((existing as Record<string, unknown>).paymentGatewayFeeSource || '');
     let paymentConfirmationMethod =
-      existing.paymentMethod === 'Paystack'
+      methodKind === 'paystack'
         ? 'Paystack server verification'
-        : existing.paymentMethod === 'Crypto'
+        : methodKind === 'crypto'
           ? 'Admin cryptocurrency receipt confirmation'
           : 'Admin bank receipt confirmation';
     if (manualPaystackConfirmation) {
@@ -4872,7 +5493,7 @@ export const handler = router({
       if (!reference) return fail('This Paystack order has no transaction reference. It cannot be manually confirmed without a reference.');
       paymentConfirmationMethod = 'Admin-confirmed after Paystack dashboard review';
       paymentGatewayFeeSource = 'Admin-confirmed; gateway fee not independently verified';
-    } else if (existing.paymentMethod === 'Paystack') {
+    } else if (methodKind === 'paystack') {
       const reference = String((existing as Record<string, unknown>).paystackReference || '').trim();
       if (!reference) return fail('This Paystack order has no transaction reference. Do not confirm it manually; contact support.');
       const names = await secrets.listSecretNames();
@@ -4903,25 +5524,48 @@ export const handler = router({
       }
       paymentGatewayFee = Math.max(0, Number(payment.fees || 0) / 100);
       paymentGatewayFeeSource = 'Paystack verified transaction';
-    } else if (existing.paymentMethod !== 'Bank transfer' && existing.paymentMethod !== 'Crypto') {
+    } else if (methodKind !== 'bank' && methodKind !== 'crypto') {
       return fail('This payment method cannot be manually overridden here. Use its official verification process. The order remains unpaid.');
     }
     const completedAt = new Date().toISOString();
+    const reviewNote =
+      confirmationNote ||
+      (methodKind === 'crypto'
+        ? 'Admin confirmed USDT / cryptocurrency receipt on-chain.'
+        : 'Admin confirmed manual bank transfer receipt.');
     const [paymentUpdated] = await db.tx.update('orders', [{ id: params.id, record: {
       paymentStatus: 'completed',
       paymentCompletedAt: completedAt,
+      paymentReviewedAt: completedAt,
+      paymentReviewedBy: user!.userId,
+      paymentRejectedAt: null,
+      paymentReviewNote: reviewNote,
       paymentConfirmedBy: user!.userId,
       paymentConfirmationMethod,
-      ...(existing.paymentMethod === 'Paystack'
+      updatedAt: completedAt,
+      ...(methodKind === 'paystack'
         ? { paymentGatewayFee, paymentGatewayFeeSource, ...(manualPaystackConfirmation ? { paymentConfirmationNote: confirmationNote } : {}) }
-        : { paymentGatewayFeeSource: existing.paymentMethod === 'Crypto' ? 'Admin-confirmed crypto transfer' : 'Admin-confirmed manual bank transfer' })
+        : { paymentGatewayFeeSource: methodKind === 'crypto' ? 'Admin-confirmed crypto transfer' : 'Admin-confirmed manual bank transfer' })
     }, if: { paymentStatus: existing.paymentStatus } }], { patch: true });
     if (!paymentUpdated) {
       const [latest] = await db.get<OrderRecord>('orders', [params.id], { consistent: true });
-      if (latest?.paymentStatus === 'completed') return json({ updated: true, alreadyPaid: true, message: 'This order payment was already confirmed.' });
+      if (latest?.paymentStatus === 'completed') return json({ updated: true, alreadyPaid: true, order: latest, message: 'This order payment was already confirmed.' });
       return fail('The payment status changed while you were reviewing it. Refresh the order and try again.', 409);
     }
-    const updatedOrder = { ...existing, paymentStatus: 'completed', paymentCompletedAt: completedAt, paymentConfirmationMethod, paymentGatewayFee, paymentGatewayFeeSource } as OrderRecord;
+    const updatedOrder = {
+      ...existing,
+      paymentStatus: 'completed',
+      paymentCompletedAt: completedAt,
+      paymentReviewedAt: completedAt,
+      paymentReviewedBy: user!.userId,
+      paymentRejectedAt: null,
+      paymentReviewNote: reviewNote,
+      paymentConfirmedBy: user!.userId,
+      paymentConfirmationMethod,
+      paymentGatewayFee,
+      paymentGatewayFeeSource,
+      updatedAt: completedAt,
+    } as OrderRecord;
     if (updatedOrder.status === 'Completed') await recordAffiliateCommissions(updatedOrder);
     const result = existing.paymentNotificationSentAt
       ? { sent: true, attempted: 0, customerSent: true, customerEmailProvided: Boolean(existing.email), adminSent: true, vendorsSentCount: 0, vendorsAttemptedCount: 0, failures: [], results: [] }
@@ -4930,22 +5574,27 @@ export const handler = router({
       await db.tx.update('orders', [{ id: params.id, record: { paymentNotificationSentAt: new Date().toISOString() } }], { patch: true });
     }
     if (existing.customerUserId && !(existing as Record<string, unknown>).paymentInAppNotificationSentAt) {
-      await notifyUser(String(existing.customerUserId), 'Payment confirmed', 'Payment for order ' + String(existing.orderNumber) + ' has been confirmed.', 'order', '/?view=orders&orderId=' + encodeURIComponent(params.id));
+      await notifyUser(String(existing.customerUserId), 'Payment confirmed', 'Payment for order ' + String(existing.orderNumber) + ' is now Successfully Paid.', 'order', '/?view=orders&orderId=' + encodeURIComponent(params.id), { orderId: params.id });
       await db.tx.update('orders', [{ id: params.id, record: { paymentInAppNotificationSentAt: new Date().toISOString() } }], { patch: true });
+    }
+    const confirmedVendorIds = [...new Set((Array.isArray(existing.items) ? existing.items : []).map(item => String(item.vendorId || '')).filter(Boolean))];
+    for (const vendorId of confirmedVendorIds) {
+      await notifyUser(vendorId, 'Order payment confirmed', `Payment for order ${String(existing.orderNumber)} was confirmed by admin.`, 'vendor', '/?view=vendor&tab=orders', { orderId: params.id, tab: 'orders' });
     }
     return json({
       updated: true,
-      verifiedByPaystack: existing.paymentMethod === 'Paystack',
+      order: updatedOrder,
+      verifiedByPaystack: methodKind === 'paystack',
       notificationsSent: result.sent,
       attempted: result.attempted,
       emailDelivery: result,
       message: manualPaystackConfirmation
-        ? 'Admin confirmed receipt after checking the Paystack dashboard. Payment marked successful and notification emails were triggered.'
-        : existing.paymentMethod === 'Paystack'
-          ? 'Paystack payment verified successfully. Order marked as paid and notification emails were triggered.'
-          : existing.paymentMethod === 'Crypto'
-            ? 'Cryptocurrency payment confirmed by admin. Order marked as paid and notification emails were triggered.'
-            : 'Manual bank transfer confirmed by admin. Order marked as paid and notification emails were triggered.'
+        ? 'Admin confirmed receipt after checking the Paystack dashboard. Status changed to Successfully Paid and emails were triggered.'
+        : methodKind === 'paystack'
+          ? 'Paystack payment verified successfully. Status changed to Successfully Paid and emails were triggered.'
+          : methodKind === 'crypto'
+            ? 'Cryptocurrency payment confirmed. Status changed from Pending Payment to Successfully Paid.'
+            : 'Manual bank transfer confirmed. Status changed from Pending Payment to Successfully Paid.'
     });
   }],
   'GET /api/admin/email-status': [...admin, async () => {
@@ -4955,9 +5604,10 @@ export const handler = router({
     const fromRaw = hasFromAddress ? await secrets.readSecret('EMAIL_FROM') : '';
     const parsedFrom = fromRaw ? parseFromAddress(fromRaw) : { email: '' };
     const fromValid = Boolean(parsedFrom.email && isValidEmail(parsedFrom.email));
+    const activitySettings = await getEmailActivitySettings();
     const logs = (await listAll<Record<string, unknown>>('email_logs'))
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
-      .slice(0, 60);
+      .slice(0, 120);
     return json({
       configured: hasApiKey && hasFromAddress && fromValid,
       provider: 'SendGrid',
@@ -4965,7 +5615,53 @@ export const handler = router({
       hasFromAddress,
       fromAddress: parsedFrom.email,
       adminRecipient: ADMIN_EMAILS[0],
+      activitySettings,
       logs
+    });
+  }],
+  'PUT /api/admin/email-settings': [...admin, async ({ body }) => {
+    const normalized = {
+      ...normalizeEmailActivitySettings(body),
+      id: 'email_activities',
+      updatedAt: new Date().toISOString(),
+    };
+    const [existing] = await db.get<Record<string, unknown>>('settings', ['email_activities']);
+    if (existing) {
+      await db.tx.update('settings', [{ id: 'email_activities', record: normalized }], { patch: true });
+    } else {
+      await db.tx.add('settings', [normalized]);
+    }
+    return json({
+      updated: true,
+      activitySettings: normalizeEmailActivitySettings(normalized),
+      message: 'SendGrid email activity triggers saved.',
+    });
+  }],
+  'POST /api/admin/email-test': [...admin, async ({ body }) => {
+    const b = (body && typeof body === 'object' ? body : {}) as { recipient?: unknown };
+    const recipient = String(b.recipient || ADMIN_EMAILS[0]).trim();
+    if (!isValidEmail(recipient)) {
+      return fail('Enter a valid recipient email address for the SendGrid test email.');
+    }
+    const html = emailShell(
+      'SENDGRID LIVE VERIFICATION · YAKAJI DIGITAL HUB',
+      'SendGrid transactional email test successful',
+      `Triggered by marketplace owner at ${new Date().toLocaleString('en-NG')}`,
+      `<p>Your <b>Yakaji Digital Hub</b> SendGrid transactional email pipeline is active and delivering messages for orders, payment confirmations, fulfilment updates, and password reset codes.</p>`
+    );
+    const result = await sendEmail(
+      recipient,
+      'Yakaji Digital Hub — SendGrid Live Test Email',
+      html,
+      { role: 'admin', recipientName: 'Marketplace Admin', trigger: 'admin_test_email' }
+    );
+    return json({
+      sent: result.sent,
+      status: result.status,
+      messageId: result.messageId || '',
+      message: result.sent
+        ? `Live SendGrid test email sent to ${recipient}.`
+        : result.reason || 'Could not send test email via SendGrid.',
     });
   }],
   'POST /api/admin/orders/:id/resend-emails': [...admin, async ({ params }) => {
@@ -5122,6 +5818,14 @@ export const handler = router({
       const delivery = await notifyPaymentCompleted(latestOrder, { trigger: 'admin_order_update' });
       if (delivery.sent) {
         await db.tx.update('orders', [{ id: params.id, record: { paymentNotificationSentAt: new Date().toISOString() } }], { patch: true });
+      }
+      if (existing.customerUserId && !(existing as Record<string, unknown>).paymentInAppNotificationSentAt) {
+        await notifyUser(String(existing.customerUserId), 'Payment confirmed', 'Payment for order ' + String(existing.orderNumber) + ' is now Successfully Paid.', 'order', '/?view=orders&orderId=' + encodeURIComponent(params.id), { orderId: params.id });
+        await db.tx.update('orders', [{ id: params.id, record: { paymentInAppNotificationSentAt: new Date().toISOString() } }], { patch: true });
+      }
+      const paidVendorIds = [...new Set((Array.isArray(existing.items) ? existing.items : []).map(item => String(item.vendorId || '')).filter(Boolean))];
+      for (const vendorId of paidVendorIds) {
+        await notifyUser(vendorId, 'Order payment confirmed', `Payment for order ${String(existing.orderNumber)} was confirmed.`, 'vendor', '/?view=vendor&tab=orders', { orderId: params.id, tab: 'orders' });
       }
     }
 
@@ -5354,7 +6058,7 @@ export const handler = router({
     let delivered = 0;
     for (const recipientId of targets) {
       try {
-        await notifyUser(recipientId, title, message, 'announcement', '/', {
+        await notifyUser(recipientId, title, message, 'announcement', '/?view=announcements&announcementId=' + encodeURIComponent(id), {
           announcementId: id,
           audience,
         });
@@ -5463,26 +6167,106 @@ export const handler = router({
     } else if (existing.customerId !== user!.userId || existing.vendorId !== vendorId) return fail('Conversation access denied.', 403);
     return json({ conversationId, productId, productName: String(product.name || 'Product'), vendorName: String(vendor.shopName || 'Vendor') });
   }],
+  'POST /api/chat/media': [requireAuth(), async ({ user, body }) => {
+    const b = (body && typeof body === 'object' ? body : {}) as {
+      conversationId?: string;
+      fileName?: string;
+      contentType?: string;
+      base64?: string;
+      durationSec?: number;
+    };
+    const conversationId = String(b.conversationId || '').trim();
+    if (!conversationId) return fail('Select a conversation before attaching media.');
+    const [conversation] = await db.get<Record<string, unknown>>('chat_conversations', [conversationId]);
+    if (!conversation || (conversation.customerId !== user!.userId && conversation.vendorId !== user!.userId)) {
+      return fail('Conversation not found or access denied.', 403);
+    }
+    const checked = validateChatMediaUpload({
+      fileName: b.fileName,
+      contentType: b.contentType,
+      base64: b.base64,
+      durationSec: b.durationSec,
+    });
+    if (!checked.ok) return fail(checked.error);
+    const storagePath = `chat-media/${conversationId}/${user!.userId}/${safeId()}-${checked.fileName}`;
+    const [ok] = await storage.write([{ path: storagePath, content: checked.cleanBase64, contentType: checked.mimeType }]);
+    if (!ok) return fail('Could not upload attachment. Please try again.', 500);
+    const [signed] = await storage.url([storagePath]);
+    return json({
+      attachment: {
+        path: storagePath,
+        url: signed?.url || '',
+        kind: checked.kind,
+        mimeType: checked.mimeType,
+        fileName: checked.fileName,
+        sizeBytes: checked.sizeBytes,
+        ...(checked.durationSec !== undefined ? { durationSec: checked.durationSec } : {}),
+      } satisfies ChatAttachment,
+    }, 201);
+  }],
   'GET /api/chat/messages': [requireAuth(), async ({ user, query }) => {
     const conversationId = String(query.conversationId || '');
     const [conversation] = await db.get<Record<string, unknown>>('chat_conversations', [conversationId]);
     if (!conversation || (conversation.customerId !== user!.userId && conversation.vendorId !== user!.userId)) return fail('Conversation not found or access denied.', 404);
-    const messages = (await listAll<Record<string, unknown>>('chat_messages')).filter(row => row.conversationId === conversationId).sort((a,b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+    const rawMessages = (await listAll<Record<string, unknown>>('chat_messages'))
+      .filter(row => row.conversationId === conversationId)
+      .sort((a,b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+    const allPaths = [...new Set(rawMessages.flatMap((m) => normalizeChatAttachments(m.attachments).map((a) => a.path)).filter(Boolean))];
+    const signedEntries = allPaths.length ? await storage.url(allPaths) : [];
+    const signedMap = new Map(signedEntries.map((entry) => [entry.path, entry.url]));
+    const messages = rawMessages.map((m) => {
+      const atts = normalizeChatAttachments(m.attachments).map((att) => ({
+        ...att,
+        url: signedMap.get(att.path) || att.url || '',
+      }));
+      return atts.length ? { ...m, attachments: atts } : m;
+    });
     return json({ conversation, messages });
   }],
   'POST /api/chat/messages': [requireAuth(), async ({ user, body }) => {
-    const b = body as { conversationId?: string; message?: string };
-    const conversationId = String(b.conversationId || ''), message = String(b.message || '').trim();
-    if (!message || message.length > 2000) return fail('Write a message of up to 2,000 characters.');
+    const b = (body && typeof body === 'object' ? body : {}) as {
+      conversationId?: string;
+      message?: string;
+      attachments?: unknown;
+    };
+    const conversationId = String(b.conversationId || '').trim();
     const [conversation] = await db.get<Record<string, unknown>>('chat_conversations', [conversationId]);
     if (!conversation || (conversation.customerId !== user!.userId && conversation.vendorId !== user!.userId)) return fail('Conversation not found or access denied.', 404);
+    const validated = validateChatMessageInput({
+      message: b.message,
+      attachments: b.attachments,
+    });
+    if (!validated.ok) return fail(validated.error);
+    const allowedPrefix = `chat-media/${conversationId}/${user!.userId}/`;
+    const safeAttachments = validated.attachments.filter((att) => att.path.startsWith(allowedPrefix));
+    if (validated.attachments.length > 0 && safeAttachments.length !== validated.attachments.length) {
+      return fail('Invalid attachment ownership for this conversation.', 403);
+    }
     const senderRole = conversation.customerId === user!.userId ? 'customer' : 'vendor';
     const receiverId = senderRole === 'customer' ? String(conversation.vendorId) : String(conversation.customerId);
     const id = safeId(), createdAt = new Date().toISOString();
-    const [saved] = await db.tx.add('chat_messages', [{ id, conversationId, senderId: user!.userId, senderRole, senderName: user!.name || user!.email || 'Marketplace user', message, createdAt }]);
+    const [saved] = await db.tx.add('chat_messages', [{
+      id,
+      conversationId,
+      senderId: user!.userId,
+      senderRole,
+      senderName: user!.name || user!.email || 'Marketplace user',
+      message: validated.message,
+      ...(safeAttachments.length ? { attachments: safeAttachments } : {}),
+      createdAt,
+    }]);
     if (!saved) return fail('Your message could not be saved. Please try sending it again.', 500);
-    await db.tx.update('chat_conversations', [{ id: conversationId, record: { lastMessage: message.slice(0,180), lastSenderId: user!.userId, updatedAt: createdAt } }], { patch: true });
-    await notifyUser(receiverId, senderRole === 'customer' ? 'New customer message' : 'New vendor reply', message, 'chat', '/?view=chat&conversationId=' + encodeURIComponent(conversationId));
+    const previewText = buildChatConversationPreview(validated.message, safeAttachments);
+    await db.tx.update('chat_conversations', [{ id: conversationId, record: { lastMessage: previewText, lastSenderId: user!.userId, updatedAt: createdAt } }], { patch: true });
+    await notifySupportSubscribers('user_notifications', receiverId, { event: 'chat_message', conversationId });
+    await notifyUser(
+      receiverId,
+      senderRole === 'customer' ? 'New customer message' : 'New vendor reply',
+      previewText,
+      'chat',
+      '/?view=chat&conversationId=' + encodeURIComponent(conversationId),
+      { conversationId }
+    );
     return json({ sent: true, id, createdAt, conversationId, receiverNotified: true }, 201);
   }],
 

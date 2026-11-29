@@ -88,7 +88,7 @@ export const VERIFICATION_TIERS: ReadonlyArray<VerificationTierConfig> = [
     audience: 'For new & independent shops',
     summary: 'Essential verification badge, custom cover banner, discounts, and up to 20 listings.',
     features: [
-      'Blue verified tick on shop profile & Vendor Shops directory',
+      'Blue verified tick on shop profile & View Shops directory',
       'Up to 20 product listings & 5 photos per product',
       'Shop cover banner upload + product sale discounts',
       'Up to 3 active checkout coupons + Orders CSV export',
@@ -160,7 +160,7 @@ export const VERIFICATION_TIERS: ReadonlyArray<VerificationTierConfig> = [
     audience: 'For high-volume marketplace sellers',
     summary: 'Priority directory placement, top product revenue analytics, and up to 25% affiliate campaigns.',
     features: [
-      'Everything in Plus + Priority placement in Vendor Shops directory',
+      'Everything in Plus + Priority placement in View Shops directory',
       'Up to 200 product listings, 12 photos & promo videos per item',
       'Up to 50 active checkout coupons + full 5%–25% affiliate caps',
       'Top-selling product revenue breakdown in analytics',
@@ -196,7 +196,7 @@ export const VERIFICATION_TIERS: ReadonlyArray<VerificationTierConfig> = [
     audience: 'For flagship & enterprise merchants',
     summary: 'Unlimited listings & coupons, 20 photos per item, top showcase spotlight, and concierge care.',
     features: [
-      'Everything in Premium + Top spotlight across Home & Vendor Shops',
+      'Everything in Premium + Top spotlight across Home & View Shops',
       'Unlimited product listings & up to 20 photos + videos per listing',
       'Unlimited active checkout coupons + full 25% affiliate recruitment',
       'Full revenue analytics, Top Products intelligence & CSV export',

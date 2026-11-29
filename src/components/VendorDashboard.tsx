@@ -13,6 +13,7 @@ import {
   Lock,
   LogIn,
   Megaphone,
+  MessageSquare,
   Package,
   Plus,
   RefreshCw,
@@ -32,6 +33,7 @@ import { VerifiedShopBadge } from './VerifiedShopBadge';
 import { VendorAnnouncementPanel } from './VendorAnnouncementPanel';
 import { VendorVerificationWizard } from './VendorVerificationWizard';
 import { isAnnouncementActive } from '../utils/announcements';
+import { formatPaymentStatusLabel } from '../utils/cryptoQrAndEmail';
 import {
   getVendorEntitlements,
   type VendorVerificationKycPayload,
@@ -209,6 +211,7 @@ export function VendorDashboard({
   onPublishVendorAnnouncement,
   onCancelVendorAnnouncement,
   onRefreshVendorAnnouncements,
+  onOpenMessages,
 }: {
   user: VendorUser | null;
   vendor: VendorAccount | null;
@@ -289,6 +292,7 @@ export function VendorDashboard({
   onPublishVendorAnnouncement: (e: FormEvent) => Promise<void>;
   onCancelVendorAnnouncement: (id: string) => Promise<void>;
   onRefreshVendorAnnouncements: () => Promise<void>;
+  onOpenMessages?: () => void;
 }) {
   const [activeTab, setActiveTab] = useState<VendorTab>('overview');
   const [productSearch, setProductSearch] = useState('');
@@ -581,6 +585,11 @@ export function VendorDashboard({
                 </div>
               </div>
               <div className="seller-header-actions">
+                {onOpenMessages && (
+                  <button type="button" className="secondary-btn" onClick={onOpenMessages}>
+                    <MessageSquare size={15} /> Messages
+                  </button>
+                )}
                 <button type="button" className="secondary-btn" onClick={() => openPublicShop(vendor.id)}>
                   <Store size={15} /> View storefront
                 </button>
@@ -1400,6 +1409,18 @@ export function VendorDashboard({
                               >
                                 {o.status}
                               </span>
+                              <span
+                                className={
+                                  'status ' +
+                                  (o.paymentStatus === 'completed'
+                                    ? 'approved'
+                                    : o.paymentStatus === 'rejected'
+                                      ? 'rejected'
+                                      : 'pending')
+                                }
+                              >
+                                {formatPaymentStatusLabel(o.paymentStatus)}
+                              </span>
                             </div>
                             <small>
                               {o.customerName} · {totalQty} item{totalQty === 1 ? '' : 's'} · {o.paymentMethod} ·{' '}
@@ -1788,7 +1809,7 @@ export function VendorDashboard({
                       showLabel
                     />
                   </h2>
-                  <p>Customize how customers see your storefront when browsing Vendor Shops and following your brand.</p>
+                  <p>Customize how customers see your storefront when browsing View Shops and following your brand.</p>
                 </div>
                 <div className="seller-header-actions">
                   <button type="button" className="secondary-btn" onClick={() => setActiveTab('verification')}>

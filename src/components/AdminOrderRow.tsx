@@ -20,6 +20,7 @@ import {
   type AdminOrderDetailRecord,
   type AdminOrderLineItem,
 } from '../utils/adminOrderDetails';
+import { classifyPaymentMethod } from '../utils/cryptoQrAndEmail';
 
 export type AdminOrderItem = AdminOrderLineItem;
 export type AdminOrderRecord = AdminOrderDetailRecord;
@@ -99,7 +100,7 @@ export function AdminOrderRow({
   paymentStatusLabel: (status?: string) => string;
   onChangeStatus: (id: string, status: string) => void;
   onUpdateOrder?: (id: string, patch: AdminOrderPatchPayload) => Promise<void> | void;
-  onConfirmPayment: (id: string, manualPaystack?: boolean) => void;
+  onConfirmPayment: (id: string, manualPaystack?: boolean) => Promise<void> | void;
   onReviewPayment: (id: string, decision: 'pending' | 'rejected') => void;
   onResendEmails?: (id: string) => void;
   onOpenDetails?: (order: AdminOrderRecord) => void;
@@ -112,7 +113,16 @@ export function AdminOrderRow({
   const [trackingNumber, setTrackingNumber] = useState(order.trackingNumber || '');
   const [adminNote, setAdminNote] = useState(order.adminNote || '');
   const [savingTracking, setSavingTracking] = useState(false);
-  const [confirmTransferArmed, setConfirmTransferArmed] = useState(false);
+  const [confirmingPayment, setConfirmingPayment] = useState(false);
+
+  async function triggerConfirmPayment(manualPaystack = false) {
+    setConfirmingPayment(true);
+    try {
+      await onConfirmPayment(order.id, manualPaystack);
+    } finally {
+      setConfirmingPayment(false);
+    }
+  }
 
   useEffect(() => {
     setCourier(order.courier || '');
@@ -136,6 +146,7 @@ export function AdminOrderRow({
     : overdueNew || ['Cancelled', 'Refunded', 'Returned'].includes(order.status)
       ? 'rejected'
       : '';
+  const methodKind = classifyPaymentMethod(order.paymentMethod);
   const canVerifyPayment =
     order.paymentStatus !== 'completed' && !['Cancelled', 'Refunded'].includes(order.status);
   const nextStage = NEXT_STAGE_MAP[order.status];
@@ -217,6 +228,29 @@ export function AdminOrderRow({
 
           {mode !== 'payment' ? (
             <>
+              {canVerifyPayment && (methodKind === 'bank' || methodKind === 'crypto') && (
+                <button
+                  type="button"
+                  className={
+                    methodKind === 'bank'
+                      ? 'primary-btn compact-btn mark-paid-btn'
+                      : 'secondary-btn compact-btn'
+                  }
+                  disabled={confirmingPayment}
+                  onClick={() => void triggerConfirmPayment()}
+                >
+                  {confirmingPayment ? (
+                    'Updating...'
+                  ) : methodKind === 'crypto' ? (
+                    'Confirm crypto payment'
+                  ) : (
+                    <>
+                      <CheckCircle2 size={14} aria-hidden="true" />
+                      <span>Mark as Successfully Paid</span>
+                    </>
+                  )}
+                </button>
+              )}
               {nextStage && (
                 <button
                   type="button"
@@ -242,34 +276,33 @@ export function AdminOrderRow({
           ) : (
             canVerifyPayment && (
               <div className="compact-pay-quick-actions">
-                {order.paymentMethod === 'Paystack' && (
+                {methodKind === 'paystack' && (
                   <button
                     type="button"
                     className="primary-btn compact-btn"
-                    onClick={() => onConfirmPayment(order.id)}
+                    disabled={confirmingPayment}
+                    onClick={() => void triggerConfirmPayment()}
                   >
-                    Verify Paystack
+                    {confirmingPayment ? 'Verifying...' : 'Verify Paystack'}
                   </button>
                 )}
-                {(order.paymentMethod === 'Bank transfer' || order.paymentMethod === 'Crypto') && (
+                {(methodKind === 'bank' || methodKind === 'crypto') && (
                   <button
                     type="button"
-                    className="primary-btn compact-btn"
-                    onClick={() => {
-                      if (!confirmTransferArmed) {
-                        setConfirmTransferArmed(true);
-                        window.setTimeout(() => setConfirmTransferArmed(false), 5000);
-                        return;
-                      }
-                      setConfirmTransferArmed(false);
-                      onConfirmPayment(order.id);
-                    }}
+                    className="primary-btn compact-btn mark-paid-btn"
+                    disabled={confirmingPayment}
+                    onClick={() => void triggerConfirmPayment()}
                   >
-                    {confirmTransferArmed
-                      ? 'Tap again to confirm'
-                      : order.paymentMethod === 'Crypto'
-                        ? 'Confirm crypto'
-                        : 'Confirm transfer'}
+                    {confirmingPayment ? (
+                      'Updating...'
+                    ) : methodKind === 'crypto' ? (
+                      'Confirm crypto'
+                    ) : (
+                      <>
+                        <CheckCircle2 size={14} aria-hidden="true" />
+                        <span>Mark as Successfully Paid</span>
+                      </>
+                    )}
                   </button>
                 )}
               </div>
@@ -640,7 +673,7 @@ export function AdminOrderRow({
 
             {canVerifyPayment ? (
               <div className="hero-buttons">
-                {order.paymentMethod === 'Paystack' && (
+                {methodKind === 'paystack' && (
                   <>
                     <button type="button" className="primary-btn" onClick={() => onConfirmPayment(order.id)}>
                       Verify Paystack automatically
@@ -654,30 +687,26 @@ export function AdminOrderRow({
                     </button>
                   </>
                 )}
-                {(order.paymentMethod === 'Bank transfer' || order.paymentMethod === 'Crypto') && (
+                {(methodKind === 'bank' || methodKind === 'crypto') && (
                   <button
                     type="button"
-                    className="primary-btn"
-                    onClick={() => {
-                      if (!confirmTransferArmed) {
-                        setConfirmTransferArmed(true);
-                        window.setTimeout(() => setConfirmTransferArmed(false), 5000);
-                        return;
-                      }
-                      setConfirmTransferArmed(false);
-                      onConfirmPayment(order.id);
-                    }}
+                    className="primary-btn mark-paid-btn"
+                    disabled={confirmingPayment}
+                    onClick={() => void triggerConfirmPayment()}
                   >
-                    {confirmTransferArmed
-                      ? order.paymentMethod === 'Crypto'
-                        ? 'Tap again to confirm crypto receipt'
-                        : 'Tap again to confirm bank transfer received'
-                      : order.paymentMethod === 'Crypto'
-                        ? 'Confirm crypto received & mark payment successful'
-                        : 'Confirm received money & mark payment successful'}
+                    {confirmingPayment ? (
+                      'Updating payment status...'
+                    ) : methodKind === 'crypto' ? (
+                      'Confirm crypto received & mark Successfully Paid'
+                    ) : (
+                      <>
+                        <CheckCircle2 size={15} aria-hidden="true" />
+                        <span>Mark as Successfully Paid</span>
+                      </>
+                    )}
                   </button>
                 )}
-                {!['Paystack', 'Bank transfer', 'Crypto', 'Wallet'].includes(order.paymentMethod) && (
+                {methodKind === 'other' && (
                   <button
                     type="button"
                     className="primary-btn"

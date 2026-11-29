@@ -254,7 +254,7 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
       forgotStepBtn.hidden = !isForgot;
       if (isForgot) {
         forgotStepBtn.textContent = isForgotVerify
-          ? 'Need a new code? Send verification code again'
+          ? 'Resend 6-digit verification code to email'
           : 'I already have a 6-digit verification code';
       }
 
@@ -330,9 +330,45 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
       syncUi();
     });
 
-    forgotStepBtn.addEventListener('click', () => {
-      forgotStep = forgotStep === 'request' ? 'verify' : 'request';
-      syncUi();
+    forgotStepBtn.addEventListener('click', async () => {
+      if (busy) return;
+      if (forgotStep === 'request') {
+        forgotStep = 'verify';
+        syncUi();
+        return;
+      }
+      const email = emailInput.value.trim().toLowerCase();
+      if (!email) {
+        forgotStep = 'request';
+        syncUi();
+        showError('Enter your registered email address first.');
+        return;
+      }
+      busy = true;
+      forgotStepBtn.disabled = true;
+      forgotStepBtn.textContent = 'Resending code...';
+      showError('');
+      try {
+        const res = await request<{ sent?: boolean; emailed?: boolean; message?: string }>(
+          'POST',
+          '/api/auth/forgot-password',
+          { email }
+        );
+        showInfo(
+          res.data?.emailed
+            ? `A fresh 6-digit verification code has been sent to ${email}. Enter it below to save your new password.`
+            : res.data?.message || 'Verification code prepared. Check your email or contact support.'
+        );
+        codeInput.focus();
+      } catch (err: any) {
+        showError(err?.message || 'Could not resend verification code. Please try again.');
+      } finally {
+        busy = false;
+        forgotStepBtn.disabled = false;
+        if (forgotStepBtn.isConnected) {
+          forgotStepBtn.textContent = 'Resend 6-digit verification code to email';
+        }
+      }
     });
 
     const switchToLoginWithEmail = () => {
@@ -434,7 +470,12 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
           passwordInput.value = '';
           confirmInput.value = '';
           syncUi(true);
-          showInfo(res.data?.message || 'Enter your 6-digit verification code and new password below.');
+          showInfo(
+            res.data?.emailed
+              ? `A 6-digit verification code has been sent to ${email}. Enter the code and your new password below.`
+              : res.data?.message || 'Enter your 6-digit verification code and new password below.'
+          );
+          codeInput.focus();
         } catch (err: any) {
           showError(err?.message || 'Could not start password reset. Please try again.');
         } finally {

@@ -45,6 +45,17 @@ import {
 import { AnnouncementBoard } from './components/AnnouncementBoard';
 import { AdminCryptoPanel } from './components/AdminCryptoPanel';
 import { CryptoTxVerificationTracker } from './components/CryptoTxVerificationTracker';
+import { CryptoWalletQrPanel } from './components/CryptoWalletQrPanel';
+import { AdminSendGridPanel, type AdminEmailStatusData } from './components/AdminSendGridPanel';
+import { DirectChatModal } from './components/DirectChatModal';
+import { DictateComposerButton, DictationStatusBar } from './components/DictateComposerButton';
+import { useSpeechDictation } from './hooks/useSpeechDictation';
+import { formatPaymentStatusLabel, type EmailActivitySettings } from './utils/cryptoQrAndEmail';
+import {
+  parseNotificationTarget,
+  type ChatAttachment,
+  type ParsedNotificationTarget,
+} from './utils/notificationAndChat';
 import {
   DEFAULT_CRYPTO_SETTINGS,
   DEFAULT_CRYPTO_TRANSFER_FEE_USDT,
@@ -154,7 +165,7 @@ const heroSlides = [
   }
 ];
 const money = (n: number) => new Intl.NumberFormat('en-NG', { style: 'currency', currency: 'NGN', maximumFractionDigits: 0 }).format(n || 0);
-const paymentStatusLabel = (status?: string) => status === 'completed' ? 'Payment Successful' : status === 'rejected' ? 'Payment Rejected' : 'Pending Payment';
+const paymentStatusLabel = (status?: string) => formatPaymentStatusLabel(status);
 const errorText = (e: unknown) => {
   const err = e as { response?: { data?: { error?: string; message?: string } }; message?: string };
   return err?.response?.data?.error || err?.response?.data?.message || err?.message || 'Something went wrong. Please try again.';
@@ -191,6 +202,10 @@ function App() {
   const [chatMessages, setChatMessages] = useState<any[]>([]);
   const [chatDraft, setChatDraft] = useState('');
   const [chatBusy, setChatBusy] = useState(false);
+  const chatOpenRef = useRef(false);
+  chatOpenRef.current = chatOpen;
+  const activeChatIdRef = useRef('');
+  activeChatIdRef.current = activeChatId;
   const [announcement, setAnnouncement] = useState({ title: '', message: '', audience: 'all' });
   const [announcementHistory, setAnnouncementHistory] = useState<any[]>([]);
   const [marketAnnouncements, setMarketAnnouncements] = useState<MarketplaceAnnouncement[]>([]);
@@ -316,7 +331,7 @@ function App() {
   const [expandedHistoryIds, setExpandedHistoryIds] = useState<Record<string, boolean>>({});
   const [detailOrderId, setDetailOrderId] = useState('');
   const [detailOrderFallback, setDetailOrderFallback] = useState<Order | null>(null);
-  const [emailStatus, setEmailStatus] = useState<{ configured?: boolean; hasApiKey?: boolean; hasFromAddress?: boolean; fromAddress?: string; adminRecipient?: string; logs?: any[] } | null>(null);
+  const [emailStatus, setEmailStatus] = useState<AdminEmailStatusData | null>(null);
   const [resendingOrderId, setResendingOrderId] = useState<string | null>(null);
   const [adminSecurity, setAdminSecurity] = useState<{ ownerEmail?: string; hasEnvOverride?: boolean; hasSavedHash?: boolean; lastLoginAt?: string | null } | null>(null);
   const [adminPwForm, setAdminPwForm] = useState({ currentPassword: '', newPassword: '', confirmPassword: '' });
@@ -394,6 +409,20 @@ function App() {
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const isAdmin = Boolean(user?.isAdmin || user?.email?.toLowerCase() === 'salimaminu103@gmail.com');
+  const supportDictation = useSpeechDictation({
+    value: supportDraft,
+    onChange: setSupportDraft,
+    disabled: page !== 'support' || !supportConversation || supportStatus.conversation?.status === 'closed',
+    maxLength: 1500,
+    onError: (msg) => setError(msg),
+  });
+  const adminSupportDictation = useSpeechDictation({
+    value: adminReply,
+    onChange: setAdminReply,
+    disabled: page !== 'admin' || !activeSupportConversation,
+    maxLength: 1500,
+    onError: (msg) => setError(msg),
+  });
 
   function markImageFailed(key: string) {
     setFailedImages(current => (current[key] ? current : { ...current, [key]: true }));
@@ -585,38 +614,139 @@ function App() {
     try { const r = await api.get('/api/notifications'); setUserNotifications(r.data.notifications || []); setUnreadNotifications(Number(r.data.unreadCount || 0)); } catch { /* optional account feature */ }
   }
   async function openNotifications() { if (!user) { await signIn(); return; } await Promise.all([loadNotifications(), loadMarketAnnouncements()]); setNotificationsOpen(true); }
-  async function openNotificationTarget(notification: any) {
-    const id = String(notification.id || '');
-    if (id) await markNotificationRead(id);
-    setNotificationsOpen(false);
-    const link = String(notification.link || '');
-    let params: URLSearchParams;
-    try { params = new URL(link, window.location.origin).searchParams; }
-    catch { params = new URLSearchParams(); }
-    const conversationId = params.get('conversationId') || String(notification.conversationId || '');
-    const orderId = params.get('orderId') || String(notification.orderId || '');
-    const kind = String(notification.kind || '').toLowerCase();
-    if (kind === 'support' || params.get('view') === 'support') {
-      if (conversationId) window.history.replaceState({}, '', window.location.pathname + '?view=support&conversationId=' + encodeURIComponent(conversationId));
-      setSupportConversation(conversationId);
-      if (conversationId) {
-        try { const thread = await api.get('/api/support/messages?conversationId=' + encodeURIComponent(conversationId)); setSupportMessages(thread.data.messages || []); setSupportStatus((current:any) => ({ ...current, conversation: thread.data.conversation })); }
-        catch (e) { setError(errorText(e)); }
+  function scrollToElementSoon(elementId: string) {
+    if (!elementId) return;
+    window.setTimeout(() => {
+      document.getElementById(elementId)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 180);
+  }
+  async function navigateToParsedTarget(target: ParsedNotificationTarget) {
+    if (target.destination === 'support') {
+      if (target.conversationId) {
+        window.history.replaceState(
+          {},
+          '',
+          window.location.pathname + '?view=support&conversationId=' + encodeURIComponent(target.conversationId)
+        );
+      }
+      setSupportConversation(target.conversationId);
+      if (target.conversationId) {
+        try {
+          const thread = await api.get('/api/support/messages?conversationId=' + encodeURIComponent(target.conversationId));
+          setSupportMessages(thread.data.messages || []);
+          setSupportStatus((current: any) => ({ ...current, conversation: thread.data.conversation }));
+        } catch (e) {
+          setError(errorText(e));
+        }
       }
       setPage('support');
       return;
     }
-    if (kind === 'chat' || conversationId) {
-      await openChatInbox(undefined, conversationId);
+    if (target.destination === 'chat') {
+      await openChatInbox(undefined, target.conversationId);
       return;
     }
-    if (kind === 'order' || orderId || params.get('view') === 'orders') {
-      setHighlightedOrderId(orderId);
+    if (target.destination === 'orders') {
+      setHighlightedOrderId(target.orderId);
       setPage('orders');
-      void loadCustomerOrders();
+      await loadCustomerOrders();
       return;
     }
-    flash('This notification has been marked as read.');
+    if (target.destination === 'wallet') {
+      await openWallet();
+      if (target.section) scrollToElementSoon(target.section);
+      return;
+    }
+    if (target.destination === 'vendor') {
+      if (target.tab) setVendorRequestedTab(target.tab);
+      await openVendor();
+      return;
+    }
+    if (target.destination === 'affiliate') {
+      await openAffiliate();
+      return;
+    }
+    if (target.destination === 'admin-history') {
+      if (isAdmin) {
+        await openAdminOrderHistory();
+      } else {
+        navigateHome();
+      }
+      return;
+    }
+    if (target.destination === 'admin') {
+      if (!isAdmin) {
+        navigateHome();
+        return;
+      }
+      await openAdmin();
+      if (target.orderId) {
+        let matched = orders.find((o) => o.id === target.orderId) || null;
+        if (!matched) {
+          try {
+            const adminOrdersRes = await api.get('/api/admin/orders');
+            const list = Array.isArray(adminOrdersRes.data?.orders) ? (adminOrdersRes.data.orders as Order[]) : [];
+            if (list.length) setOrders(list);
+            matched = list.find((o) => o.id === target.orderId) || null;
+          } catch {
+            /* fall back to section scroll */
+          }
+        }
+        if (matched) {
+          setDetailOrderFallback(matched);
+          setDetailOrderId(matched.id);
+        }
+      }
+      if (target.section) scrollToElementSoon(target.section);
+      return;
+    }
+    if (target.destination === 'shop') {
+      if (target.shopId) openPublicShop(target.shopId);
+      else navigateShops('all');
+      return;
+    }
+    if (target.destination === 'product') {
+      let targetProduct = target.productId ? products.find((p) => p.id === target.productId) || null : null;
+      if (!targetProduct && target.productId) {
+        try {
+          const pr = await api.get('/api/products/' + encodeURIComponent(target.productId));
+          if (pr.data?.product) {
+            targetProduct = pr.data.product as Product;
+          }
+        } catch {
+          /* product may no longer be public */
+        }
+      }
+      if (targetProduct) {
+        openProduct(targetProduct);
+      } else if (isAdmin) {
+        await openAdmin();
+        scrollToElementSoon('admin-products');
+      } else {
+        navigateCatalog();
+      }
+      return;
+    }
+    if (target.destination === 'profile') {
+      await openProfile();
+      return;
+    }
+    if (target.destination === 'announcements') {
+      navigateHome();
+      await loadMarketAnnouncements();
+      window.setTimeout(() => {
+        document.querySelector('.announcement-board-wrap')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 180);
+      return;
+    }
+    navigateHome();
+  }
+  async function openNotificationTarget(notification: any) {
+    const id = String(notification?.id || '');
+    if (id) void markNotificationRead(id);
+    setNotificationsOpen(false);
+    const target = parseNotificationTarget(notification);
+    await navigateToParsedTarget(target);
   }
   async function enablePushNotifications() { try { await notifications.subscribe(); flash('Device notifications enabled.'); } catch (e) { setError(errorText(e)); } }
   async function markNotificationRead(id: string) {
@@ -654,14 +784,50 @@ function App() {
     try { const r = await api.get('/api/chat/messages?conversationId='+encodeURIComponent(id)); setChatMessages(r.data.messages || []); }
     catch (e) { setError(errorText(e)); }
   }
-  async function sendChatMessage(e: FormEvent) {
-    e.preventDefault(); if (!activeChatId || !chatDraft.trim() || chatBusy) return; setChatBusy(true);
+  async function uploadChatMedia(payload: {
+    conversationId: string;
+    fileName: string;
+    contentType: string;
+    base64: string;
+    durationSec?: number;
+  }): Promise<ChatAttachment> {
+    const r = await api.post('/api/chat/media', payload);
+    if (!r.data?.attachment) {
+      throw new Error('Could not upload attachment.');
+    }
+    return r.data.attachment as ChatAttachment;
+  }
+  async function sendChatMessage(payload: {
+    conversationId: string;
+    message: string;
+    attachments: ChatAttachment[];
+  }) {
+    if (!payload.conversationId || chatBusy) return;
+    if (!payload.message.trim() && payload.attachments.length === 0) return;
+    setChatBusy(true);
     try {
-      await api.post('/api/chat/messages', { conversationId: activeChatId, message: chatDraft.trim() });
-      setChatDraft(''); await loadChatMessages(activeChatId);
-      const r = await api.get('/api/chat/conversations'); setChatConversations(r.data.conversations || []);
-      flash('Message sent successfully.');
-    } catch (e) { setError(errorText(e)); } finally { setChatBusy(false); }
+      await api.post('/api/chat/messages', {
+        conversationId: payload.conversationId,
+        message: payload.message.trim(),
+        attachments: payload.attachments,
+      });
+      setChatDraft('');
+      await loadChatMessages(payload.conversationId);
+      const r = await api.get('/api/chat/conversations');
+      setChatConversations(r.data.conversations || []);
+      flash(
+        payload.attachments.some((a) => a.kind === 'audio')
+          ? 'Voice message sent.'
+          : payload.attachments.length
+            ? 'Media message sent.'
+            : 'Message sent successfully.'
+      );
+    } catch (e) {
+      setError(errorText(e));
+      throw e;
+    } finally {
+      setChatBusy(false);
+    }
   }
   async function sendAnnouncement(e: FormEvent) {
     e.preventDefault(); setBusy(true);
@@ -1016,6 +1182,19 @@ function App() {
       if (entity.entity_type === 'support_admin_queue' && isAdmin) {
         api.get('/api/admin/support/conversations').then(r => setSupportConversations(r.data.conversations || [])).catch(() => {});
       }
+      if (entity.entity_type === 'user_notifications' && entity.entity_id === user.userId) {
+        void loadNotifications();
+        void loadMarketAnnouncements();
+        if (entity.data?.title) {
+          flash(`${String(entity.data.title)}: ${String(entity.data.message || '')}`);
+        }
+        if (entity.data?.event === 'chat_message' && chatOpenRef.current) {
+          void api.get('/api/chat/conversations').then(r => setChatConversations(r.data.conversations || [])).catch(() => {});
+          if (entity.data?.conversationId && activeChatIdRef.current === entity.data.conversationId) {
+            void loadChatMessages(String(entity.data.conversationId));
+          }
+        }
+      }
     });
     return () => { conn.disconnect(); supportSocketRef.current = null; };
   }, [user]);
@@ -1023,11 +1202,13 @@ function App() {
     const conn = supportSocketRef.current;
     if (!conn || !conn.connectionId) return;
     const subscriptions = async () => {
+      if (user?.userId) await api.post('/api/subscriptions', { entity_type: 'user_notifications', entity_id: user.userId, connection_id: conn.connectionId });
       if (page === 'support' && supportConversation) await api.post('/api/subscriptions', { entity_type: 'support_conversation', entity_id: supportConversation, connection_id: conn.connectionId });
       if (page === 'admin' && isAdmin) await api.post('/api/subscriptions', { entity_type: 'support_admin_queue', entity_id: 'marketplace', connection_id: conn.connectionId });
     };
     conn.ready.then(subscriptions).catch(() => {});
     return () => {
+      if (user?.userId) void api.post('/api/subscriptions/remove', { entity_type: 'user_notifications', entity_id: user.userId, connection_id: conn.connectionId });
       if (page === 'support' && supportConversation) void api.post('/api/subscriptions/remove', { entity_type: 'support_conversation', entity_id: supportConversation, connection_id: conn.connectionId });
       if (page === 'admin' && isAdmin) void api.post('/api/subscriptions/remove', { entity_type: 'support_admin_queue', entity_id: 'marketplace', connection_id: conn.connectionId });
     };
@@ -1037,14 +1218,27 @@ function App() {
     void loadNotifications();
     void loadMarketAnnouncements();
     const timer = window.setInterval(() => {
-      void loadNotifications();
-      void loadMarketAnnouncements();
-    }, 20000);
+      if (document.visibilityState === 'visible') {
+        void loadNotifications();
+        void loadMarketAnnouncements();
+      }
+    }, 10000);
+    const onFocusRefresh = () => {
+      if (document.visibilityState === 'visible') {
+        void loadNotifications();
+        void loadMarketAnnouncements();
+      }
+    };
+    document.addEventListener('visibilitychange', onFocusRefresh);
     const off = notifications.onMessage(() => {
       void loadNotifications();
       void loadMarketAnnouncements();
     });
-    return () => { window.clearInterval(timer); off(); };
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onFocusRefresh);
+      off();
+    };
   }, [user]);
   useEffect(() => {
     if (!chatOpen) return;
@@ -1083,15 +1277,13 @@ function App() {
     const view = params.get('view');
     const orderId = params.get('orderId') || '';
     const conversationId = params.get('conversationId') || '';
-    if (view === 'orders' || orderId) {
-      notificationDeepLinkHandledRef.current = true;
-      setHighlightedOrderId(orderId);
-      setPage('orders');
-      void loadCustomerOrders();
-    } else if (view === 'chat' || conversationId) {
-      notificationDeepLinkHandledRef.current = true;
-      void openChatInbox(undefined, conversationId);
-    }
+    const section = params.get('section') || '';
+    if (!view && !orderId && !conversationId && !section) return;
+    notificationDeepLinkHandledRef.current = true;
+    const parsed = parseNotificationTarget({
+      link: window.location.pathname + window.location.search,
+    });
+    void navigateToParsedTarget(parsed);
   }, [user]);
   useEffect(() => {
     if (page !== 'orders' || !highlightedOrderId || !customerOrders.some(order => order.id === highlightedOrderId)) return;
@@ -1737,6 +1929,7 @@ function App() {
   }
   async function sendSupportMessage(e: FormEvent) {
     e.preventDefault(); if (!supportDraft.trim() || !supportConversation) return;
+    supportDictation.stopListening();
     setBusy(true);
     try {
       const r = await api.post('/api/support/messages', { conversationId: supportConversation, message: supportDraft.trim() });
@@ -1762,6 +1955,7 @@ function App() {
     const message = adminReply.trim();
     const conversationId = activeSupportConversation;
     if (!message || !conversationId || busy) return;
+    adminSupportDictation.stopListening();
     setBusy(true);
     setError('');
     try {
@@ -1934,8 +2128,29 @@ function App() {
     }
     try {
       const r = await api.put('/api/admin/orders/' + id + '/payment', payload);
+      const patchedOrder = r.data?.order as Partial<Order> | undefined;
+      const completedAt = String(patchedOrder?.paymentCompletedAt || new Date().toISOString());
+      setOrders(current =>
+        current.map(o =>
+          o.id === id
+            ? { ...o, ...(patchedOrder || {}), paymentStatus: 'completed', paymentCompletedAt: completedAt }
+            : o
+        )
+      );
+      setCustomerOrders(current =>
+        current.map(o =>
+          o.id === id
+            ? { ...o, ...(patchedOrder || {}), paymentStatus: 'completed', paymentCompletedAt: completedAt }
+            : o
+        )
+      );
+      setDetailOrderFallback(current =>
+        current && current.id === id
+          ? { ...current, ...(patchedOrder || {}), paymentStatus: 'completed', paymentCompletedAt: completedAt }
+          : current
+      );
       await loadAdmin();
-      flash(r.data.message || 'Payment review completed.');
+      flash(r.data.message || 'Payment confirmed and marked Successfully Paid.');
     } catch (e) { setError(errorText(e)); }
   }
   async function resendOrderEmails(id: string) {
@@ -1947,6 +2162,38 @@ function App() {
       else setError(r.data?.message || 'Some payment emails could not be delivered.');
     } catch (e) { setError(errorText(e)); }
     finally { setResendingOrderId(null); }
+  }
+  async function refreshEmailStatus() {
+    try {
+      const r = await api.get('/api/admin/email-status');
+      if (r.data) setEmailStatus(r.data);
+    } catch (e) { setError(errorText(e)); }
+  }
+  async function saveEmailActivitySettings(nextSettings: EmailActivitySettings) {
+    setError('');
+    try {
+      const r = await api.put('/api/admin/email-settings', nextSettings);
+      if (r.data?.activitySettings) {
+        setEmailStatus((current: any) => ({
+          ...(current || {}),
+          activitySettings: r.data.activitySettings,
+        }));
+      }
+      flash(r.data?.message || 'SendGrid email activity triggers updated.');
+    } catch (e) {
+      setError(errorText(e));
+    }
+  }
+  async function sendAdminTestEmail(recipient: string): Promise<{ sent: boolean; message: string }> {
+    const r = await api.post('/api/admin/email-test', { recipient });
+    await refreshEmailStatus();
+    if (r.data?.sent) {
+      flash(r.data.message || `Test email sent to ${recipient}.`);
+    }
+    return {
+      sent: Boolean(r.data?.sent),
+      message: String(r.data?.message || (r.data?.sent ? 'Test email delivered.' : 'Could not send test email.')),
+    };
   }
   async function openAffiliate() {
     setPage('affiliate');
@@ -2843,7 +3090,7 @@ function App() {
         <div className="market-nav-links">
           <button className={page === 'home' ? 'nav-active' : ''} onClick={navigateHome}>Home</button>
           <button className={page === 'catalog' ? 'nav-active' : ''} onClick={() => navigateCatalog()}>All Products</button>
-          <button className={(page === 'shops' && shopsInitialMode === 'all') || page === 'shop' ? 'nav-active' : ''} onClick={() => navigateShops('all')}>Vendor Shops</button>
+          <button className={(page === 'shops' && shopsInitialMode === 'all') || page === 'shop' ? 'nav-active' : ''} onClick={() => navigateShops('all')}>View Shops</button>
           <button className={page === 'shops' && shopsInitialMode === 'following' ? 'nav-active' : ''} onClick={() => navigateShops('following')}>Following{followedShopIds.length ? ` (${followedShopIds.length})` : ''}</button>
           <button className={page === 'category' && activeCategorySlug === 'digital-products' ? 'nav-active' : ''} onClick={() => navigateCategory('Digital Products')}>Digital Products</button>
           <button className={page === 'category' && activeCategorySlug === 'digital-courses' ? 'nav-active' : ''} onClick={() => navigateCategory('Digital Courses')}>Courses</button>
@@ -2887,7 +3134,7 @@ function App() {
         <div className="mobile-drawer-group">
           <span className="mobile-drawer-label">Marketplace Portals</span>
           <button className="mobile-drawer-item" onClick={navigateHome}><span><Store size={17}/> Marketplace Home</span><ChevronRight size={16}/></button>
-          <button className="mobile-drawer-item" onClick={() => navigateShops('all')}><span><Store size={17}/> Vendor Shops</span><ChevronRight size={16}/></button>
+          <button className="mobile-drawer-item" onClick={() => navigateShops('all')}><span><Store size={17}/> View Shops</span><ChevronRight size={16}/></button>
           <button className="mobile-drawer-item" onClick={() => { setMobileMenuOpen(false); void openVendor(); }}><span><Store size={17}/> Vendor Dashboard</span><ChevronRight size={16}/></button>
           <button className="mobile-drawer-item" onClick={() => { setMobileMenuOpen(false); void openAffiliate(); }}><span><TrendingUp size={17}/> Affiliate Program</span><ChevronRight size={16}/></button>
           <button className="mobile-drawer-item" onClick={() => { setMobileMenuOpen(false); setPage('support'); }}><span><Headphones size={17}/> Help &amp; Live Support</span><ChevronRight size={16}/></button>
@@ -3068,7 +3315,7 @@ function App() {
           <div className="section-head">
             <div>
               <span className="eyebrow">INDEPENDENT STOREFRONTS</span>
-              <h2>{followedShopIds.length ? 'Shops You Follow & Verified Sellers' : 'Verified Vendor Shops'}</h2>
+              <h2>{followedShopIds.length ? 'Shops You Follow & Verified Sellers' : 'Verified Marketplace Shops'}</h2>
               <p>Follow your favorite independent sellers to save their storefronts and browse their latest releases.</p>
             </div>
             <div className="home-shops-cta-group">
@@ -3331,7 +3578,8 @@ function App() {
           {supportStatus.conversation?.status === 'closed' && <div className="checkout-note">This conversation is closed. Start a new chat by reopening Support Centre.</div>}
           <div className="support-messages">{supportMessages.map((m:any)=><div key={m.id} className={'support-message '+m.sender}><small>{m.sender === 'admin' ? 'Yakaji Support' : m.sender === 'customer' ? 'You' : m.sender === 'assistant' ? 'Yakaji AI Assistant' : 'Support'}</small><p>{m.message}</p></div>)}{!supportMessages.length && <p className="muted">Welcome. Ask Yakaji Assistant how to use the marketplace or request a human support agent.</p>}</div>
           <div className="support-chat-actions"><button type="button" className="secondary-btn" onClick={requestHumanSupport} disabled={!supportConversation || supportStatus.conversation?.mode === 'human' || supportStatus.conversation?.status === 'closed'}>Talk to a human agent</button><small>Human support will take over this private conversation and pause AI replies.</small></div>
-          <form className="support-send-row" onSubmit={sendSupportMessage}><input required maxLength={1500} value={supportDraft} onChange={e=>setSupportDraft(e.target.value)} placeholder={supportStatus.conversation?.mode === 'human' ? 'Message the human support team...' : 'Ask Yakaji Assistant a question...'} disabled={!supportConversation || supportStatus.conversation?.status === 'closed'}/><button className="primary-btn" disabled={busy || !supportConversation || supportStatus.conversation?.status === 'closed'}>Send <ArrowRight size={16}/></button></form>
+          <DictationStatusBar listening={supportDictation.listening} interimText={supportDictation.interimText} onStop={supportDictation.stopListening}/>
+          <form className="support-send-row" onSubmit={sendSupportMessage}><input required maxLength={1500} value={supportDraft} onChange={e=>setSupportDraft(e.target.value)} placeholder={supportDictation.listening ? 'Listening — speak now or keep typing...' : supportStatus.conversation?.mode === 'human' ? 'Message or dictate to the human support team...' : 'Ask or dictate a question to Yakaji Assistant...'} disabled={!supportConversation || supportStatus.conversation?.status === 'closed'}/><DictateComposerButton supported={supportDictation.supported} listening={supportDictation.listening} disabled={!supportConversation || supportStatus.conversation?.status === 'closed'} onToggle={supportDictation.toggleListening} compact/><button className="primary-btn" disabled={busy || !supportConversation || supportStatus.conversation?.status === 'closed'}>Send <ArrowRight size={16}/></button></form>
         </>}
       </section>
       <section className="panel"><h2>Refund & Return Policy</h2><p>Contact support within 48 hours after delivery if an item is damaged, incorrect or significantly different from its listing. Keep the product, packaging and proof of purchase while your request is reviewed.</p><p>Digital products and services are generally not returnable after delivery, download, access or activation, except where delivery failed, the product is materially defective or applicable law requires otherwise.</p><p>Refunds are not automatic. The support team reviews each request, may ask for photos or order details, and confirms whether it is approved. Approved refunds are returned through the original payment method where possible. Bank-transfer refunds may require verified bank details.</p><p><b>How to request:</b> Send your order number, reason and supporting evidence through this chat, WhatsApp or email. Do not send passwords, card PINs or OTPs.</p></section>
@@ -3508,6 +3756,7 @@ function App() {
         onPublishVendorAnnouncement={publishVendorAnnouncement}
         onCancelVendorAnnouncement={cancelVendorAnnouncement}
         onRefreshVendorAnnouncements={loadVendorAnnouncements}
+        onOpenMessages={() => void openChatInbox()}
       />
     )}
 
@@ -3733,13 +3982,25 @@ function App() {
                       <button type="button" className="secondary-btn compact-btn" onClick={()=>updateSupportConversationStatus(activeSupportConversation,'active','human')}>Reopen</button>
                     </div>
 
+                    <DictationStatusBar
+                      listening={adminSupportDictation.listening}
+                      interimText={adminSupportDictation.interimText}
+                      onStop={adminSupportDictation.stopListening}
+                    />
                     <form className="support-send-row" onSubmit={sendAdminReply}>
                       <input
                         required
                         maxLength={1500}
                         value={adminReply}
                         onChange={e=>setAdminReply(e.target.value)}
-                        placeholder="Write a private reply to this customer..."
+                        placeholder={adminSupportDictation.listening ? 'Listening — speak your reply...' : 'Write or dictate a private reply to this customer...'}
+                      />
+                      <DictateComposerButton
+                        supported={adminSupportDictation.supported}
+                        listening={adminSupportDictation.listening}
+                        disabled={!activeSupportConversation}
+                        onToggle={adminSupportDictation.toggleListening}
+                        compact
                       />
                       <button type="submit" className="primary-btn" disabled={busy || !activeSupportConversation || !adminReply.trim()}>
                         {busy ? 'Sending…' : 'Send reply'}
@@ -3973,37 +4234,12 @@ function App() {
           )}
         </div>
 
-        <div className="email-delivery-panel">
-          <div className="email-delivery-head">
-            <div>
-              <b>Transactional Emails (SendGrid)</b>
-              <small>
-                {emailStatus?.configured
-                  ? `Active · Sender: ${emailStatus.fromAddress} · Admin report: ${emailStatus.adminRecipient || 'salimaminu103@gmail.com'}`
-                  : 'Waiting for SENDGRID_API_KEY and EMAIL_FROM server environment variables. Paid orders send receipts to Customer, Vendor shop, and Admin.'}
-              </small>
-            </div>
-            <span className={'status ' + (emailStatus?.configured ? 'approved' : 'pending')}>
-              {emailStatus?.configured ? 'SendGrid Connected' : 'Not Configured'}
-            </span>
-          </div>
-          {emailStatus?.logs && emailStatus.logs.length > 0 && (
-            <div className="admin-scroll-list email-log-list">
-              {emailStatus.logs.slice(0, 18).map((log: any) => (
-                <div className="manage-row email-log-row" key={log.id}>
-                  <div className="manage-main">
-                    <b>{log.orderNumber || 'Marketplace'} · {String(log.role || 'recipient').toUpperCase()} ({log.recipient})</b>
-                    <small>{log.subject} · {log.createdAt ? new Date(log.createdAt).toLocaleString() : ''}</small>
-                    {log.reason && <small className="muted">{log.reason}</small>}
-                  </div>
-                  <span className={'status ' + (log.status === 'sent' ? 'approved' : log.status === 'failed' ? 'rejected' : 'pending')}>
-                    {log.status}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        <AdminSendGridPanel
+          emailStatus={emailStatus}
+          onRefresh={refreshEmailStatus}
+          onToggleActivity={saveEmailActivitySettings}
+          onSendTestEmail={sendAdminTestEmail}
+        />
       </section>
 
       <AdminProfitCalendar commissionAnalytics={adminAnalytics?.commissionAnalytics} money={money} />
@@ -4087,14 +4323,16 @@ function App() {
           );
         }) : <p className="muted">No vendor applications yet.</p>}
 
-        <AdminVerificationQueue
-          verifications={adminVerifications}
-          money={money}
-          busy={adminVerifyBusy}
-          onConfirmTransfer={confirmAdminVerificationTransfer}
-          onReviewVerification={reviewAdminVerification}
-          onRefresh={loadAdmin}
-        />
+        <div id="admin-verifications">
+          <AdminVerificationQueue
+            verifications={adminVerifications}
+            money={money}
+            busy={adminVerifyBusy}
+            onConfirmTransfer={confirmAdminVerificationTransfer}
+            onReviewVerification={reviewAdminVerification}
+            onRefresh={loadAdmin}
+          />
+        </div>
       </section>
 
       <section className="panel" id="admin-coupons"><div className="panel-title"><div><h2>Marketplace coupon management</h2><p>Create coupons that apply to all marketplace products or selected products. Choose an exact expiry date and time.</p></div></div>
@@ -4783,22 +5021,17 @@ function App() {
             })}
           </div>
           {selectedCheckoutCryptoWallet && (
-            <div className="crypto-wallet-box">
-              <div className="crypto-wallet-box-head">
-                <small>Receiving address · {selectedCheckoutCryptoWallet.coin} ({selectedCheckoutCryptoWallet.network})</small>
-                <button
-                  type="button"
-                  className="secondary-btn crypto-copy-inline"
-                  onClick={() => navigator.clipboard?.writeText(selectedCheckoutCryptoWallet.address).then(() => flash(`${selectedCheckoutCryptoWallet.symbol} wallet address copied.`))}
-                >
-                  <Copy size={13}/> Copy address
-                </button>
-              </div>
-              <code className="crypto-address-mono">{selectedCheckoutCryptoWallet.address}</code>
-              {selectedCheckoutCryptoWallet.instructions && (
-                <small className="crypto-wallet-note">{selectedCheckoutCryptoWallet.instructions}</small>
-              )}
-            </div>
+            <CryptoWalletQrPanel
+              address={selectedCheckoutCryptoWallet.address}
+              coin={selectedCheckoutCryptoWallet.coin}
+              symbol={selectedCheckoutCryptoWallet.symbol}
+              network={selectedCheckoutCryptoWallet.network}
+              amountUsdt={cryptoBreakdown.totalUsdt}
+              instructions={selectedCheckoutCryptoWallet.instructions}
+              defaultMode="qr"
+              compact
+              onCopied={flash}
+            />
           )}
           <label className="checkout-crypto-hash-field">
             Transaction hash / sender reference (optional)
@@ -4844,22 +5077,20 @@ function App() {
             <hr />
             <p>Selected coin &amp; network</p>
             <h3>{cryptoPaymentOrder.coin} ({cryptoPaymentOrder.symbol}) · {cryptoPaymentOrder.network}</h3>
-            <p>Receiving wallet address</p>
-            <code className="crypto-address-mono crypto-address-modal">{cryptoPaymentOrder.address}</code>
+            <CryptoWalletQrPanel
+              address={cryptoPaymentOrder.address}
+              coin={cryptoPaymentOrder.coin}
+              symbol={cryptoPaymentOrder.symbol}
+              network={cryptoPaymentOrder.network}
+              amountUsdt={cryptoPaymentOrder.totalUsdt}
+              defaultMode="qr"
+              onCopied={flash}
+            />
             {cryptoPaymentOrder.txHash && (
               <p className="crypto-modal-tx">
                 Submitted TX hash: <b>{cryptoPaymentOrder.txHash}</b>
               </p>
             )}
-            <button
-              type="button"
-              className="secondary-btn full-btn"
-              onClick={() =>
-                navigator.clipboard?.writeText(cryptoPaymentOrder.address).then(() => flash('Crypto wallet address copied.'))
-              }
-            >
-              <Copy size={15} /> Copy wallet address
-            </button>
           </div>
           {cryptoPaymentOrder.instructions && (
             <p className="checkout-note">{cryptoPaymentOrder.instructions}</p>
@@ -4873,8 +5104,26 @@ function App() {
         </section>
       </div>
     )}
-    {notificationsOpen && <div className="overlay" onClick={()=>setNotificationsOpen(false)}><section className="checkout notifications-panel" onClick={e=>e.stopPropagation()}><div className="checkout-head"><div><span className="eyebrow">YAKAJI DIGITAL HUB</span><h2>Notifications</h2></div><button className="icon-btn" onClick={()=>setNotificationsOpen(false)}><X/></button></div><div className="notification-actions"><button className="secondary-btn" onClick={enablePushNotifications}>Enable device alerts</button>{unreadNotifications>0 && <button className="secondary-btn" onClick={markAllNotificationsRead}>Mark all as read</button>}</div><div className="notification-list">{userNotifications.length ? userNotifications.map(n=><article className={'notification-item '+(n.read?'read':'unread')} key={n.id} onClick={()=>void openNotificationTarget(n)} role="button" tabIndex={0}><span className="notification-dot">{n.kind==='order'?<Package size={16}/>:n.kind==='chat'?<MessageSquare size={16}/>:n.kind==='announcement'?<Megaphone size={16}/>:<Bell size={16}/>}</span><div className="notification-copy"><b>{n.title}</b><p>{n.message}</p><small>{new Date(n.createdAt).toLocaleString()}</small>{!n.read && <button type="button" className="notification-mark-read" onClick={e => { e.stopPropagation(); void markNotificationRead(String(n.id)); }}>Mark as read</button>}</div></article>) : <div className="empty-box"><Bell size={34}/><h3>You're all caught up</h3><p>Order updates, vendor approvals and announcements will appear here.</p></div>}</div></section></div>}
-    {chatOpen && <div className="overlay" onClick={()=>setChatOpen(false)}><section className="checkout chat-panel" onClick={e=>e.stopPropagation()}><div className="checkout-head"><div><span className="eyebrow">DIRECT MESSAGING</span><h2>Messages</h2></div><button className="icon-btn" onClick={()=>setChatOpen(false)}><X/></button></div><div className="chat-layout"><aside className="chat-conversations">{chatConversations.length ? chatConversations.map(c=><button key={c.id} className={activeChatId===c.id?'active':''} onClick={()=>setActiveChatId(c.id)}><b>{user?.userId===c.vendorId?c.customerName:c.vendorName}</b><small>{c.productName}</small><span>{c.lastMessage || 'Start the conversation'}</span></button>) : <p className="muted">No conversations yet. Open a product and select “Chat with vendor”.</p>}</aside><div className="chat-thread"><div className="chat-thread-title">{chatConversations.find(c=>c.id===activeChatId)?.productName || 'Select a conversation'}<small>Private messages between customer and vendor</small></div><div className="chat-message-list">{chatMessages.map(m=><div key={m.id} className={'chat-bubble '+(m.senderId===user?.userId?'mine':'theirs')}><b>{m.senderName}</b><p>{m.message}</p><small>{new Date(m.createdAt).toLocaleString()}</small></div>)}</div><form className="chat-compose" onSubmit={sendChatMessage}><input value={chatDraft} onChange={e=>setChatDraft(e.target.value)} placeholder="Write a message..." maxLength={2000} disabled={!activeChatId}/><button className="primary-btn" disabled={!activeChatId || !chatDraft.trim() || chatBusy}><ArrowRight size={16}/></button></form></div></div></section></div>}
+    {notificationsOpen && <div className="overlay" onClick={()=>setNotificationsOpen(false)}><section className="checkout notifications-panel" onClick={e=>e.stopPropagation()}><div className="checkout-head"><div><span className="eyebrow">YAKAJI DIGITAL HUB</span><h2>Notifications</h2></div><button className="icon-btn" onClick={()=>setNotificationsOpen(false)} aria-label="Close notifications"><X/></button></div><div className="notification-actions"><button className="secondary-btn" onClick={enablePushNotifications}>Enable device alerts</button>{unreadNotifications>0 && <button className="secondary-btn" onClick={markAllNotificationsRead}>Mark all as read</button>}</div><div className="notification-list">{userNotifications.length ? userNotifications.map(n=>{
+      const kind = String(n.kind || '').toLowerCase();
+      const icon = kind === 'order' ? <Package size={16}/> : kind === 'chat' ? <MessageSquare size={16}/> : kind === 'support' ? <Headphones size={16}/> : kind === 'announcement' ? <Megaphone size={16}/> : kind === 'wallet' || kind === 'topup' || kind === 'withdrawal' ? <Wallet size={16}/> : kind === 'vendor_verification' ? <ShieldCheck size={16}/> : kind === 'vendor' || kind === 'shop' ? <Store size={16}/> : kind === 'affiliate' ? <TrendingUp size={16}/> : kind === 'product' ? <ShoppingBag size={16}/> : kind === 'profile' || kind === 'security' ? <UserRound size={16}/> : <Bell size={16}/>;
+      return <article className={'notification-item '+(n.read?'read':'unread')} key={n.id} onClick={()=>void openNotificationTarget(n)} role="button" tabIndex={0} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void openNotificationTarget(n); } }}><span className="notification-dot">{icon}</span><div className="notification-copy"><b>{n.title}</b><p>{n.message}</p><div className="notification-footer-row"><small>{new Date(n.createdAt).toLocaleString()}</small><span className="notification-item-cta">View details <ArrowRight size={12}/></span></div>{!n.read && <button type="button" className="notification-mark-read" onClick={e => { e.stopPropagation(); void markNotificationRead(String(n.id)); }}>Mark as read</button>}</div></article>;
+    }) : <div className="empty-box"><Bell size={34}/><h3>You're all caught up</h3><p>Order updates, wallet activity, approvals, messages, and announcements will appear here.</p></div>}</div></section></div>}
+    <DirectChatModal
+      open={chatOpen}
+      currentUserId={user?.userId}
+      conversations={chatConversations}
+      activeChatId={activeChatId}
+      messages={chatMessages}
+      draft={chatDraft}
+      busy={chatBusy}
+      onClose={() => setChatOpen(false)}
+      onSelectChat={(id) => setActiveChatId(id)}
+      onChangeDraft={(next) => setChatDraft(next)}
+      onUploadMedia={uploadChatMedia}
+      onSendMessage={sendChatMessage}
+      onError={(msg) => setError(msg)}
+    />
     {isAdmin && activeDetailOrder && (
       <AdminOrderDetailsModal
         order={activeDetailOrder}

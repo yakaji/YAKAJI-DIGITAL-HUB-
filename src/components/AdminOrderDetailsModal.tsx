@@ -19,6 +19,7 @@ import {
   type AdminOrderDetailRecord,
 } from '../utils/adminOrderDetails';
 import { formatOverdueNewDuration, isOrderOverdueNew } from '../utils/orderUrgency';
+import { classifyPaymentMethod } from '../utils/cryptoQrAndEmail';
 import type { AdminOrderPatchPayload } from './AdminOrderRow';
 
 const ALL_ORDER_STAGES = [
@@ -53,7 +54,7 @@ export function AdminOrderDetailsModal({
   paymentStatusLabel: (status?: string) => string;
   onChangeStatus: (id: string, status: string) => void;
   onUpdateOrder?: (id: string, patch: AdminOrderPatchPayload) => Promise<void> | void;
-  onConfirmPayment: (id: string, manualPaystack?: boolean) => void;
+  onConfirmPayment: (id: string, manualPaystack?: boolean) => Promise<void> | void;
   onReviewPayment: (id: string, decision: 'pending' | 'rejected') => void;
   onResendEmails?: (id: string) => void;
   resendingEmail?: boolean;
@@ -63,8 +64,17 @@ export function AdminOrderDetailsModal({
   const [adminNote, setAdminNote] = useState(order.adminNote || '');
   const [savingTracking, setSavingTracking] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [confirmTransferArmed, setConfirmTransferArmed] = useState(false);
+  const [confirmingPayment, setConfirmingPayment] = useState(false);
   const [failedThumbIds, setFailedThumbIds] = useState<Record<string, boolean>>({});
+
+  async function triggerConfirmPayment(manualPaystack = false) {
+    setConfirmingPayment(true);
+    try {
+      await onConfirmPayment(order.id, manualPaystack);
+    } finally {
+      setConfirmingPayment(false);
+    }
+  }
 
   useEffect(() => {
     setCourier(order.courier || '');
@@ -95,6 +105,7 @@ export function AdminOrderDetailsModal({
     : overdueNew || ['Cancelled', 'Refunded', 'Returned'].includes(order.status)
       ? 'rejected'
       : '';
+  const methodKind = classifyPaymentMethod(order.paymentMethod);
   const canVerifyPayment =
     order.paymentStatus !== 'completed' && !['Cancelled', 'Refunded'].includes(order.status);
 
@@ -498,7 +509,7 @@ export function AdminOrderDetailsModal({
 
             {canVerifyPayment ? (
               <div className="hero-buttons admin-detail-actions">
-                {order.paymentMethod === 'Paystack' && (
+                {methodKind === 'paystack' && (
                   <>
                     <button
                       type="button"
@@ -516,28 +527,21 @@ export function AdminOrderDetailsModal({
                     </button>
                   </>
                 )}
-                {(order.paymentMethod === 'Bank transfer' || order.paymentMethod === 'Crypto') && (
+                {(methodKind === 'bank' || methodKind === 'crypto') && (
                   <button
                     type="button"
-                    className="primary-btn compact-btn"
-                    onClick={() => {
-                      if (!confirmTransferArmed) {
-                        setConfirmTransferArmed(true);
-                        window.setTimeout(() => setConfirmTransferArmed(false), 5000);
-                        return;
-                      }
-                      setConfirmTransferArmed(false);
-                      onConfirmPayment(order.id);
-                    }}
+                    className="primary-btn compact-btn mark-paid-btn"
+                    disabled={confirmingPayment}
+                    onClick={() => void triggerConfirmPayment()}
                   >
-                    {confirmTransferArmed
-                      ? 'Tap again to confirm'
-                      : order.paymentMethod === 'Crypto'
+                    {confirmingPayment
+                      ? 'Updating...'
+                      : methodKind === 'crypto'
                         ? 'Confirm crypto receipt'
-                        : 'Confirm bank transfer received'}
+                        : 'Mark as Successfully Paid'}
                   </button>
                 )}
-                {!['Paystack', 'Bank transfer', 'Crypto', 'Wallet'].includes(order.paymentMethod) && (
+                {methodKind === 'other' && (
                   <button
                     type="button"
                     className="primary-btn compact-btn"
