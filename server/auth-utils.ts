@@ -3,6 +3,8 @@ import type { Request } from 'express';
 import type { AuthUser } from './appdeploy-sdk';
 
 export const SESSION_COOKIE_NAME = 'yakaji_session';
+export const SB_ACCESS_COOKIE_NAME = 'yakaji_sb_token';
+export const SB_REFRESH_COOKIE_NAME = 'yakaji_sb_refresh';
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
 // Ephemeral fallback secret in RAM only (never hardcoded, never written to disk)
@@ -60,6 +62,7 @@ export function signSessionToken(
     ...(user.picture ? { picture: user.picture } : {}),
     ...(user.role ? { role: user.role } : {}),
     ...(typeof user.isAdmin === 'boolean' ? { isAdmin: user.isAdmin } : {}),
+    ...(user.supabaseAuthId ? { supabaseAuthId: user.supabaseAuthId } : {}),
     iat: now,
     exp: now + ttlSeconds,
   };
@@ -101,6 +104,7 @@ export function verifySessionToken(token?: string): AuthUser | undefined {
       ...(typeof parsed.picture === 'string' ? { picture: parsed.picture } : {}),
       ...(typeof parsed.role === 'string' ? { role: parsed.role } : {}),
       ...(typeof parsed.isAdmin === 'boolean' ? { isAdmin: parsed.isAdmin } : {}),
+      ...(typeof parsed.supabaseAuthId === 'string' ? { supabaseAuthId: parsed.supabaseAuthId } : {}),
     };
   } catch {
     return undefined;
@@ -131,21 +135,34 @@ function isHttpsRequest(req: Request): boolean {
   return req.secure || proto.includes('https');
 }
 
-export function buildSessionCookie(token: string, req: Request): string {
-  const encoded = encodeURIComponent(token);
-  const base = `${SESSION_COOKIE_NAME}=${encoded}; Path=/; HttpOnly; Max-Age=${SESSION_TTL_SECONDS}`;
+export function buildNamedHttpOnlyCookie(
+  name: string,
+  value: string,
+  req: Request,
+  maxAgeSeconds = SESSION_TTL_SECONDS
+): string {
+  const encoded = encodeURIComponent(value);
+  const base = `${name}=${encoded}; Path=/; HttpOnly; Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`;
   if (isHttpsRequest(req)) {
     return `${base}; SameSite=None; Secure; Partitioned`;
   }
   return `${base}; SameSite=Lax`;
 }
 
-export function clearSessionCookie(req: Request): string {
-  const base = `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Max-Age=0`;
+export function clearNamedHttpOnlyCookie(name: string, req: Request): string {
+  const base = `${name}=; Path=/; HttpOnly; Max-Age=0`;
   if (isHttpsRequest(req)) {
     return `${base}; SameSite=None; Secure; Partitioned`;
   }
   return `${base}; SameSite=Lax`;
+}
+
+export function buildSessionCookie(token: string, req: Request): string {
+  return buildNamedHttpOnlyCookie(SESSION_COOKIE_NAME, token, req, SESSION_TTL_SECONDS);
+}
+
+export function clearSessionCookie(req: Request): string {
+  return clearNamedHttpOnlyCookie(SESSION_COOKIE_NAME, req);
 }
 
 export function isSafeCookieMutation(req: Request): boolean {

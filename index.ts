@@ -1,13 +1,38 @@
 import crypto from 'node:crypto';
-import { router, json, error, db, storage, getStoredMedia, secrets, notifications, requireAuth, requireAdminEmailAllowlist, increment, ws, ai, type AuthUser, type RouteContext } from './server/appdeploy-sdk';
+import { router, json, error, db, storage, getStoredMedia, secrets, notifications, requireAuth, requireAdminEmailAllowlist, increment, ws, ai, getSupabaseConnectionStatus, syncPostgresToSupabase, type AuthUser, type RouteContext } from './server/appdeploy-sdk';
 import {
+  refreshSupabaseAccessToken,
+  sbAddPropertyLike,
+  sbCreateInquiry,
+  sbCreateProperty,
+  sbDeleteProperty,
+  sbGetPropertyById,
+  sbListProperties,
+  sbListUserPropertyLikes,
+  sbRemovePropertyLike,
+  verifySupabaseUserToken,
+  type SupabaseRestResult,
+} from './server/supabase-store';
+import {
+  SB_ACCESS_COOKIE_NAME,
+  SB_REFRESH_COOKIE_NAME,
+  buildNamedHttpOnlyCookie,
   buildSessionCookie,
+  clearNamedHttpOnlyCookie,
   clearSessionCookie,
   hashPassword,
+  readCookieValue,
   signSessionToken,
   verifyPassword,
   verifyPlainSecret,
 } from './server/auth-utils';
+import {
+  canUserManageProperty,
+  normalizeSupabasePropertyRow,
+  validatePropertyInput,
+  type PropertyRecord,
+} from './src/utils/properties';
+import { validateContactInquiryInput } from './src/utils/netlifyContactForm';
 import {
   ensureDailyBackupFresh,
   getRedactedBackupDownload,
@@ -97,6 +122,17 @@ function jsonWithCookie(body: unknown, cookieValue: string, statusCode = 200) {
   };
 }
 
+function jsonWithCookies(body: unknown, cookies: string[], statusCode = 200) {
+  return {
+    statusCode,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Set-Cookie': cookies.length === 1 ? cookies[0] : cookies,
+    },
+    body,
+  };
+}
+
 function sanitizeUserForClient(record: {
   userId: string;
   email: string;
@@ -104,6 +140,7 @@ function sanitizeUserForClient(record: {
   role: string;
   isAdmin: boolean;
   picture?: string;
+  supabaseAuthId?: string;
 }): AuthUser {
   return {
     userId: record.userId,
@@ -112,6 +149,7 @@ function sanitizeUserForClient(record: {
     role: record.role,
     isAdmin: record.isAdmin,
     ...(record.picture ? { picture: record.picture } : {}),
+    ...(record.supabaseAuthId ? { supabaseAuthId: record.supabaseAuthId } : {}),
   };
 }
 
@@ -1682,6 +1720,68 @@ async function applyOrderStatusEffects(
   }
 }
 
+type SupabaseRequestState = {
+  req: RouteContext['req'];
+  res: RouteContext['res'];
+  supabaseUserId?: string;
+  accessToken?: string;
+  refreshToken?: string;
+};
+
+async function resolveSupabaseContextForRequest(
+  req: RouteContext['req'],
+  res: RouteContext['res'],
+  user?: AuthUser
+): Promise<SupabaseRequestState> {
+  const cookieHeader = req.headers.cookie;
+  const accessToken = readCookieValue(cookieHeader, SB_ACCESS_COOKIE_NAME);
+  const refreshToken = readCookieValue(cookieHeader, SB_REFRESH_COOKIE_NAME);
+  let supabaseUserId = user?.supabaseAuthId ? String(user.supabaseAuthId).trim() : '';
+
+  if (!supabaseUserId && user?.userId) {
+    const [userRec] = await db.get<Record<string, unknown>>('users', [user.userId], { consistent: true });
+    supabaseUserId = String(userRec?.supabaseAuthId || '').trim();
+  }
+  if (!supabaseUserId && accessToken) {
+    const verified = await verifySupabaseUserToken(accessToken);
+    if (verified?.supabaseUserId) {
+      supabaseUserId = verified.supabaseUserId;
+    }
+  }
+
+  return {
+    req,
+    res,
+    ...(supabaseUserId ? { supabaseUserId } : {}),
+    ...(accessToken ? { accessToken } : {}),
+    ...(refreshToken ? { refreshToken } : {}),
+  };
+}
+
+async function runSupabaseWithRefresh<T>(
+  state: SupabaseRequestState,
+  action: (token: string | undefined) => Promise<SupabaseRestResult<T>>
+): Promise<SupabaseRestResult<T>> {
+  let result = await action(state.accessToken);
+  if (!result.ok && result.unauthorized && state.refreshToken) {
+    const refreshed = await refreshSupabaseAccessToken(state.refreshToken);
+    if (refreshed?.accessToken) {
+      state.accessToken = refreshed.accessToken;
+      state.refreshToken = refreshed.refreshToken;
+      state.res.append(
+        'Set-Cookie',
+        buildNamedHttpOnlyCookie(SB_ACCESS_COOKIE_NAME, refreshed.accessToken, state.req, refreshed.expiresIn)
+      );
+      state.res.append(
+        'Set-Cookie',
+        buildNamedHttpOnlyCookie(SB_REFRESH_COOKIE_NAME, refreshed.refreshToken, state.req, 60 * 60 * 24 * 30)
+      );
+      result = await action(state.accessToken);
+    }
+  }
+  return result;
+}
+
 export const handler = router({
   'GET /api/auth/status': [async () => {
     return json({ ok: true });
@@ -1694,6 +1794,7 @@ export const handler = router({
     const isAdmin = ADMIN_EMAILS.includes(email);
     const name = String(profileRec?.fullName || userRec?.fullName || user.name || email || 'Account');
     const role = isAdmin ? 'admin' : String(userRec?.role || user.role || 'customer');
+    const supabaseAuthId = String(user.supabaseAuthId || userRec?.supabaseAuthId || '').trim() || undefined;
     const cleanUser = sanitizeUserForClient({
       userId: user.userId,
       email,
@@ -1701,6 +1802,7 @@ export const handler = router({
       role,
       isAdmin,
       picture: user.picture,
+      supabaseAuthId,
     });
     const token = signSessionToken(cleanUser);
     return json({
@@ -1708,6 +1810,261 @@ export const handler = router({
       token,
       redirectTo: isAdmin ? 'admin' : 'home',
     });
+  }],
+  'POST /api/auth/supabase-session': [async ({ req, body }) => {
+    const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+    const accessToken = String(b.accessToken || '').trim();
+    const refreshToken = String(b.refreshToken || '').trim();
+    if (!accessToken) {
+      return fail('Missing Supabase access token.', 401);
+    }
+
+    const verified = await verifySupabaseUserToken(accessToken);
+    if (!verified) {
+      return fail('Invalid or expired Supabase session. Please sign in again.', 401);
+    }
+
+    const buildAuthCookies = (sessionJwt: string): string[] => {
+      const cookies = [
+        buildSessionCookie(sessionJwt, req),
+        buildNamedHttpOnlyCookie(SB_ACCESS_COOKIE_NAME, accessToken, req, 3600),
+      ];
+      if (refreshToken) {
+        cookies.push(buildNamedHttpOnlyCookie(SB_REFRESH_COOKIE_NAME, refreshToken, req, 60 * 60 * 24 * 30));
+      }
+      return cookies;
+    };
+
+    const email = verified.email.trim().toLowerCase();
+    const bodyName = String(b.fullName || '').trim().slice(0, 100);
+    const bodyPhone = String(b.phone || '').trim().slice(0, 30);
+    const bodyAddress = String(b.address || '').trim().slice(0, 300);
+    const now = new Date().toISOString();
+
+    if (ADMIN_EMAILS.includes(email)) {
+      const byId = (await db.get<Record<string, unknown>>('users', [ADMIN_OWNER_ID], { consistent: true }))[0];
+      const existingAdmin = byId || (await findUserByEmail(email));
+      const adminId = String(existingAdmin?.id || ADMIN_OWNER_ID);
+      const adminName = String(existingAdmin?.fullName || bodyName || verified.fullName || 'Yakaji Hub Owner');
+
+      if (!existingAdmin) {
+        await db.tx.add('users', [{
+          id: adminId,
+          email,
+          canonicalEmail: canonicalEmailKey(email),
+          fullName: adminName,
+          role: 'admin',
+          supabaseAuthId: verified.supabaseUserId,
+          authProvider: 'supabase',
+          accountStatus: 'active',
+          createdAt: now,
+          updatedAt: now,
+          lastLoginAt: now,
+        }]);
+      } else {
+        await db.tx.update('users', [{
+          id: adminId,
+          record: {
+            role: 'admin',
+            supabaseAuthId: verified.supabaseUserId,
+            authProvider: 'supabase',
+            lastLoginAt: now,
+            updatedAt: now,
+          },
+        }], { patch: true });
+      }
+      await ensureProfileRecord({ userId: adminId, email, fullName: adminName });
+      await ensureWalletAccount(adminId);
+
+      const cleanUser = sanitizeUserForClient({
+        userId: adminId,
+        email,
+        name: adminName,
+        role: 'admin',
+        isAdmin: true,
+        supabaseAuthId: verified.supabaseUserId,
+      });
+      const token = signSessionToken(cleanUser);
+      return jsonWithCookies(
+        {
+          user: cleanUser,
+          token,
+          redirectTo: 'admin',
+          message: 'Signed in successfully.',
+        },
+        buildAuthCookies(token)
+      );
+    }
+
+    const canonicalKey = canonicalEmailKey(email);
+    const allUsers = await listAll<Record<string, unknown>>('users');
+    let userRec =
+      allUsers.find((u) => String(u.supabaseAuthId || '') === verified.supabaseUserId) ||
+      (await findUserByEmail(email));
+
+    if (!userRec) {
+      const [locked] = await db.get<Record<string, unknown>>('email_accounts', [canonicalKey], { consistent: true });
+      if (locked?.userId) {
+        const [lockedUser] = await db.get<Record<string, unknown>>('users', [String(locked.userId)], { consistent: true });
+        userRec = lockedUser;
+      }
+    }
+
+    if (userRec) {
+      const fullName = String(userRec.fullName || bodyName || verified.fullName || 'Customer');
+      const phone = String(userRec.phone || bodyPhone || verified.phone || '').slice(0, 30);
+      await db.tx.update('users', [{
+        id: userRec.id,
+        record: {
+          supabaseAuthId: verified.supabaseUserId,
+          authProvider: userRec.authProvider || 'supabase',
+          ...(phone && !userRec.phone ? { phone } : {}),
+          lastLoginAt: now,
+          updatedAt: now,
+        },
+      }], { patch: true });
+
+      const [vendorRec] = await db.get<Record<string, unknown>>('vendors', [userRec.id]);
+      const role = vendorRec?.status === 'approved' ? 'vendor' : String(userRec.role || 'customer');
+      await ensureProfileRecord({
+        userId: userRec.id,
+        email,
+        fullName,
+        phone,
+        address: bodyAddress || verified.address,
+      });
+      await ensureWalletAccount(userRec.id);
+
+      const cleanUser = sanitizeUserForClient({
+        userId: userRec.id,
+        email,
+        name: fullName,
+        role,
+        isAdmin: false,
+        supabaseAuthId: verified.supabaseUserId,
+      });
+      const token = signSessionToken(cleanUser);
+      return jsonWithCookies(
+        {
+          user: cleanUser,
+          token,
+          redirectTo: 'home',
+          message: 'Signed in successfully.',
+        },
+        buildAuthCookies(token)
+      );
+    }
+
+    const resolvedName = (bodyName || verified.fullName || email.split('@')[0] || 'Customer').slice(0, 100);
+    const resolvedPhone = (bodyPhone || verified.phone || '').slice(0, 30);
+    const resolvedAddress = (bodyAddress || verified.address || '').slice(0, 300);
+    const userId = 'usr-' + crypto.randomUUID().slice(0, 14);
+
+    try {
+      await db.transact([
+        db.tx.add('email_accounts', [{
+          id: canonicalKey,
+          userId,
+          email,
+          createdAt: now,
+        }]),
+        db.tx.add('users', [{
+          id: userId,
+          email,
+          canonicalEmail: canonicalKey,
+          fullName: resolvedName,
+          phone: resolvedPhone,
+          role: 'customer',
+          supabaseAuthId: verified.supabaseUserId,
+          authProvider: 'supabase',
+          accountStatus: 'active',
+          createdAt: now,
+          updatedAt: now,
+          lastLoginAt: now,
+        }]),
+        db.tx.add('profiles', [{
+          id: userId,
+          email,
+          fullName: resolvedName,
+          phone: resolvedPhone,
+          whatsapp: '',
+          address: resolvedAddress,
+          city: '',
+          state: '',
+          country: 'Nigeria',
+          createdAt: now,
+          updatedAt: now,
+          lastSeenAt: now,
+        }]),
+        db.tx.add('wallet_accounts', [{
+          id: userId,
+          balance: 0,
+          updatedAt: now,
+        }]),
+      ]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('email_accounts:')) {
+        const retryUser = await findUserByEmail(email);
+        if (retryUser) {
+          const cleanRetry = sanitizeUserForClient({
+            userId: retryUser.id,
+            email,
+            name: String(retryUser.fullName || resolvedName),
+            role: String(retryUser.role || 'customer'),
+            isAdmin: false,
+            supabaseAuthId: verified.supabaseUserId,
+          });
+          const token = signSessionToken(cleanRetry);
+          return jsonWithCookies(
+            { user: cleanRetry, token, redirectTo: 'home', message: 'Signed in successfully.' },
+            buildAuthCookies(token)
+          );
+        }
+      }
+      console.error('Supabase session account creation failed:', err);
+      return fail('Could not provision your marketplace account. Please try again.', 500);
+    }
+
+    const cleanUser = sanitizeUserForClient({
+      userId,
+      email,
+      name: resolvedName,
+      role: 'customer',
+      isAdmin: false,
+      supabaseAuthId: verified.supabaseUserId,
+    });
+    const token = signSessionToken(cleanUser);
+    await notifyUser(
+      userId,
+      'Welcome to Yakaji Digital Hub',
+      `Your customer account (${email}) is ready. Explore verified products, track orders, manage your wallet, and chat live with shops.`,
+      'profile',
+      '/?view=profile'
+    );
+    void sendEmail(
+      email,
+      'Welcome to Yakaji Digital Hub',
+      emailShell(
+        'ACCOUNT CREATED · YAKAJI DIGITAL HUB',
+        `Welcome, ${resolvedName}`,
+        'Your marketplace account is ready',
+        `<p>Hello <b>${htmlSafe(resolvedName)}</b>,</p>
+         <p>Your account on <b>Yakaji Digital Hub</b> has been created. You can now shop with Wallet, Paystack, Manual Bank Transfer, or USDT Crypto, track orders in real time, and manage your profile.</p>`
+      ),
+      { role: 'customer', recipientName: resolvedName, trigger: 'account_welcome' }
+    );
+    return jsonWithCookies(
+      {
+        user: cleanUser,
+        token,
+        redirectTo: 'home',
+        isNewAccount: true,
+        message: 'Your account has been created and signed in.',
+      },
+      buildAuthCookies(token),
+      201
+    );
   }],
   'POST /api/auth/check-email': [async ({ body }) => {
     const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
@@ -2234,7 +2591,14 @@ export const handler = router({
     );
   }],
   'POST /api/auth/logout': [async ({ req }) => {
-    return jsonWithCookie({ ok: true }, clearSessionCookie(req));
+    return jsonWithCookies(
+      { ok: true },
+      [
+        clearSessionCookie(req),
+        clearNamedHttpOnlyCookie(SB_ACCESS_COOKIE_NAME, req),
+        clearNamedHttpOnlyCookie(SB_REFRESH_COOKIE_NAME, req),
+      ]
+    );
   }],
   'GET /api/admin/security': [...admin, async () => {
     const status = await getAdminAuthStatus();
@@ -2338,6 +2702,24 @@ export const handler = router({
       },
       body: payload,
     };
+  }],
+  'GET /api/admin/supabase/status': [...admin, async () => {
+    const status = await getSupabaseConnectionStatus(true);
+    return json({ supabase: status });
+  }],
+  'POST /api/admin/supabase/sync': [...admin, async () => {
+    try {
+      const result = await syncPostgresToSupabase();
+      const status = await getSupabaseConnectionStatus(true);
+      return json({
+        synced: true,
+        ...result,
+        supabase: status,
+        message: `Synced ${result.totalSynced} record(s) to Supabase project ${status.projectId}.`,
+      });
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : 'Could not sync records to Supabase.', 400);
+    }
   }],
   'POST /api/subscriptions': [requireAuth(), async ({ body, user }) => {
     const b = body as { entity_type?: string; entity_id?: string; connection_id?: string };
@@ -6268,6 +6650,459 @@ export const handler = router({
       { conversationId }
     );
     return json({ sent: true, id, createdAt, conversationId, receiverNotified: true }, 201);
+  }],
+  'GET /api/properties': [async ({ req, res, user }) => {
+    const sbState = await resolveSupabaseContextForRequest(req, res, user);
+    const listRes = await runSupabaseWithRefresh(
+      sbState,
+      (token) => sbListProperties(token)
+    );
+
+    let properties: PropertyRecord[] = [];
+    let storageMode: 'supabase' | 'local_fallback' = 'supabase';
+
+    if (listRes.ok) {
+      properties = listRes.data.map(normalizeSupabasePropertyRow);
+    } else if (listRes.schemaMissing) {
+      storageMode = 'local_fallback';
+      const localRows = await listAll<Record<string, unknown>>('properties');
+      properties = localRows
+        .map(normalizeSupabasePropertyRow)
+        .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    } else {
+      const localRows = await listAll<Record<string, unknown>>('properties');
+      if (localRows.length > 0) {
+        storageMode = 'local_fallback';
+        properties = localRows
+          .map(normalizeSupabasePropertyRow)
+          .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+      }
+    }
+
+    let likedPropertyIds: string[] = [];
+    if (sbState.supabaseUserId) {
+      if (storageMode === 'supabase') {
+        const likesRes = await runSupabaseWithRefresh(
+          sbState,
+          (token) => sbListUserPropertyLikes(token, sbState.supabaseUserId!)
+        );
+        if (likesRes.ok) {
+          likedPropertyIds = likesRes.data.map((row) => String(row.property_id));
+        } else if (likesRes.schemaMissing) {
+          const localLikes = await listAll<Record<string, unknown>>('property_likes');
+          likedPropertyIds = localLikes
+            .filter((row) => String(row.userId || row.user_id || '') === sbState.supabaseUserId)
+            .map((row) => String(row.propertyId || row.property_id || ''));
+        }
+      } else {
+        const localLikes = await listAll<Record<string, unknown>>('property_likes');
+        likedPropertyIds = localLikes
+          .filter((row) => String(row.userId || row.user_id || '') === sbState.supabaseUserId)
+          .map((row) => String(row.propertyId || row.property_id || ''));
+      }
+    }
+
+    return json({
+      properties,
+      likedPropertyIds: [...new Set(likedPropertyIds.filter(Boolean))],
+      storage: storageMode,
+    });
+  }],
+  'POST /api/properties/upload-image': [requireAuth(), async ({ req, res, user, body }) => {
+    const sbState = await resolveSupabaseContextForRequest(req, res, user);
+    if (!sbState.supabaseUserId) {
+      return fail('Please sign in with your Supabase account to upload property photos.', 401);
+    }
+    const b = (body && typeof body === 'object' ? body : {}) as {
+      fileName?: string;
+      contentType?: string;
+      base64?: string;
+    };
+    const contentType = String(b.contentType || '');
+    if (!b.base64 || !contentType.startsWith('image/')) {
+      return fail('Choose a valid JPG, PNG, or WebP property image.');
+    }
+    if (b.base64.length > 11_200_000) {
+      return fail('Property image must be 8MB or smaller.');
+    }
+    const cleanName = String(b.fileName || 'property-photo')
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(0, 80);
+    const storagePath = `property-media/${sbState.supabaseUserId}/${safeId()}-${cleanName}`;
+    const [ok] = await storage.write([{ path: storagePath, content: b.base64, contentType }]);
+    if (!ok) return fail('Image upload failed. Please try again.', 500);
+    const [signed] = await storage.url([storagePath]);
+    return json({ path: storagePath, url: signed?.url || '' }, 201);
+  }],
+  'POST /api/properties': [requireAuth(), async ({ req, res, user, body }) => {
+    const sbState = await resolveSupabaseContextForRequest(req, res, user);
+    if (!sbState.supabaseUserId) {
+      return fail('Please sign in with your Supabase account to list a property.', 401);
+    }
+
+    const checked = validatePropertyInput((body && typeof body === 'object' ? body : {}) as Record<string, unknown>);
+    if (!checked.ok) {
+      return fail(checked.error, 400);
+    }
+
+    const v = checked.value;
+    const ownerEmail = String(user?.email || '').trim().toLowerCase();
+    const ownerName = String(user?.name || ownerEmail.split('@')[0] || 'Verified Member').trim().slice(0, 100);
+
+    const createdRes = await runSupabaseWithRefresh(
+      sbState,
+      (token) =>
+        sbCreateProperty(token, {
+          user_id: sbState.supabaseUserId!,
+          owner_email: ownerEmail,
+          owner_name: ownerName,
+          title: v.title,
+          description: v.description,
+          listing_type: v.listingType,
+          property_type: v.propertyType,
+          price: v.price,
+          location: v.location,
+          bedrooms: v.bedrooms,
+          bathrooms: v.bathrooms,
+          area_sqm: v.areaSqm,
+          image_url: v.imageUrl,
+          contact_phone: v.contactPhone,
+        })
+    );
+
+    if (createdRes.ok) {
+      return json(
+        {
+          property: normalizeSupabasePropertyRow(createdRes.data),
+          storage: 'supabase',
+          message: 'Property listed successfully in Supabase.',
+        },
+        201
+      );
+    }
+
+    if (createdRes.schemaMissing) {
+      const id = crypto.randomUUID();
+      const now = new Date().toISOString();
+      const record = {
+        id,
+        userId: sbState.supabaseUserId,
+        ownerEmail,
+        ownerName,
+        title: v.title,
+        description: v.description,
+        listingType: v.listingType,
+        propertyType: v.propertyType,
+        price: v.price,
+        location: v.location,
+        bedrooms: v.bedrooms,
+        bathrooms: v.bathrooms,
+        areaSqm: v.areaSqm,
+        imageUrl: v.imageUrl,
+        contactPhone: v.contactPhone,
+        status: 'active',
+        createdAt: now,
+        updatedAt: now,
+      };
+      await db.tx.add('properties', [record]);
+      return json(
+        {
+          property: normalizeSupabasePropertyRow(record),
+          storage: 'local_fallback',
+          message: 'Property saved locally. Run supabase/schema.sql in Supabase SQL Editor to store properties in Supabase.',
+        },
+        201
+      );
+    }
+
+    if (createdRes.unauthorized) {
+      return fail('Your Supabase session expired. Please sign in again to list a property.', 401);
+    }
+    return fail(createdRes.error || 'Could not save property.', createdRes.statusCode >= 400 ? createdRes.statusCode : 500);
+  }],
+  'DELETE /api/properties/:id': [requireAuth(), async ({ req, res, params, user }) => {
+    const sbState = await resolveSupabaseContextForRequest(req, res, user);
+    if (!sbState.supabaseUserId) {
+      return fail('Please sign in with your Supabase account to manage properties.', 401);
+    }
+    const propertyId = String(params.id || '').trim();
+    if (!propertyId) return fail('Missing property ID.', 400);
+
+    const existingSb = await runSupabaseWithRefresh(
+      sbState,
+      (token) => sbGetPropertyById(propertyId, token)
+    );
+
+    if (existingSb.ok) {
+      if (!existingSb.data) {
+        return fail('Property not found.', 404);
+      }
+      const normalized = normalizeSupabasePropertyRow(existingSb.data);
+      if (!canUserManageProperty(normalized, sbState.supabaseUserId)) {
+        return fail('You can only delete properties you listed.', 403);
+      }
+      const delRes = await runSupabaseWithRefresh(
+        sbState,
+        (token) => sbDeleteProperty(token, propertyId, sbState.supabaseUserId!)
+      );
+      if (!delRes.ok) {
+        if (delRes.unauthorized) return fail('Your Supabase session expired. Please sign in again.', 401);
+        return fail(delRes.error || 'Could not delete property.', 500);
+      }
+      return json({ deleted: true, propertyId, storage: 'supabase' });
+    }
+
+    if (existingSb.schemaMissing) {
+      const [localProp] = await db.get<Record<string, unknown>>('properties', [propertyId]);
+      if (!localProp) return fail('Property not found.', 404);
+      const normalized = normalizeSupabasePropertyRow(localProp);
+      if (!canUserManageProperty(normalized, sbState.supabaseUserId)) {
+        return fail('You can only delete properties you listed.', 403);
+      }
+      await db.tx.delete('properties', [propertyId]);
+      const likes = await listAll<Record<string, unknown>>('property_likes');
+      const orphanLikeIds = likes
+        .filter((row) => String(row.propertyId || row.property_id || '') === propertyId)
+        .map((row) => String(row.id));
+      if (orphanLikeIds.length) {
+        await db.tx.delete('property_likes', orphanLikeIds);
+      }
+      return json({ deleted: true, propertyId, storage: 'local_fallback' });
+    }
+
+    if (existingSb.unauthorized) {
+      return fail('Your Supabase session expired. Please sign in again.', 401);
+    }
+    return fail(existingSb.error || 'Could not remove property.', 500);
+  }],
+  'POST /api/properties/:id/like': [requireAuth(), async ({ req, res, params, user }) => {
+    const sbState = await resolveSupabaseContextForRequest(req, res, user);
+    if (!sbState.supabaseUserId) {
+      return fail('Please sign in with your Supabase account to like or save properties.', 401);
+    }
+    const propertyId = String(params.id || '').trim();
+    if (!propertyId) return fail('Missing property ID.', 400);
+
+    const existingSb = await runSupabaseWithRefresh(
+      sbState,
+      (token) => sbGetPropertyById(propertyId, token)
+    );
+
+    if (existingSb.ok) {
+      if (!existingSb.data) return fail('Property not found.', 404);
+      const addRes = await runSupabaseWithRefresh(
+        sbState,
+        (token) => sbAddPropertyLike(token, sbState.supabaseUserId!, propertyId)
+      );
+      if (!addRes.ok) {
+        if (addRes.unauthorized) return fail('Your Supabase session expired. Please sign in again.', 401);
+        return fail(addRes.error || 'Could not save property like.', 500);
+      }
+      const likesRes = await runSupabaseWithRefresh(
+        sbState,
+        (token) => sbListUserPropertyLikes(token, sbState.supabaseUserId!)
+      );
+      const likedPropertyIds = likesRes.ok
+        ? likesRes.data.map((row) => String(row.property_id))
+        : [propertyId];
+      return json({ liked: true, propertyId, likedPropertyIds, storage: 'supabase' });
+    }
+
+    if (existingSb.schemaMissing) {
+      const [localProp] = await db.get<Record<string, unknown>>('properties', [propertyId]);
+      if (!localProp) return fail('Property not found.', 404);
+      const likeId = `${sbState.supabaseUserId}::${propertyId}`;
+      const [existingLike] = await db.get<Record<string, unknown>>('property_likes', [likeId]);
+      if (!existingLike) {
+        await db.tx.add('property_likes', [{
+          id: likeId,
+          userId: sbState.supabaseUserId,
+          propertyId,
+          createdAt: new Date().toISOString(),
+        }]);
+      }
+      const likes = await listAll<Record<string, unknown>>('property_likes');
+      const likedPropertyIds = likes
+        .filter((row) => String(row.userId || row.user_id || '') === sbState.supabaseUserId)
+        .map((row) => String(row.propertyId || row.property_id || ''));
+      return json({ liked: true, propertyId, likedPropertyIds, storage: 'local_fallback' });
+    }
+
+    if (existingSb.unauthorized) {
+      return fail('Your Supabase session expired. Please sign in again.', 401);
+    }
+    return fail(existingSb.error || 'Could not like property.', 500);
+  }],
+  'DELETE /api/properties/:id/like': [requireAuth(), async ({ req, res, params, user }) => {
+    const sbState = await resolveSupabaseContextForRequest(req, res, user);
+    if (!sbState.supabaseUserId) {
+      return fail('Please sign in with your Supabase account to update liked properties.', 401);
+    }
+    const propertyId = String(params.id || '').trim();
+    if (!propertyId) return fail('Missing property ID.', 400);
+
+    const removeRes = await runSupabaseWithRefresh(
+      sbState,
+      (token) => sbRemovePropertyLike(token, sbState.supabaseUserId!, propertyId)
+    );
+
+    if (removeRes.ok) {
+      const likesRes = await runSupabaseWithRefresh(
+        sbState,
+        (token) => sbListUserPropertyLikes(token, sbState.supabaseUserId!)
+      );
+      const likedPropertyIds = likesRes.ok
+        ? likesRes.data.map((row) => String(row.property_id))
+        : [];
+      return json({ liked: false, propertyId, likedPropertyIds, storage: 'supabase' });
+    }
+
+    if (removeRes.schemaMissing) {
+      const likeId = `${sbState.supabaseUserId}::${propertyId}`;
+      await db.tx.delete('property_likes', [likeId]);
+      const likes = await listAll<Record<string, unknown>>('property_likes');
+      const likedPropertyIds = likes
+        .filter((row) => String(row.userId || row.user_id || '') === sbState.supabaseUserId)
+        .map((row) => String(row.propertyId || row.property_id || ''));
+      return json({ liked: false, propertyId, likedPropertyIds, storage: 'local_fallback' });
+    }
+
+    if (removeRes.unauthorized) {
+      return fail('Your Supabase session expired. Please sign in again.', 401);
+    }
+    return fail(removeRes.error || 'Could not remove property like.', 500);
+  }],
+  'GET /api/profile/properties': [requireAuth(), async ({ req, res, user }) => {
+    const sbState = await resolveSupabaseContextForRequest(req, res, user);
+    if (!sbState.supabaseUserId) {
+      return fail('Please sign in with your Supabase account to view your saved and listed properties.', 401);
+    }
+
+    const [listRes, likesRes] = await Promise.all([
+      runSupabaseWithRefresh(sbState, (token) => sbListProperties(token)),
+      runSupabaseWithRefresh(sbState, (token) => sbListUserPropertyLikes(token, sbState.supabaseUserId!)),
+    ]);
+
+    if (listRes.ok && likesRes.ok) {
+      const allProperties = listRes.data.map(normalizeSupabasePropertyRow);
+      const likedIdsOrdered = likesRes.data.map((row) => String(row.property_id));
+      const likedSet = new Set(likedIdsOrdered);
+      const byId = new Map(allProperties.map((p) => [p.id, p]));
+      const likedProperties = likedIdsOrdered
+        .map((id) => byId.get(id))
+        .filter((p): p is PropertyRecord => Boolean(p));
+      const listedProperties = allProperties.filter((p) =>
+        canUserManageProperty(p, sbState.supabaseUserId)
+      );
+      return json({
+        likedProperties,
+        listedProperties,
+        likedPropertyIds: likedIdsOrdered.filter((id) => likedSet.has(id)),
+        supabaseUserId: sbState.supabaseUserId,
+        storage: 'supabase',
+      });
+    }
+
+    if (
+      (!listRes.ok && listRes.schemaMissing) ||
+      (!likesRes.ok && likesRes.schemaMissing)
+    ) {
+      const [localProps, localLikes] = await Promise.all([
+        listAll<Record<string, unknown>>('properties'),
+        listAll<Record<string, unknown>>('property_likes'),
+      ]);
+      const allProperties = localProps
+        .map(normalizeSupabasePropertyRow)
+        .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+      const likedIdsOrdered = localLikes
+        .filter((row) => String(row.userId || row.user_id || '') === sbState.supabaseUserId)
+        .sort((a, b) => String(b.createdAt || b.created_at || '').localeCompare(String(a.createdAt || a.created_at || '')))
+        .map((row) => String(row.propertyId || row.property_id || ''));
+      const byId = new Map(allProperties.map((p) => [p.id, p]));
+      const likedProperties = likedIdsOrdered
+        .map((id) => byId.get(id))
+        .filter((p): p is PropertyRecord => Boolean(p));
+      const listedProperties = allProperties.filter((p) =>
+        canUserManageProperty(p, sbState.supabaseUserId)
+      );
+      return json({
+        likedProperties,
+        listedProperties,
+        likedPropertyIds: likedIdsOrdered,
+        supabaseUserId: sbState.supabaseUserId,
+        storage: 'local_fallback',
+      });
+    }
+
+    if ((!listRes.ok && listRes.unauthorized) || (!likesRes.ok && likesRes.unauthorized)) {
+      return fail('Your Supabase session expired. Please sign in again.', 401);
+    }
+
+    return fail(
+      (!listRes.ok ? listRes.error : !likesRes.ok ? likesRes.error : '') ||
+        'Could not load your properties.',
+      500
+    );
+  }],
+  'POST /api/inquiries': [async ({ req, res, user, body }) => {
+    const raw = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+    const checked = validateContactInquiryInput(raw);
+    if (!checked.ok) {
+      return fail(checked.error, 400);
+    }
+
+    const sbState = await resolveSupabaseContextForRequest(req, res, user);
+    const v = checked.value;
+
+    const sbRes = await runSupabaseWithRefresh(
+      sbState,
+      (token) =>
+        sbCreateInquiry(token, {
+          auth_user_id: sbState.supabaseUserId || null,
+          marketplace_user_id: user?.userId || null,
+          full_name: v.name,
+          email: v.email,
+          phone: String(raw.phone || '').trim().slice(0, 30),
+          category: 'general',
+          subject: v.subject,
+          message: v.message,
+        })
+    );
+
+    if (sbRes.ok) {
+      return json(
+        {
+          ok: true,
+          storage: 'supabase',
+          message: 'Thank you! Your message has been sent and saved.',
+        },
+        201
+      );
+    }
+
+    const id = crypto.randomUUID();
+    await db.collection('inquiries').insert({
+      id,
+      authUserId: sbState.supabaseUserId || null,
+      marketplaceUserId: user?.userId || null,
+      fullName: v.name,
+      email: v.email,
+      roles: v.roles,
+      subject: v.subject,
+      message: v.message,
+      status: 'new',
+      createdAt: new Date().toISOString(),
+    });
+
+    return json(
+      {
+        ok: true,
+        id,
+        storage: sbRes.schemaMissing ? 'local_fallback' : 'local_fallback',
+        message: 'Thank you! Your message has been sent and saved.',
+      },
+      201
+    );
   }],
 
 });

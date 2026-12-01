@@ -4,6 +4,18 @@ import type { Request, Response } from 'express';
 import type { PoolClient } from 'pg';
 import { pool, withDbRetry, withPoolClient } from '../src/db/index.ts';
 import { ensureDailyBackupFresh, runDatabaseBackup } from './backup-service.ts';
+import {
+  getSupabaseAdminClient,
+  getSupabaseConnectionStatus,
+  isSupabasePrimaryReady,
+  supabaseDeleteRecords,
+  supabaseGetRecords,
+  supabaseInsertRecords,
+  supabaseListRecords,
+  supabaseReadMediaAsset,
+  supabaseUpsertRecord,
+  supabaseWriteMediaAsset,
+} from './supabase-store.ts';
 
 export type AuthUser = {
   userId: string;
@@ -12,6 +24,7 @@ export type AuthUser = {
   picture?: string;
   role?: string;
   isAdmin?: boolean;
+  supabaseAuthId?: string;
 };
 
 export type RouteContext = {
@@ -25,7 +38,7 @@ export type RouteContext = {
 
 export type RouteResult = {
   statusCode?: number;
-  headers?: Record<string, string>;
+  headers?: Record<string, string | string[]>;
   body: unknown;
 };
 
@@ -1059,8 +1072,44 @@ async function executeOpOnClient(
   return results;
 }
 
+async function runSingleOpSupabase(
+  op: TxOp,
+  strictConflictThrow = false
+): Promise<boolean[]> {
+  if (op.kind === 'add') {
+    return supabaseInsertRecords(op.table, op.records, strictConflictThrow);
+  }
+  if (op.kind === 'update') {
+    const ids = op.ops.map((item) => item.id);
+    const existingList = await supabaseGetRecords<Record<string, unknown>>(op.table, ids);
+    const results: boolean[] = [];
+    for (let i = 0; i < op.ops.length; i++) {
+      const item = op.ops[i];
+      const existing = existingList[i];
+      if (!existing || !matchesIf(existing, item.if)) {
+        if (strictConflictThrow) {
+          throw new Error(`Transaction conflict updating ${op.table}:${item.id}`);
+        }
+        results.push(false);
+        continue;
+      }
+      const nextRec = applyRecordUpdate(existing, item.record, op.patch);
+      const updated = await supabaseUpsertRecord(op.table, { ...nextRec, id: item.id });
+      if (strictConflictThrow && !updated) {
+        throw new Error(`Transaction conflict updating ${op.table}:${item.id}`);
+      }
+      results.push(updated);
+    }
+    return results;
+  }
+  return supabaseDeleteRecords(op.table, op.ids);
+}
+
 async function runSingleOp(op: TxOp): Promise<boolean[]> {
   await ensureInitialized();
+  if (await isSupabasePrimaryReady()) {
+    return runSingleOpSupabase(op, false);
+  }
   return withDbRetry(() =>
     withPoolClient(async (client) => {
       try {
@@ -1363,6 +1412,92 @@ async function runLazyInitialization(): Promise<void> {
   }
 }
 
+let supabaseSeedPromise: Promise<void> | null = null;
+
+export async function syncPostgresToSupabase(): Promise<{
+  syncedCounts: Record<string, number>;
+  totalSynced: number;
+}> {
+  const client = getSupabaseAdminClient();
+  if (!client) {
+    throw new Error('SUPABASE_SECRET_KEY (or SUPABASE_SERVICE_ROLE_KEY) is required to sync data.');
+  }
+  const status = await getSupabaseConnectionStatus(true);
+  if (!status.reachable || !status.schemaReady) {
+    throw new Error(status.message || 'Supabase schema is not ready yet.');
+  }
+
+  const syncedCounts: Record<string, number> = {};
+  let totalSynced = 0;
+
+  const dedicatedList = Array.from(DEDICATED_TABLES);
+  for (const tableName of dedicatedList) {
+    const res = await pool.query<Record<string, unknown>>(`SELECT * FROM ${tableName}`);
+    const rows = res.rows;
+    let inserted = 0;
+    for (let i = 0; i < rows.length; i += 50) {
+      const batch = rows.slice(i, i + 50);
+      const { data, error: sbErr } = await client
+        .from(tableName)
+        .upsert(batch, { onConflict: 'id', ignoreDuplicates: true })
+        .select('id');
+      if (sbErr) throw new Error(`${tableName}: ${sbErr.message}`);
+      inserted += Array.isArray(data) ? data.length : 0;
+    }
+    syncedCounts[tableName] = inserted;
+    totalSynced += inserted;
+  }
+
+  const genericRes = await pool.query<Record<string, unknown>>(`SELECT * FROM marketplace_records`);
+  let genericInserted = 0;
+  for (let i = 0; i < genericRes.rows.length; i += 50) {
+    const batch = genericRes.rows.slice(i, i + 50);
+    const { data, error: sbErr } = await client
+      .from('marketplace_records')
+      .upsert(batch, { onConflict: 'id', ignoreDuplicates: true })
+      .select('id');
+    if (sbErr) throw new Error(`marketplace_records: ${sbErr.message}`);
+    genericInserted += Array.isArray(data) ? data.length : 0;
+  }
+  syncedCounts.marketplace_records = genericInserted;
+  totalSynced += genericInserted;
+
+  const mediaRes = await pool.query<Record<string, unknown>>(`SELECT * FROM media_assets`);
+  let mediaInserted = 0;
+  for (let i = 0; i < mediaRes.rows.length; i += 20) {
+    const batch = mediaRes.rows.slice(i, i + 20);
+    const { data, error: sbErr } = await client
+      .from('media_assets')
+      .upsert(batch, { onConflict: 'path', ignoreDuplicates: true })
+      .select('path');
+    if (sbErr) throw new Error(`media_assets: ${sbErr.message}`);
+    mediaInserted += Array.isArray(data) ? data.length : 0;
+  }
+  syncedCounts.media_assets = mediaInserted;
+  totalSynced += mediaInserted;
+
+  return { syncedCounts, totalSynced };
+}
+
+async function ensureSupabaseBootstrapped(): Promise<void> {
+  if (!(await isSupabasePrimaryReady())) return;
+  if (!supabaseSeedPromise) {
+    supabaseSeedPromise = (async () => {
+      try {
+        const { items } = await supabaseListRecords('products', { limit: 1 });
+        if (items.length === 0) {
+          await syncPostgresToSupabase();
+        }
+      } catch (err) {
+        console.warn('Supabase initial sync deferred:', err);
+      }
+    })();
+  }
+  return supabaseSeedPromise;
+}
+
+export { getSupabaseConnectionStatus };
+
 export async function ensureInitialized(): Promise<void> {
   if (!initPromise) {
     initPromise = runLazyInitialization().catch((err) => {
@@ -1370,7 +1505,8 @@ export async function ensureInitialized(): Promise<void> {
       throw err;
     });
   }
-  return initPromise;
+  await initPromise;
+  await ensureSupabaseBootstrapped();
 }
 
 export const db = {
@@ -1381,6 +1517,9 @@ export const db = {
   ): Promise<Array<(T & { id: string }) | undefined>> {
     if (!ids.length) return [];
     await ensureInitialized();
+    if (await isSupabasePrimaryReady()) {
+      return supabaseGetRecords<T>(tableName, ids);
+    }
     const stringIds = ids.map((id) => String(id));
     return withDbRetry(async () => {
       if (DEDICATED_TABLES.has(tableName)) {
@@ -1411,6 +1550,9 @@ export const db = {
     opts?: { limit?: number; nextToken?: string }
   ): Promise<{ items: Array<T & { id: string }>; nextToken?: string }> {
     await ensureInitialized();
+    if (await isSupabasePrimaryReady()) {
+      return supabaseListRecords<T>(tableName, opts);
+    }
     const limit = Math.max(1, Number(opts?.limit || 100));
     const offset = Math.max(0, Number(opts?.nextToken || 0));
     return withDbRetry(async () => {
@@ -1468,6 +1610,12 @@ export const db = {
       }
     }
     if (!ops.length) return;
+    if (await isSupabasePrimaryReady()) {
+      for (const op of ops) {
+        await runSingleOpSupabase(op, true);
+      }
+      return;
+    }
     await withDbRetry(() =>
       withPoolClient(async (client) => {
         try {
@@ -1501,6 +1649,7 @@ export const storage = {
     items: Array<{ path: string; content: string; contentType: string }>
   ): Promise<boolean[]> {
     await ensureInitialized();
+    const useSupabase = await isSupabasePrimaryReady();
     const results: boolean[] = [];
     for (const item of items) {
       try {
@@ -1508,15 +1657,19 @@ export const storage = {
           ? item.content.split(',')[1] || ''
           : item.content;
         const buffer = Buffer.from(cleanBase64, 'base64');
-        await withDbRetry(async () => {
-          await pool.query(
-            `INSERT INTO media_assets (path, content_type, data_base64, size_bytes, created_at)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (path) DO UPDATE
-             SET content_type = EXCLUDED.content_type, data_base64 = EXCLUDED.data_base64, size_bytes = EXCLUDED.size_bytes`,
-            [item.path, item.contentType, cleanBase64, buffer.byteLength, new Date().toISOString()]
-          );
-        });
+        if (useSupabase) {
+          await supabaseWriteMediaAsset(item.path, item.contentType, cleanBase64, buffer.byteLength);
+        } else {
+          await withDbRetry(async () => {
+            await pool.query(
+              `INSERT INTO media_assets (path, content_type, data_base64, size_bytes, created_at)
+               VALUES ($1, $2, $3, $4, $5)
+               ON CONFLICT (path) DO UPDATE
+               SET content_type = EXCLUDED.content_type, data_base64 = EXCLUDED.data_base64, size_bytes = EXCLUDED.size_bytes`,
+              [item.path, item.contentType, cleanBase64, buffer.byteLength, new Date().toISOString()]
+            );
+          });
+        }
         mediaStore.set(item.path, { buffer, contentType: item.contentType });
         results.push(true);
       } catch (err) {
@@ -1544,6 +1697,17 @@ export async function getStoredMedia(relPath: string) {
   if (cached) return cached;
   try {
     await ensureInitialized();
+    if (await isSupabasePrimaryReady()) {
+      const sbAsset = await supabaseReadMediaAsset(relPath);
+      if (sbAsset) {
+        const entry = {
+          buffer: Buffer.from(sbAsset.dataBase64, 'base64'),
+          contentType: sbAsset.contentType || 'application/octet-stream',
+        };
+        mediaStore.set(relPath, entry);
+        return entry;
+      }
+    }
     const res = await withDbRetry(async () =>
       pool.query<{ content_type: string; data_base64: string }>(
         `SELECT content_type, data_base64 FROM media_assets WHERE path = $1`,
@@ -1588,6 +1752,11 @@ const KNOWN_SECRET_ENV_VARS = [
   'GEMINI_API_KEY',
   'ADMIN_PASSWORD',
   'SESSION_SECRET',
+  'SUPABASE_URL',
+  'SUPABASE_PROJECT_ID',
+  'SUPABASE_PUBLISHABLE_KEY',
+  'SUPABASE_SECRET_KEY',
+  'SUPABASE_SERVICE_ROLE_KEY',
 ];
 
 export const secrets = {

@@ -1,5 +1,20 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { auth, api, notifications, ws } from './lib/appdeploy-client';
+import { auth, api, exchangeSupabaseSession, notifications, propertyApi, ws } from './lib/appdeploy-client';
+import { supabase } from './lib/supabase';
+import { AuthPage, type RecoveryTokens } from './components/AuthPage';
+import { PropertiesPage } from './components/PropertiesPage';
+import { UserProfilePage } from './components/UserProfilePage';
+import { parseAuthUrlCallback } from './utils/supabaseAuth';
+import {
+  LISTING_TYPE_LABELS,
+  PROPERTY_TYPE_LABELS,
+  formatPropertySpecsLine,
+  type PropertyListingType,
+  type PropertyRecord,
+  type PropertyType,
+} from './utils/properties';
+import { ORDER_FORMSPREE_ENDPOINT, submitOrderToFormspree } from './utils/formspreeCheckout';
+import { NetlifyContactForm } from './components/NetlifyContactForm';
 import heroMarketImg from './assets/images/hero_marketplace_hub_1795438758209.jpg';
 import heroCoursesImg from './assets/images/hero_online_courses_1795438758229.jpg';
 import heroServicesImg from './assets/images/hero_digital_services_1795438758557.jpg';
@@ -76,14 +91,14 @@ import {
   type MarketplaceAnnouncement,
 } from './utils/announcements';
 import {
-  ArrowLeft, ArrowRight, Award, BarChart3, Bell, Briefcase, Calendar, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp,
+  ArrowLeft, ArrowRight, Award, BarChart3, Bell, Briefcase, Building2, Calendar, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp,
   Code2, Coins, Copy, Download, Droplets, Eye, GraduationCap, Headphones, Heart, History, Home, ImagePlus, Laptop, LayoutDashboard,
-  Lock, LogIn, LogOut, Megaphone, Menu, MessageCircle, MessageSquare, Package,
+  Lock, LogIn, LogOut, MapPin, Megaphone, Menu, MessageCircle, MessageSquare, Package,
   PlayCircle, Plus, Search, Share2, ShieldCheck, Shirt, ShoppingBag, Star, Store, Tag,
   Trash2, TrendingUp, Truck, UploadCloud, UserRound, Users, Utensils, Wallet, X, Zap
 } from 'lucide-react';
 
-type User = { userId: string; email?: string; name?: string; picture?: string; role?: string; isAdmin?: boolean; redirectTo?: string };
+type User = { userId: string; email?: string; name?: string; picture?: string; role?: string; isAdmin?: boolean; supabaseAuthId?: string; redirectTo?: string };
 type Media = { path: string; url: string; type: 'image' | 'video' };
 type Product = {
   id: string; name: string; category: string; price: number; description: string;
@@ -311,7 +326,18 @@ function App() {
     description: '',
     returnPolicy: '',
   });
-  const [page, setPage] = useState<'home' | 'catalog' | 'category' | 'shops' | 'shop' | 'vendor' | 'admin' | 'admin-history' | 'profile' | 'wallet' | 'support' | 'orders' | 'affiliate'>('home');
+  const [page, setPage] = useState<'home' | 'catalog' | 'category' | 'properties' | 'shops' | 'shop' | 'vendor' | 'admin' | 'admin-history' | 'profile' | 'wallet' | 'support' | 'orders' | 'affiliate' | 'login' | 'signup' | 'reset-password'>('home');
+  const [properties, setProperties] = useState<PropertyRecord[]>([]);
+  const [likedPropertyIds, setLikedPropertyIds] = useState<string[]>([]);
+  const [propertiesLoading, setPropertiesLoading] = useState(false);
+  const [profileLikedProperties, setProfileLikedProperties] = useState<PropertyRecord[]>([]);
+  const [profileListedProperties, setProfileListedProperties] = useState<PropertyRecord[]>([]);
+  const [profilePropertiesLoading, setProfilePropertiesLoading] = useState(false);
+  const [propertyBusyId, setPropertyBusyId] = useState('');
+  const [openCreatePropertyOnMount, setOpenCreatePropertyOnMount] = useState(false);
+  const [recoveryTokens, setRecoveryTokens] = useState<RecoveryTokens | null>(null);
+  const [authRouteError, setAuthRouteError] = useState('');
+  const [authRouteNotice, setAuthRouteNotice] = useState('');
   const [adminSupportCollapsed, setAdminSupportCollapsed] = useState(false);
   const [adminSupportFilter, setAdminSupportFilter] = useState<'all' | 'waiting' | 'human' | 'active' | 'closed'>('all');
   const supportAdminMessagesRef = useRef<HTMLDivElement | null>(null);
@@ -461,6 +487,45 @@ function App() {
     setMobileMenuOpen(false);
     const targetPath = '/category/' + meta.slug;
     if (window.location.pathname !== targetPath) pushCleanPath(targetPath);
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+  function navigateLogin() {
+    setAuthRouteError('');
+    setAuthRouteNotice('');
+    setPage('login');
+    setMobileMenuOpen(false);
+    if (window.location.pathname !== '/login') pushCleanPath('/login');
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+  function navigateSignup() {
+    setAuthRouteError('');
+    setAuthRouteNotice('');
+    setPage('signup');
+    setMobileMenuOpen(false);
+    if (window.location.pathname !== '/signup') pushCleanPath('/signup');
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+  function navigateProperties() {
+    setPage('properties');
+    setMobileMenuOpen(false);
+    if (window.location.pathname !== '/properties') pushCleanPath('/properties');
+    void loadProperties();
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+  function navigateListProperty() {
+    if (!user || !user.supabaseAuthId) {
+      requireAuthForPropertyAction('Sign in with your Supabase account to list a property.');
+      return;
+    }
+    setOpenCreatePropertyOnMount(true);
+    navigateProperties();
+  }
+  function requireAuthForPropertyAction(noticeMsg: string) {
+    setAuthRouteError('');
+    setAuthRouteNotice(noticeMsg);
+    setPage('login');
+    setMobileMenuOpen(false);
+    if (window.location.pathname !== '/login') pushCleanPath('/login');
     window.scrollTo({ top: 0, behavior: 'auto' });
   }
   function syncVendorProfileForm(nextVendor: Vendor | null) {
@@ -1031,7 +1096,21 @@ function App() {
     let active = true;
     (async () => {
       try {
-        const restored = await auth.getUser();
+        let restored = await auth.getUser();
+        if (supabase && (!restored || !restored.supabaseAuthId)) {
+          try {
+            const { data: sessionData } = await supabase.auth.getSession();
+            if (sessionData?.session?.access_token) {
+              const syncedUser = await exchangeSupabaseSession(
+                sessionData.session.access_token,
+                { refreshToken: sessionData.session.refresh_token }
+              );
+              if (syncedUser) restored = syncedUser;
+            }
+          } catch {
+            // keep existing session if Supabase session exchange cannot complete
+          }
+        }
         if (!active) return;
         setUser(restored);
         const [r, s, sh, ann] = await Promise.all([
@@ -1066,6 +1145,7 @@ function App() {
               return merged;
             });
           }
+          void loadProperties();
         }
         if (restored) {
           try {
@@ -1422,14 +1502,146 @@ function App() {
         setPage('category');
         return;
       }
+      if (path === '/properties') {
+        setPage('properties');
+        void loadProperties();
+        return;
+      }
+      if (path === '/profile') {
+        setPage('profile');
+        void loadProfileProperties();
+        return;
+      }
+      if (path === '/contact' || path === '/support') {
+        setPage('support');
+        return;
+      }
+      if (path === '/login') {
+        setPage('login');
+        return;
+      }
+      if (path === '/signup') {
+        setPage('signup');
+        return;
+      }
+      if (path === '/reset-password') {
+        setPage('reset-password');
+        return;
+      }
       if (path === '/') {
         setCategory('All');
-        setPage(current => (['catalog', 'category', 'shops', 'shop', 'admin', 'admin-history'].includes(current) ? 'home' : current));
+        setPage(current => (['catalog', 'category', 'properties', 'profile', 'shops', 'shop', 'admin', 'admin-history', 'login', 'signup', 'reset-password'].includes(current) ? 'home' : current));
       }
     };
     applyPath();
     window.addEventListener('popstate', applyPath);
     return () => window.removeEventListener('popstate', applyPath);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const parsed = parseAuthUrlCallback(window.location.search, window.location.hash);
+
+    if (parsed.errorDescription) {
+      setAuthRouteError(parsed.errorDescription.replace(/\+/g, ' '));
+      setPage('login');
+      window.history.replaceState({}, '', '/login');
+    } else if (parsed.isRecovery && parsed.hasSessionPayload) {
+      setRecoveryTokens({
+        accessToken: parsed.accessToken,
+        refreshToken: parsed.refreshToken,
+      });
+      setAuthRouteError('');
+      setAuthRouteNotice('');
+      setPage('reset-password');
+      window.history.replaceState({}, '', '/reset-password');
+    } else if (parsed.hasSessionPayload) {
+      const cleanPath =
+        window.location.pathname === '/login' || window.location.pathname === '/signup'
+          ? '/'
+          : window.location.pathname || '/';
+      window.history.replaceState({}, '', cleanPath);
+      void exchangeSupabaseSession(parsed.accessToken, {
+        ...(parsed.refreshToken ? { refreshToken: parsed.refreshToken } : {}),
+      })
+        .then((signedUser) => {
+          if (!active) return;
+          return completeAuthenticatedUser(
+            signedUser,
+            'Email confirmed! Welcome to Yakaji Digital Hub.'
+          );
+        })
+        .catch((err) => {
+          if (!active) return;
+          setAuthRouteError(errorText(err));
+          setPage('login');
+          pushCleanPath('/login');
+        });
+    } else if (parsed.code && supabase) {
+      const isResetPath = window.location.pathname.replace(/\/+$/, '') === '/reset-password';
+      window.history.replaceState({}, '', isResetPath ? '/reset-password' : '/login');
+      void supabase.auth
+        .exchangeCodeForSession(parsed.code)
+        .then(({ data, error: exchangeErr }) => {
+          if (!active) return;
+          if (exchangeErr) {
+            setAuthRouteError(exchangeErr.message || 'Verification link expired or invalid.');
+            setPage('login');
+            return;
+          }
+          if (isResetPath || parsed.isRecovery) {
+            if (data.session?.access_token) {
+              setRecoveryTokens({
+                accessToken: data.session.access_token,
+                refreshToken: data.session.refresh_token || '',
+              });
+              setPage('reset-password');
+            }
+            return;
+          }
+          if (data.session?.access_token) {
+            return exchangeSupabaseSession(data.session.access_token, {
+              refreshToken: data.session.refresh_token,
+            }).then((signedUser) => {
+              if (!active) return;
+              return completeAuthenticatedUser(
+                signedUser,
+                'Email confirmed! Welcome to Yakaji Digital Hub.'
+              );
+            });
+          }
+        })
+        .catch((err) => {
+          if (!active) return;
+          setAuthRouteError(errorText(err));
+          setPage('login');
+        });
+    }
+
+    if (!supabase) {
+      return () => {
+        active = false;
+      };
+    }
+
+    const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
+      if (!active) return;
+      if (event === 'PASSWORD_RECOVERY' && session?.access_token) {
+        setRecoveryTokens({
+          accessToken: session.access_token,
+          refreshToken: session.refresh_token || '',
+        });
+        setPage('reset-password');
+        if (window.location.pathname !== '/reset-password') {
+          window.history.replaceState({}, '', '/reset-password');
+        }
+      }
+    });
+
+    return () => {
+      active = false;
+      sub.subscription.unsubscribe();
+    };
   }, []);
 
   const visibleMarketAnnouncements = useMemo(
@@ -1680,7 +1892,47 @@ function App() {
       syncVendorProfileForm(nextVendor);
       void loadShops();
       void loadMarketAnnouncements();
+      void loadProperties();
+      void loadProfileProperties();
     } catch { /* profile or vendor optional */ }
+  }
+
+  async function completeAuthenticatedUser(signedUser: User, noticeMessage?: string) {
+    setUser(signedUser);
+    setRecoveryTokens(null);
+    setAuthRouteError('');
+    setAuthRouteNotice('');
+    await hydrateSignedInUser(signedUser);
+    const isOwner = Boolean(
+      signedUser?.isAdmin ||
+      signedUser?.redirectTo === 'admin' ||
+      signedUser?.email?.toLowerCase() === 'salimaminu103@gmail.com'
+    );
+    if (isOwner) {
+      setPage('admin');
+      if (window.location.pathname !== '/admin') pushCleanPath('/admin');
+      window.scrollTo({ top: 0, behavior: 'auto' });
+      try {
+        const [supportRes, inbox] = await Promise.all([
+          api.get('/api/admin/support/settings'),
+          api.get('/api/admin/support/conversations'),
+        ]);
+        if (supportRes.data?.settings) setSupportAdminSettings(supportRes.data.settings);
+        setSupportConversations(inbox.data?.conversations || []);
+        await loadAdmin();
+      } catch (adminErr) {
+        setError(errorText(adminErr));
+      }
+      flash(noticeMessage || 'Welcome back! Signed in successfully.');
+    } else {
+      setPage(current =>
+        current === 'login' || current === 'signup' || current === 'reset-password' ? 'home' : current
+      );
+      if (['/login', '/signup', '/reset-password'].includes(window.location.pathname)) {
+        pushCleanPath('/');
+      }
+      flash(noticeMessage || 'Welcome, ' + (signedUser.name || signedUser.email || 'Customer') + '!');
+    }
   }
 
   async function signIn(modeOrEvent?: 'login' | 'register' | unknown) {
@@ -1688,32 +1940,7 @@ function App() {
     const initialMode = modeOrEvent === 'register' ? 'register' : 'login';
     try {
       const signedUser = await auth.signInWithRedirect({ initialMode });
-      setUser(signedUser);
-      await hydrateSignedInUser(signedUser);
-      const isOwner = Boolean(
-        signedUser?.isAdmin ||
-        signedUser?.redirectTo === 'admin' ||
-        signedUser?.email?.toLowerCase() === 'salimaminu103@gmail.com'
-      );
-      if (isOwner) {
-        setPage('admin');
-        if (window.location.pathname !== '/admin') pushCleanPath('/admin');
-        window.scrollTo({ top: 0, behavior: 'auto' });
-        try {
-          const [supportRes, inbox] = await Promise.all([
-            api.get('/api/admin/support/settings'),
-            api.get('/api/admin/support/conversations'),
-          ]);
-          if (supportRes.data?.settings) setSupportAdminSettings(supportRes.data.settings);
-          setSupportConversations(inbox.data?.conversations || []);
-          await loadAdmin();
-        } catch (adminErr) {
-          setError(errorText(adminErr));
-        }
-        flash('Welcome back! Signed in successfully.');
-      } else {
-        flash('Welcome, ' + (signedUser.name || signedUser.email || 'Customer') + '!');
-      }
+      await completeAuthenticatedUser(signedUser);
     } catch (e) {
       if (e instanceof Error && e.message === 'Sign in cancelled.') return;
       setError(errorText(e));
@@ -1728,11 +1955,16 @@ function App() {
     setFollowedShopIds([]);
     setShops(current => current.map(s => ({ ...s, isFollowed: false })));
     setWalletSummary(null);
+    setLikedPropertyIds([]);
+    setProfileLikedProperties([]);
+    setProfileListedProperties([]);
     setAdminUsers([]);
     setAdminAnalytics(null);
     setAdminSecurity(null);
     setPage('home');
-    if (window.location.pathname.startsWith('/admin')) pushCleanPath('/');
+    if (window.location.pathname.startsWith('/admin') || window.location.pathname === '/profile') {
+      pushCleanPath('/');
+    }
     void loadMarketAnnouncements();
     flash('You have signed out.');
   }
@@ -1767,6 +1999,46 @@ function App() {
       const r = customer.paymentMethod === 'Wallet'
         ? await api.post('/api/orders/wallet', orderPayload)
         : await api.post('/api/orders', { ...orderPayload, paymentMethod: customer.paymentMethod });
+
+      await submitOrderToFormspree({
+        orderNumber: String(r.data?.orderNumber || ''),
+        customerName: customer.name,
+        phone: customer.phone,
+        email: customer.email.trim(),
+        address: customer.address,
+        paymentMethod: customer.paymentMethod,
+        items: cart.map((line) => ({
+          productId: line.product.id,
+          name: line.product.name,
+          quantity: line.quantity,
+          unitPrice: line.product.price,
+          option: line.option,
+        })),
+        subtotalNgn: cartSubtotal,
+        couponCode: appliedCoupon?.code || '',
+        couponDiscountNgn: Number(r.data?.couponDiscount ?? couponSavings),
+        transferFeeNgn:
+          customer.paymentMethod === 'Crypto'
+            ? Number(r.data?.cryptoPayment?.transferFeeNgn ?? cryptoBreakdown.transferFeeNgn)
+            : customer.paymentMethod === 'Bank transfer'
+            ? transferFee
+            : 0,
+        totalNgn: Number(r.data?.total ?? cartTotal),
+        referralCode: localStorage.getItem('yakaji-affiliate-ref') || '',
+        customerUserId: user?.userId || '',
+        crypto:
+          customer.paymentMethod === 'Crypto' && selectedCheckoutCryptoWallet
+            ? {
+                coin: selectedCheckoutCryptoWallet.coin,
+                symbol: selectedCheckoutCryptoWallet.symbol,
+                network: selectedCheckoutCryptoWallet.network,
+                address: selectedCheckoutCryptoWallet.address,
+                totalUsdt: Number(r.data?.cryptoPayment?.totalUsdt ?? cryptoBreakdown.totalUsdt),
+                txHash: cryptoTxHash.trim(),
+              }
+            : null,
+      });
+
       setCart([]); setCheckoutOpen(false); setCouponCode(''); setAppliedCoupon(null); setCryptoTxHash('');
       setCustomer({ name: '', phone: '', email: '', address: '', paymentMethod: 'Paystack' });
       if (customer.paymentMethod === 'Paystack' && r.data.authorizationUrl) {
@@ -1879,14 +2151,143 @@ function App() {
     catch (e) { setError(errorText(e)); }
     finally { setBusy(false); }
   }
-  async function openProfile() {
-    if (!user) { await signIn(); return; }
+  async function loadProperties() {
+    setPropertiesLoading(true);
+    try {
+      const r = await propertyApi.list();
+      setProperties(Array.isArray(r.data?.properties) ? r.data.properties : []);
+      setLikedPropertyIds(Array.isArray(r.data?.likedPropertyIds) ? r.data.likedPropertyIds : []);
+    } catch {
+      // keep existing property list if request fails transiently
+    } finally {
+      setPropertiesLoading(false);
+    }
+  }
+  async function loadProfileProperties() {
+    if (!user) {
+      setProfileLikedProperties([]);
+      setProfileListedProperties([]);
+      return;
+    }
+    setProfilePropertiesLoading(true);
+    try {
+      const r = await propertyApi.profileSummary();
+      setProfileLikedProperties(Array.isArray(r.data?.likedProperties) ? r.data.likedProperties : []);
+      setProfileListedProperties(Array.isArray(r.data?.listedProperties) ? r.data.listedProperties : []);
+      if (Array.isArray(r.data?.likedPropertyIds)) {
+        setLikedPropertyIds(r.data.likedPropertyIds);
+      }
+    } catch {
+      // ignore if session hasn't exchanged Supabase ID yet
+    } finally {
+      setProfilePropertiesLoading(false);
+    }
+  }
+  async function toggleLikeProperty(property: PropertyRecord) {
+    if (!user || !user.supabaseAuthId) {
+      requireAuthForPropertyAction('Sign in with your Supabase account to like and save properties.');
+      return;
+    }
+    const alreadyLiked = likedPropertyIds.includes(property.id);
+    setPropertyBusyId(property.id);
     setError('');
     try {
-      const r = await api.get('/api/profile');
+      const res = alreadyLiked
+        ? await propertyApi.unlike(property.id)
+        : await propertyApi.like(property.id);
+      if (Array.isArray(res.data?.likedPropertyIds)) {
+        setLikedPropertyIds(res.data.likedPropertyIds);
+      } else {
+        setLikedPropertyIds((prev) =>
+          alreadyLiked ? prev.filter((id) => id !== property.id) : [...new Set([...prev, property.id])]
+        );
+      }
+      await loadProfileProperties();
+      flash(alreadyLiked ? 'Removed from your liked properties.' : 'Property liked and saved to your profile.');
+    } catch (e: any) {
+      if (e?.response?.status === 401) {
+        requireAuthForPropertyAction(errorText(e));
+        return;
+      }
+      setError(errorText(e));
+    } finally {
+      setPropertyBusyId('');
+    }
+  }
+  async function createPropertyListing(payload: {
+    title: string;
+    description: string;
+    listingType: PropertyListingType;
+    propertyType: PropertyType;
+    price: number;
+    location: string;
+    bedrooms: number;
+    bathrooms: number;
+    areaSqm: number;
+    imageUrl: string;
+    contactPhone: string;
+  }): Promise<boolean> {
+    if (!user || !user.supabaseAuthId) {
+      requireAuthForPropertyAction('Sign in with your Supabase account to list a property.');
+      return false;
+    }
+    try {
+      const res = await propertyApi.create(payload);
+      if (res.data?.property) {
+        setProperties((prev) => [res.data.property, ...prev]);
+      }
+      await loadProfileProperties();
+      flash(res.data?.message || 'Property listed successfully.');
+      return true;
+    } catch (e: any) {
+      if (e?.response?.status === 401) {
+        requireAuthForPropertyAction(errorText(e));
+        return false;
+      }
+      throw e;
+    }
+  }
+  async function deletePropertyListing(property: PropertyRecord) {
+    if (!user || !user.supabaseAuthId) {
+      requireAuthForPropertyAction('Sign in with your Supabase account to manage your properties.');
+      return;
+    }
+    setPropertyBusyId(property.id);
+    setError('');
+    try {
+      await propertyApi.remove(property.id);
+      setProperties((prev) => prev.filter((p) => p.id !== property.id));
+      setLikedPropertyIds((prev) => prev.filter((id) => id !== property.id));
+      setProfileLikedProperties((prev) => prev.filter((p) => p.id !== property.id));
+      setProfileListedProperties((prev) => prev.filter((p) => p.id !== property.id));
+      flash('Property listing removed.');
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setPropertyBusyId('');
+    }
+  }
+  async function uploadPropertyImageFile(file: File): Promise<string> {
+    const base64 = await fileToBase64(file);
+    const res = await propertyApi.uploadImage({
+      fileName: file.name,
+      contentType: file.type || 'image/jpeg',
+      base64,
+    });
+    return String(res.data?.url || '');
+  }
+  async function openProfile() {
+    if (!user) { navigateLogin(); return; }
+    setError('');
+    setPage('profile');
+    if (window.location.pathname !== '/profile') pushCleanPath('/profile');
+    try {
+      const [r] = await Promise.all([
+        api.get('/api/profile'),
+        loadProfileProperties(),
+      ]);
       setProfile(r.data.profile || null);
       setAvatarFile(null);
-      setPage('profile');
     } catch (e) { setError(errorText(e)); }
   }
   async function saveProfile(e: FormEvent) {
@@ -3019,9 +3420,9 @@ function App() {
             <span className="top-strip-sep" aria-hidden="true">|</span>
             <button type="button" onClick={openProfile}>{profile?.fullName || user.email || 'Account'}</button>
           </> : <>
-            <button type="button" onClick={() => void signIn('login')}>Sign in</button>
+            <button type="button" onClick={navigateLogin}>Sign in</button>
             <span className="top-strip-sep" aria-hidden="true">|</span>
-            <button type="button" onClick={() => void signIn('register')}>Create account</button>
+            <button type="button" onClick={navigateSignup}>Create account</button>
           </>}
         </div>
       </div>
@@ -3070,7 +3471,7 @@ function App() {
             <span className="cart-btn-label">Cart</span>
             <b>{cartCount}</b>
           </button>
-          <button className="account-btn desktop-only-action" onClick={user ? openProfile : signIn}>
+          <button className="account-btn desktop-only-action" onClick={user ? openProfile : navigateLogin}>
             <UserRound size={16}/>
             <span>{user ? (profile?.fullName?.split(' ')[0] || 'Account') : 'Sign in'}</span>
           </button>
@@ -3090,6 +3491,7 @@ function App() {
         <div className="market-nav-links">
           <button className={page === 'home' ? 'nav-active' : ''} onClick={navigateHome}>Home</button>
           <button className={page === 'catalog' ? 'nav-active' : ''} onClick={() => navigateCatalog()}>All Products</button>
+          <button className={page === 'properties' ? 'nav-active' : ''} onClick={navigateProperties}>Properties</button>
           <button className={(page === 'shops' && shopsInitialMode === 'all') || page === 'shop' ? 'nav-active' : ''} onClick={() => navigateShops('all')}>View Shops</button>
           <button className={page === 'shops' && shopsInitialMode === 'following' ? 'nav-active' : ''} onClick={() => navigateShops('following')}>Following{followedShopIds.length ? ` (${followedShopIds.length})` : ''}</button>
           <button className={page === 'category' && activeCategorySlug === 'digital-products' ? 'nav-active' : ''} onClick={() => navigateCategory('Digital Products')}>Digital Products</button>
@@ -3119,7 +3521,10 @@ function App() {
 
         <div className="mobile-drawer-group">
           <span className="mobile-drawer-label">Account &amp; Shopping</span>
-          {!user ? <button className="mobile-drawer-item" onClick={() => { setMobileMenuOpen(false); void signIn(); }}><span><LogIn size={17}/> Sign in / Create account</span><ChevronRight size={16}/></button> : <>
+          {!user ? <>
+            <button className="mobile-drawer-item" onClick={navigateLogin}><span><LogIn size={17}/> Sign in</span><ChevronRight size={16}/></button>
+            <button className="mobile-drawer-item" onClick={navigateSignup}><span><UserRound size={17}/> Create account</span><ChevronRight size={16}/></button>
+          </> : <>
             <button className="mobile-drawer-item" onClick={() => { setMobileMenuOpen(false); void openProfile(); }}><span><UserRound size={17}/> My Profile</span><ChevronRight size={16}/></button>
             <button className="mobile-drawer-item" onClick={() => { setMobileMenuOpen(false); void openWallet(); }}><span><Wallet size={17}/> My Wallet</span><b>{money(walletSummary?.balance || 0)}</b></button>
             <button className="mobile-drawer-item" onClick={() => { setMobileMenuOpen(false); setHighlightedOrderId(''); setPage('orders'); void loadCustomerOrders(); }}><span><Package size={17}/> My Orders</span><ChevronRight size={16}/></button>
@@ -3134,6 +3539,7 @@ function App() {
         <div className="mobile-drawer-group">
           <span className="mobile-drawer-label">Marketplace Portals</span>
           <button className="mobile-drawer-item" onClick={navigateHome}><span><Store size={17}/> Marketplace Home</span><ChevronRight size={16}/></button>
+          <button className="mobile-drawer-item" onClick={navigateProperties}><span><Home size={17}/> Properties &amp; Real Estate</span><ChevronRight size={16}/></button>
           <button className="mobile-drawer-item" onClick={() => navigateShops('all')}><span><Store size={17}/> View Shops</span><ChevronRight size={16}/></button>
           <button className="mobile-drawer-item" onClick={() => { setMobileMenuOpen(false); void openVendor(); }}><span><Store size={17}/> Vendor Dashboard</span><ChevronRight size={16}/></button>
           <button className="mobile-drawer-item" onClick={() => { setMobileMenuOpen(false); void openAffiliate(); }}><span><TrendingUp size={17}/> Affiliate Program</span><ChevronRight size={16}/></button>
@@ -3154,7 +3560,7 @@ function App() {
       </aside>
     </div>}
 
-    {page !== 'admin' && page !== 'admin-history' && visibleMarketAnnouncements.length > 0 && (
+    {page !== 'admin' && page !== 'admin-history' && page !== 'login' && page !== 'signup' && page !== 'reset-password' && visibleMarketAnnouncements.length > 0 && (
       <div className="ydh-container announcement-board-wrap">
         <AnnouncementBoard
           announcements={visibleMarketAnnouncements}
@@ -3163,6 +3569,27 @@ function App() {
           surface={page === 'vendor' ? 'vendor' : page === 'affiliate' ? 'affiliate' : 'market'}
         />
       </div>
+    )}
+
+    {(page === 'login' || page === 'signup' || page === 'reset-password') && (
+      <AuthPage
+        initialMode={
+          page === 'signup'
+            ? 'signup'
+            : page === 'reset-password'
+              ? 'update-password'
+              : 'login'
+        }
+        recoveryTokens={recoveryTokens}
+        initialError={authRouteError}
+        initialNotice={authRouteNotice}
+        onAuthenticated={completeAuthenticatedUser}
+        onNavigateMode={(nextMode) => {
+          if (nextMode === 'signup') navigateSignup();
+          else navigateLogin();
+        }}
+        onBackHome={navigateHome}
+      />
     )}
 
     {page === 'home' && <main className="ydh-container">
@@ -3367,6 +3794,106 @@ function App() {
         </section>
       )}
 
+      <section className="home-shops-section" aria-label="Featured Properties">
+        <div className="section-head">
+          <div>
+            <span className="eyebrow">REAL ESTATE &amp; LISTINGS</span>
+            <h2>Featured Properties</h2>
+            <p>Browse houses, apartments, land, and commercial spaces. Sign in to like listings or publish your own property.</p>
+          </div>
+          <div className="home-shop-head-actions">
+            <button type="button" className="view-all-link" onClick={navigateProperties}>
+              Browse All Properties
+            </button>
+            <button type="button" className="primary-btn" onClick={navigateListProperty}>
+              <Plus size={15} /> List a Property
+            </button>
+          </div>
+        </div>
+        {properties.length > 0 ? (
+          <div className="prop-grid">
+            {properties.slice(0, 3).map((property) => {
+              const isLiked = likedPropertyIds.includes(property.id);
+              const isBusy = propertyBusyId === property.id;
+              return (
+                <article
+                  className="product-card prop-card"
+                  key={property.id}
+                  onClick={navigateProperties}
+                  onKeyDown={(e) => { if (e.key === 'Enter') navigateProperties(); }}
+                  role="button"
+                  tabIndex={0}
+                >
+                  <div className="product-media">
+                    {property.imageUrl ? (
+                      <img src={property.imageUrl} alt={property.title} loading="lazy" referrerPolicy="no-referrer" />
+                    ) : (
+                      <div className="media-placeholder">
+                        <Building2 size={32} />
+                        <span>{PROPERTY_TYPE_LABELS[property.propertyType] || 'Property'}</span>
+                      </div>
+                    )}
+                    <span className="product-tag">{LISTING_TYPE_LABELS[property.listingType] || 'For Sale'}</span>
+                    <button
+                      type="button"
+                      className={isLiked ? 'favorite-btn saved' : 'favorite-btn'}
+                      disabled={isBusy}
+                      aria-label={isLiked ? `Remove ${property.title} from liked properties` : `Like and save ${property.title}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void toggleLikeProperty(property);
+                      }}
+                    >
+                      <Heart size={16} fill={isLiked ? 'currentColor' : 'none'} />
+                    </button>
+                  </div>
+                  <div className="product-body">
+                    <div className="product-meta-line">
+                      <span className="product-meta-cat">{formatPropertySpecsLine(property)}</span>
+                    </div>
+                    <h3>{property.title}</h3>
+                    <div className="prop-location-line">
+                      <MapPin size={13} />
+                      <span>{property.location}</span>
+                    </div>
+                    <p className="prop-desc-excerpt">{property.description}</p>
+                    <div className="product-foot">
+                      <div className="product-price-stack tabular-nums">
+                        <b>{money(property.price)}</b>
+                        <small className="price-usdt-line">By {property.ownerName}</small>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          navigateProperties();
+                        }}
+                      >
+                        View Listing
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="empty-box">
+            <Building2 size={32} />
+            <h3>Properties &amp; Real Estate Directory</h3>
+            <p>Sign in with your Supabase account to list houses, apartments, land, or commercial properties and save your favourites.</p>
+            <div className="profile-empty-actions">
+              <button type="button" className="primary-btn" onClick={navigateListProperty}>
+                <Plus size={15} /> List a Property
+              </button>
+              <button type="button" className="secondary-btn" onClick={navigateProperties}>
+                Explore Properties
+              </button>
+            </div>
+          </div>
+        )}
+      </section>
+
       <section className="partner-grid" aria-label="Sell and earn with Yakaji">
         <article className="vendor-callout">
           <div>
@@ -3570,6 +4097,11 @@ function App() {
       <button className="back-link" onClick={navigateHome}><ArrowLeft size={16}/> Back to marketplace</button>
       <div className="workspace-heading"><div><span className="eyebrow">YAKAJI CUSTOMER CARE</span><h1>Help & Support Centre</h1><p>Your conversation is private. Only you and authorised marketplace support staff can read it.</p></div></div>
       <div className="support-contact-grid"><a className="support-contact-card" href="https://wa.me/2349042497253" target="_blank" rel="noreferrer"><b>WhatsApp Support</b><strong>09042497253</strong><small>Chat with our team on WhatsApp</small></a><a className="support-contact-card" href="mailto:yakajidigitalhub@gmail.com"><b>Email Support</b><strong>yakajidigitalhub@gmail.com</strong><small>Send us your question or complaint</small></a></div>
+      <NetlifyContactForm
+        defaultName={profile?.fullName || user?.name || ''}
+        defaultEmail={profile?.email || user?.email || ''}
+        onSuccess={(msg) => flash(msg)}
+      />
       <section className="panel support-chat-panel"><div className="panel-title"><div><h2>Live customer support</h2><p>{supportStatus.online ? 'Support is online. If an agent is busy, you will be placed in the private queue.' : (supportStatus.offlineMessage || 'Live chat is offline. You can still leave a private message or contact us below.')}</p></div><span className="role-label">{supportStatus.online ? 'Support Online' : 'Support Offline'}</span></div>
         {!user ? <div className="panel centered"><h3>Sign in to start a private support conversation</h3><p>Sign-in protects your chat so other customers cannot access your messages.</p><button className="primary-btn" onClick={signIn}>Sign in to chat</button></div> : <>
           <div className="checkout-note"><b>{supportStatus.conversation?.mode === 'human' ? 'Human agent requested / connected' : 'Yakaji AI Assistant is ready'}</b><br/>{supportStatus.conversation?.mode === 'human' ? 'The AI assistant is paused for this conversation. Only a human support agent can reply until the team resumes AI support.' : 'Ask about shopping, orders, payments, vendors, affiliate accounts, wallets, products and how to use the marketplace.'}</div>
@@ -3634,23 +4166,48 @@ function App() {
         </section>;
       }) : <div className="panel centered"><Package size={36}/><h2>No purchases yet</h2><p>Your orders will appear here as soon as you place an order.</p><button className="primary-btn" onClick={() => navigateCatalog()}>Start shopping</button></div>}
     </main>}
-    {page === 'profile' && <main className="workspace">
-      <button className="back-link" onClick={navigateHome}><ArrowLeft size={16}/> Back to marketplace</button>
-      <div className="workspace-heading"><div><span className="eyebrow">YOUR ACCOUNT</span><h1>My profile</h1><p>Keep your contact and delivery information up to date.</p></div></div>
-      {!user ? <div className="panel centered"><h2>Sign in to manage your profile</h2><button className="primary-btn" onClick={signIn}>Sign in</button></div> :
-      <form className="panel form-panel profile-form" onSubmit={saveProfile}>
-        <div className="profile-picture-row">{profile?.avatarUrl ? <img className="profile-large-avatar" src={profile.avatarUrl} alt="Profile"/> : <div className="profile-large-avatar avatar-placeholder"><UserRound size={38}/></div>}<label className="avatar-picker">Upload profile picture<input type="file" accept="image/*" onChange={e=>setAvatarFile(e.target.files?.[0] || null)}/><small>{avatarFile ? avatarFile.name : 'Optional · JPG, PNG or WebP · up to 8MB'}</small></label></div>
-        <label>Full name<input required value={profile?.fullName || ''} onChange={e=>setProfile({...profile,fullName:e.target.value})}/></label>
-        <label>Email address<input value={profile?.email || user.email || ''} disabled/></label>
-        <label>Phone number<input required type="tel" value={profile?.phone || ''} onChange={e=>setProfile({...profile,phone:e.target.value})} placeholder="+234..."/></label>
-        <label>WhatsApp number<input type="tel" value={profile?.whatsapp || ''} onChange={e=>setProfile({...profile,whatsapp:e.target.value})} placeholder="Optional"/></label>
-        <label className="full-field">Home / delivery address<textarea rows={2} value={profile?.address || ''} onChange={e=>setProfile({...profile,address:e.target.value})}/></label>
-        <label>City<input value={profile?.city || ''} onChange={e=>setProfile({...profile,city:e.target.value})}/></label>
-        <label>State<input value={profile?.state || ''} onChange={e=>setProfile({...profile,state:e.target.value})}/></label>
-        <label>Country<input value={profile?.country || 'Nigeria'} onChange={e=>setProfile({...profile,country:e.target.value})}/></label>
-        <button className="primary-btn" disabled={busy}>{busy ? 'Saving profile...' : 'Save profile details'}</button>
-      </form>}
-    </main>}
+    {page === 'properties' && (
+      <PropertiesPage
+        properties={properties}
+        likedPropertyIds={likedPropertyIds}
+        loading={propertiesLoading}
+        userSignedIn={Boolean(user)}
+        supabaseAuthId={user?.supabaseAuthId}
+        busyPropertyId={propertyBusyId}
+        onNavigateHome={navigateHome}
+        onOpenProfile={() => void openProfile()}
+        onRequireAuth={requireAuthForPropertyAction}
+        onToggleLike={toggleLikeProperty}
+        onCreateProperty={createPropertyListing}
+        onDeleteProperty={deletePropertyListing}
+        onUploadImage={uploadPropertyImageFile}
+        initialShowCreate={openCreatePropertyOnMount}
+        onConsumeInitialShowCreate={() => setOpenCreatePropertyOnMount(false)}
+      />
+    )}
+
+    {page === 'profile' && (
+      <UserProfilePage
+        user={user}
+        profile={profile}
+        setProfile={setProfile}
+        avatarFile={avatarFile}
+        setAvatarFile={setAvatarFile}
+        onSaveProfile={saveProfile}
+        profileBusy={busy}
+        likedProperties={profileLikedProperties}
+        listedProperties={profileListedProperties}
+        loadingProperties={profilePropertiesLoading}
+        busyPropertyId={propertyBusyId}
+        onNavigateHome={navigateHome}
+        onNavigateLogin={navigateLogin}
+        onNavigateSignup={navigateSignup}
+        onNavigateProperties={navigateProperties}
+        onNavigateListProperty={navigateListProperty}
+        onUnlikeProperty={toggleLikeProperty}
+        onDeleteProperty={deletePropertyListing}
+      />
+    )}
 
     {page === 'shops' && (
       <ShopDirectoryPage
@@ -4981,7 +5538,7 @@ function App() {
       {couponSavings>0 && <div className="total-line coupon-saving tabular-nums"><span>Coupon discount</span><b>−{money(couponSavings)} · −{usdtText(couponSavings)}</b></div>}
       {customer.paymentMethod === 'Bank transfer' && <div className="total-line tabular-nums"><span>Bank transfer fee</span><b>{money(transferFee)}</b></div>}
       {customer.paymentMethod === 'Crypto' && <div className="total-line tabular-nums"><span>Crypto transfer fee ({formatUsdt(cryptoBreakdown.transferFeeUsdt)})</span><b>+{formatUsdt(cryptoBreakdown.transferFeeUsdt)} ({money(cryptoBreakdown.transferFeeNgn)})</b></div>}
-      <div className="total-line tabular-nums"><span>Total to pay</span><b>{customer.paymentMethod === 'Crypto' ? `${formatUsdt(cryptoBreakdown.totalUsdt)} · ${money(cartTotal)}` : `${money(cartTotal)} · ≈ ${usdtText(cartTotal)}`}</b></div><form className="checkout-form" onSubmit={placeOrder}><label>Full name<input required value={customer.name} onChange={e=>setCustomer({...customer,name:e.target.value})}/></label><label>Phone / WhatsApp<input required type="tel" minLength={7} value={customer.phone} onChange={e=>setCustomer({...customer,phone:e.target.value})}/></label><label>Email {customer.paymentMethod === 'Paystack' ? '(required for payment receipt)' : '(optional for guest checkout)'}<input required={customer.paymentMethod === 'Paystack'} type="email" value={customer.email} onChange={e=>setCustomer({...customer,email:e.target.value})} placeholder="name@example.com"/></label><label>Delivery address / instructions<textarea rows={2} value={customer.address} onChange={e=>setCustomer({...customer,address:e.target.value})}/></label><label>Payment method<select value={customer.paymentMethod} onChange={e=>setCustomer({...customer,paymentMethod:e.target.value})}><option value="Wallet" disabled={!user}>1. Pay with wallet ({money(walletSummary?.balance || 0)} available)</option><option value="Paystack" disabled={!paystackReady}>2. Pay online with Paystack (Card / Bank / USSD){paystackReady ? '' : ' — awaiting setup'}</option><option value="Bank transfer">3. Manual bank transfer (Naira)</option>{publicCrypto.enabled && activeCryptoWallets.length > 0 ? <option value="Crypto">4. Pay with USDT Dollar / Crypto ({[...new Set(activeCryptoWallets.map((w) => w.symbol))].join(' / ')}) · +{formatUsdt(activeCryptoFeeUsdt)} fee</option> : <option value="Crypto" disabled>4. Pay with USDT Dollar / Crypto — awaiting wallet setup</option>}</select></label>
+      <div className="total-line tabular-nums"><span>Total to pay</span><b>{customer.paymentMethod === 'Crypto' ? `${formatUsdt(cryptoBreakdown.totalUsdt)} · ${money(cartTotal)}` : `${money(cartTotal)} · ≈ ${usdtText(cartTotal)}`}</b></div><form className="checkout-form" action={ORDER_FORMSPREE_ENDPOINT} method="POST" onSubmit={placeOrder}><input type="hidden" name="subtotalNgn" value={String(cartSubtotal)} /><input type="hidden" name="couponCode" value={appliedCoupon?.code || ''} /><input type="hidden" name="couponDiscountNgn" value={String(couponSavings)} /><input type="hidden" name="totalNgn" value={String(cartTotal)} /><label>Full name<input required name="customerName" value={customer.name} onChange={e=>setCustomer({...customer,name:e.target.value})}/></label><label>Phone / WhatsApp<input required name="phone" type="tel" minLength={7} value={customer.phone} onChange={e=>setCustomer({...customer,phone:e.target.value})}/></label><label>Email {customer.paymentMethod === 'Paystack' ? '(required for payment receipt)' : '(optional for guest checkout)'}<input required={customer.paymentMethod === 'Paystack'} name="email" type="email" value={customer.email} onChange={e=>setCustomer({...customer,email:e.target.value})} placeholder="name@example.com"/></label><label>Delivery address / instructions<textarea name="address" rows={2} value={customer.address} onChange={e=>setCustomer({...customer,address:e.target.value})}/></label><label>Payment method<select name="paymentMethod" value={customer.paymentMethod} onChange={e=>setCustomer({...customer,paymentMethod:e.target.value})}><option value="Wallet" disabled={!user}>1. Pay with wallet ({money(walletSummary?.balance || 0)} available)</option><option value="Paystack" disabled={!paystackReady}>2. Pay online with Paystack (Card / Bank / USSD){paystackReady ? '' : ' — awaiting setup'}</option><option value="Bank transfer">3. Manual bank transfer (Naira)</option>{publicCrypto.enabled && activeCryptoWallets.length > 0 ? <option value="Crypto">4. Pay with USDT Dollar / Crypto ({[...new Set(activeCryptoWallets.map((w) => w.symbol))].join(' / ')}) · +{formatUsdt(activeCryptoFeeUsdt)} fee</option> : <option value="Crypto" disabled>4. Pay with USDT Dollar / Crypto — awaiting wallet setup</option>}</select></label>
       {customer.paymentMethod === 'Crypto' && activeCryptoWallets.length > 0 && (
         <div className="full-field checkout-crypto-box">
           <div className="checkout-crypto-rate-summary tabular-nums">
@@ -5036,6 +5593,7 @@ function App() {
           <label className="checkout-crypto-hash-field">
             Transaction hash / sender reference (optional)
             <input
+              name="cryptoTxHash"
               maxLength={140}
               value={cryptoTxHash}
               onChange={(e) => setCryptoTxHash(e.target.value)}
@@ -5143,7 +5701,7 @@ function App() {
     )}
     {error && <div className="alert-error"><span>{error}</span><button onClick={()=>setError('')}><X size={16}/></button></div>}
     {notice && <div className="toast"><CheckCircle2 size={18}/>{notice}</div>}
-    {!isAdmin && page !== 'support' && <button type="button" className="floating-support-help" onClick={()=>setPage('support')} aria-label="Open customer support"><MessageCircle size={18}/><span>Live Support</span></button>}
+    {!isAdmin && page !== 'support' && page !== 'login' && page !== 'signup' && page !== 'reset-password' && <button type="button" className="floating-support-help" onClick={()=>setPage('support')} aria-label="Open customer support"><MessageCircle size={18}/><span>Live Support</span></button>}
     <footer className="footer">
       <div className="footer-box">
         <div className="footer-inner">
@@ -5154,11 +5712,13 @@ function App() {
           </div>
           <div className="footer-links">
             <button onClick={navigateHome}>Marketplace</button>
+            <button onClick={navigateProperties}>Properties</button>
+            <button onClick={() => { setPage('support'); pushCleanPath('/contact'); window.scrollTo({ top: 0, behavior: 'auto' }); }}>Contact Us</button>
             <button onClick={() => setPage('support')}>Help &amp; Support</button>
             <button onClick={openVendor}>Vendor Portal</button>
             <button onClick={openAffiliate}>Affiliate Programme</button>
-            <button onClick={() => { if (user) void openWallet(); else void signIn(); }}>My Wallet</button>
-            <button onClick={() => { if (user) void openProfile(); else void signIn(); }}>My Account</button>
+            <button onClick={() => { if (user) void openWallet(); else navigateLogin(); }}>My Wallet</button>
+            <button onClick={() => { if (user) void openProfile(); else navigateLogin(); }}>My Account</button>
           </div>
         </div>
         <div className="footer-bottom">

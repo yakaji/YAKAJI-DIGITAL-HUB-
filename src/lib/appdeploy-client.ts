@@ -1,3 +1,14 @@
+import { supabase } from './supabase';
+import {
+  isObfuscatedExistingSupabaseUser,
+  isValidEmailAddress,
+  mapSupabaseAuthError,
+  validatePasswordUpdateInput,
+  validateSignInInput,
+  validateSignUpInput,
+  type MappedSupabaseAuthError,
+} from '../utils/supabaseAuth';
+
 export type AuthUser = {
   userId: string;
   email?: string;
@@ -5,6 +16,7 @@ export type AuthUser = {
   picture?: string;
   role?: string;
   isAdmin?: boolean;
+  supabaseAuthId?: string;
   redirectTo?: string;
 };
 
@@ -13,7 +25,33 @@ type AuthResponse = {
   token?: string;
   redirectTo?: string;
   message?: string;
+  isNewAccount?: boolean;
 };
+
+export type SupabaseSignUpOutcome =
+  | { status: 'signed_in'; user: AuthUser }
+  | { status: 'confirmation_required'; email: string; message: string };
+
+export class SupabaseAuthActionError extends Error {
+  code: MappedSupabaseAuthError['code'] | 'ADMIN_SETUP_REQUIRED' | 'VALIDATION_ERROR';
+  offerSignIn: boolean;
+  offerResendConfirmation: boolean;
+
+  constructor(
+    message: string,
+    opts?: {
+      code?: SupabaseAuthActionError['code'];
+      offerSignIn?: boolean;
+      offerResendConfirmation?: boolean;
+    }
+  ) {
+    super(message);
+    this.name = 'SupabaseAuthActionError';
+    this.code = opts?.code || 'GENERIC';
+    this.offerSignIn = Boolean(opts?.offerSignIn);
+    this.offerResendConfirmation = Boolean(opts?.offerResendConfirmation);
+  }
+}
 
 let inMemoryToken: string | null = null;
 
@@ -78,7 +116,269 @@ async function request<T = any>(
   return { data: data as T };
 }
 
-type ModalMode = 'login' | 'register' | 'forgot' | 'admin-setup';
+export async function exchangeSupabaseSession(
+  accessToken: string,
+  profileHints?: { refreshToken?: string; fullName?: string; phone?: string; address?: string }
+): Promise<AuthUser> {
+  const cleanToken = String(accessToken || '').trim();
+  if (!cleanToken) {
+    throw new SupabaseAuthActionError('Authentication did not return a valid Supabase token.');
+  }
+  const res = await request<AuthResponse>('POST', '/api/auth/supabase-session', {
+    accessToken: cleanToken,
+    ...(profileHints?.refreshToken ? { refreshToken: profileHints.refreshToken } : {}),
+    ...(profileHints?.fullName ? { fullName: profileHints.fullName } : {}),
+    ...(profileHints?.phone ? { phone: profileHints.phone } : {}),
+    ...(profileHints?.address ? { address: profileHints.address } : {}),
+  });
+  const loggedIn = res.data?.user;
+  if (!loggedIn?.userId) {
+    throw new SupabaseAuthActionError('Authentication did not return a marketplace session.');
+  }
+  const nextUser: AuthUser = {
+    ...loggedIn,
+    ...(res.data?.redirectTo ? { redirectTo: res.data.redirectTo } : {}),
+  };
+  setSessionState(nextUser, res.data?.token || null);
+  return nextUser;
+}
+
+export async function signUpWithSupabaseEmail(input: {
+  fullName: string;
+  email: string;
+  password: string;
+  confirmPassword: string;
+  phone?: string;
+  address?: string;
+}): Promise<SupabaseSignUpOutcome> {
+  const checked = validateSignUpInput(input);
+  if (!checked.valid) {
+    throw new SupabaseAuthActionError(checked.error, { code: 'VALIDATION_ERROR' });
+  }
+  const { fullName, email, password, phone, address } = checked.sanitized;
+
+  if (!supabase) {
+    const res = await request<AuthResponse>('POST', '/api/auth/register', {
+      fullName,
+      email,
+      phone,
+      address,
+      password,
+    });
+    const loggedIn = res.data?.user;
+    if (!loggedIn?.userId) {
+      throw new SupabaseAuthActionError('Could not complete account registration.');
+    }
+    const nextUser: AuthUser = {
+      ...loggedIn,
+      ...(res.data?.redirectTo ? { redirectTo: res.data.redirectTo } : {}),
+    };
+    setSessionState(nextUser, res.data?.token || null);
+    return { status: 'signed_in', user: nextUser };
+  }
+
+  const emailRedirectTo =
+    typeof window !== 'undefined' ? `${window.location.origin}/login` : undefined;
+
+  const { data, error } = await supabase.auth.signUp({
+    email,
+    password,
+    options: {
+      ...(emailRedirectTo ? { emailRedirectTo } : {}),
+      data: {
+        full_name: fullName,
+        ...(phone ? { phone } : {}),
+        ...(address ? { address } : {}),
+      },
+    },
+  });
+
+  if (error) {
+    const mapped = mapSupabaseAuthError(error);
+    throw new SupabaseAuthActionError(mapped.message, mapped);
+  }
+
+  if (isObfuscatedExistingSupabaseUser(data.user)) {
+    throw new SupabaseAuthActionError(
+      'This email address is already registered. Please sign in or reset your password.',
+      { code: 'EMAIL_ALREADY_REGISTERED', offerSignIn: true }
+    );
+  }
+
+  if (data.session?.access_token) {
+    const user = await exchangeSupabaseSession(data.session.access_token, {
+      refreshToken: data.session.refresh_token,
+      fullName,
+      phone,
+      address,
+    });
+    return { status: 'signed_in', user };
+  }
+
+  return {
+    status: 'confirmation_required',
+    email,
+    message: `We sent a confirmation link to ${email}. Open the link in your inbox, then sign in.`,
+  };
+}
+
+export async function signInWithSupabaseEmail(input: {
+  email: string;
+  password: string;
+}): Promise<AuthUser> {
+  const checked = validateSignInInput(input);
+  if (!checked.valid) {
+    throw new SupabaseAuthActionError(checked.error, { code: 'VALIDATION_ERROR' });
+  }
+  const { email, password } = checked;
+
+  if (supabase) {
+    const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+    if (!error && data.session?.access_token) {
+      return exchangeSupabaseSession(data.session.access_token, {
+        refreshToken: data.session.refresh_token,
+      });
+    }
+
+    if (error) {
+      const mapped = mapSupabaseAuthError(error);
+      if (mapped.code === 'EMAIL_NOT_CONFIRMED') {
+        throw new SupabaseAuthActionError(mapped.message, mapped);
+      }
+      if (mapped.code !== 'INVALID_CREDENTIALS') {
+        throw new SupabaseAuthActionError(mapped.message, mapped);
+      }
+    }
+  }
+
+  // Fallback to legacy local password accounts (e.g., pre-existing local buyers/owner)
+  try {
+    const res = await request<AuthResponse>('POST', '/api/auth/login', { email, password });
+    const loggedIn = res.data?.user;
+    if (!loggedIn?.userId) {
+      throw new SupabaseAuthActionError('Invalid email or password.', {
+        code: 'INVALID_CREDENTIALS',
+      });
+    }
+    const nextUser: AuthUser = {
+      ...loggedIn,
+      ...(res.data?.redirectTo ? { redirectTo: res.data.redirectTo } : {}),
+    };
+    setSessionState(nextUser, res.data?.token || null);
+    return nextUser;
+  } catch (err: any) {
+    if (err?.response?.data?.code === 'ADMIN_SETUP_REQUIRED') {
+      throw new SupabaseAuthActionError(err.message || 'Confirm your password to complete setup.', {
+        code: 'ADMIN_SETUP_REQUIRED',
+      });
+    }
+    throw new SupabaseAuthActionError('Invalid email or password.', {
+      code: 'INVALID_CREDENTIALS',
+    });
+  }
+}
+
+export async function resendSupabaseConfirmation(email: string): Promise<{ message: string }> {
+  const normalized = String(email || '').trim().toLowerCase();
+  if (!isValidEmailAddress(normalized)) {
+    throw new SupabaseAuthActionError('Please enter a valid email address.', {
+      code: 'VALIDATION_ERROR',
+    });
+  }
+  if (!supabase) {
+    throw new SupabaseAuthActionError('Supabase Auth is not configured.');
+  }
+  const emailRedirectTo =
+    typeof window !== 'undefined' ? `${window.location.origin}/login` : undefined;
+  const { error } = await supabase.auth.resend({
+    type: 'signup',
+    email: normalized,
+    options: emailRedirectTo ? { emailRedirectTo } : undefined,
+  });
+  if (error) {
+    const mapped = mapSupabaseAuthError(error);
+    throw new SupabaseAuthActionError(mapped.message, mapped);
+  }
+  return {
+    message: `A fresh confirmation email has been sent to ${normalized}. Please check your inbox and spam folder.`,
+  };
+}
+
+export async function sendSupabasePasswordReset(email: string): Promise<{ message: string }> {
+  const normalized = String(email || '').trim().toLowerCase();
+  if (!isValidEmailAddress(normalized)) {
+    throw new SupabaseAuthActionError('Please enter a valid email address.', {
+      code: 'VALIDATION_ERROR',
+    });
+  }
+  if (!supabase) {
+    const res = await request<{ message?: string }>('POST', '/api/auth/forgot-password', {
+      email: normalized,
+    });
+    return {
+      message: res.data?.message || 'If an account exists, reset instructions have been prepared.',
+    };
+  }
+  const redirectTo =
+    typeof window !== 'undefined' ? `${window.location.origin}/reset-password` : undefined;
+  const { error } = await supabase.auth.resetPasswordForEmail(
+    normalized,
+    redirectTo ? { redirectTo } : undefined
+  );
+  if (error) {
+    const mapped = mapSupabaseAuthError(error);
+    throw new SupabaseAuthActionError(mapped.message, mapped);
+  }
+  return {
+    message: `If an account exists for ${normalized}, we sent a password reset link. Open the link in your email to choose a new password.`,
+  };
+}
+
+export async function updateSupabasePassword(input: {
+  password: string;
+  confirmPassword: string;
+  accessToken?: string;
+  refreshToken?: string;
+}): Promise<AuthUser | null> {
+  const checked = validatePasswordUpdateInput({
+    password: input.password,
+    confirmPassword: input.confirmPassword,
+  });
+  if (!checked.valid) {
+    throw new SupabaseAuthActionError(checked.error, { code: 'VALIDATION_ERROR' });
+  }
+  if (!supabase) {
+    throw new SupabaseAuthActionError('Supabase Auth is not configured.');
+  }
+
+  if (input.accessToken) {
+    const { error: sessionErr } = await supabase.auth.setSession({
+      access_token: input.accessToken,
+      refresh_token: input.refreshToken || input.accessToken,
+    });
+    if (sessionErr) {
+      throw new SupabaseAuthActionError(
+        'This password reset link has expired or is invalid. Please request a new reset email.'
+      );
+    }
+  }
+
+  const { data, error } = await supabase.auth.updateUser({ password: input.password });
+  if (error) {
+    const mapped = mapSupabaseAuthError(error);
+    throw new SupabaseAuthActionError(mapped.message, mapped);
+  }
+
+  const { data: sessionData } = await supabase.auth.getSession();
+  const activeToken = sessionData.session?.access_token || input.accessToken;
+  const activeRefresh = sessionData.session?.refresh_token || input.refreshToken;
+  if (activeToken && data.user) {
+    return exchangeSupabaseSession(activeToken, { refreshToken: activeRefresh });
+  }
+  return null;
+}
+
+type ModalMode = 'login' | 'register' | 'verify-email' | 'forgot' | 'admin-setup';
 
 function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise<AuthUser> {
   return new Promise((resolve, reject) => {
@@ -86,8 +386,9 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
     if (existing) existing.remove();
 
     let mode: ModalMode = opts?.initialMode === 'register' ? 'register' : 'login';
-    let forgotStep: 'request' | 'verify' = 'request';
     let accountSetupEmail = '';
+    let pendingVerifyEmail = '';
+    let offerResendEmail = '';
     let busy = false;
 
     const overlay = document.createElement('div');
@@ -106,46 +407,53 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
           <h2 id="yakaji-auth-title" style="margin:4px 0 6px;font-size:21px;font-weight:800;color:#183b2b;">Sign in to your account</h2>
           <p id="yakaji-auth-subtitle" style="margin:0;font-size:12px;color:#718078;line-height:1.5;">Access your saved profile, wallet, and marketplace orders.</p>
         </div>
-        <button type="button" id="yakaji-auth-close" aria-label="Close sign in" style="border:1px solid #e5ebe6;background:#fff;border-radius:9px;width:34px;height:34px;cursor:pointer;font-size:16px;color:#506258;flex-shrink:0;">✕</button>
+        <button type="button" id="yakaji-auth-close" aria-label="Close sign in" style="border:1px solid #e5ebe6;background:#fff;border-radius:9px;width:36px;height:36px;cursor:pointer;font-size:16px;color:#506258;flex-shrink:0;">✕</button>
       </div>
 
       <div id="yakaji-auth-tabs" style="display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:4px;background:#f3f7f4;border-radius:10px;margin-bottom:14px;">
-        <button type="button" id="yakaji-tab-login" style="min-height:36px;border:0;border-radius:8px;font-size:12px;font-weight:800;cursor:pointer;">Sign In</button>
-        <button type="button" id="yakaji-tab-register" style="min-height:36px;border:0;border-radius:8px;font-size:12px;font-weight:800;cursor:pointer;">Create Account</button>
+        <button type="button" id="yakaji-tab-login" style="min-height:38px;border:0;border-radius:8px;font-size:12px;font-weight:800;cursor:pointer;">Sign In</button>
+        <button type="button" id="yakaji-tab-register" style="min-height:38px;border:0;border-radius:8px;font-size:12px;font-weight:800;cursor:pointer;">Create Account</button>
       </div>
 
       <div id="yakaji-auth-error" hidden style="margin-bottom:12px;padding:10px 12px;border-radius:9px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;font-size:12px;font-weight:600;line-height:1.45;">
         <div id="yakaji-auth-error-text"></div>
-        <button type="button" id="yakaji-err-go-login" hidden style="margin-top:8px;min-height:34px;padding:6px 12px;border:1px solid #087b50;border-radius:8px;background:#087b50;color:#fff;font-size:12px;font-weight:700;cursor:pointer;">Go back to Sign In &rarr;</button>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
+          <button type="button" id="yakaji-err-go-login" hidden style="min-height:36px;padding:6px 12px;border:1px solid #087b50;border-radius:8px;background:#087b50;color:#fff;font-size:12px;font-weight:700;cursor:pointer;">Go to Sign In &rarr;</button>
+          <button type="button" id="yakaji-err-resend" hidden style="min-height:36px;padding:6px 12px;border:1px solid #066341;border-radius:8px;background:#fff;color:#066341;font-size:12px;font-weight:700;cursor:pointer;">Resend confirmation email</button>
+        </div>
       </div>
       <div id="yakaji-auth-info" hidden style="margin-bottom:12px;padding:10px 12px;border-radius:9px;background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46;font-size:12px;line-height:1.45;"></div>
+
+      <div id="yakaji-verify-panel" hidden style="display:none;gap:12px;padding:14px;border:1px solid #bfe3cd;border-radius:12px;background:#f4fbf7;margin-bottom:8px;">
+        <div style="font-size:13px;font-weight:700;color:#065f46;">Confirm your email address</div>
+        <p id="yakaji-verify-text" style="margin:0;font-size:12px;color:#274437;line-height:1.55;"></p>
+        <div style="display:grid;gap:8px;">
+          <button type="button" id="yakaji-verify-resend" style="min-height:42px;border:1px solid #066341;border-radius:9px;background:#fff;color:#066341;font-size:13px;font-weight:700;cursor:pointer;">Resend confirmation email</button>
+          <button type="button" id="yakaji-verify-login" style="min-height:42px;border:0;border-radius:9px;background:#066341;color:#fff;font-size:13px;font-weight:700;cursor:pointer;">I confirmed my email — Sign In</button>
+        </div>
+      </div>
 
       <form id="yakaji-auth-form" style="display:grid;gap:11px;">
         <label id="yakaji-field-name" style="display:none;gap:5px;font-size:11px;font-weight:700;color:#405348;">
           Full name *
-          <input id="yakaji-auth-name" type="text" autocomplete="name" placeholder="e.g. Amina Bello" style="min-height:40px;padding:9px 11px;border:1px solid #dfe8e0;border-radius:8px;font-size:13px;width:100%;box-sizing:border-box;" />
+          <input id="yakaji-auth-name" type="text" autocomplete="name" placeholder="e.g. Amina Bello" style="min-height:42px;padding:9px 11px;border:1px solid #dfe8e0;border-radius:8px;font-size:13px;width:100%;box-sizing:border-box;" />
         </label>
 
         <label style="display:grid;gap:5px;font-size:11px;font-weight:700;color:#405348;">
           Email address *
-          <input id="yakaji-auth-email" type="email" autocomplete="email" required placeholder="name@example.com" style="min-height:40px;padding:9px 11px;border:1px solid #dfe8e0;border-radius:8px;font-size:13px;width:100%;box-sizing:border-box;" />
+          <input id="yakaji-auth-email" type="email" autocomplete="email" required placeholder="name@example.com" style="min-height:42px;padding:9px 11px;border:1px solid #dfe8e0;border-radius:8px;font-size:13px;width:100%;box-sizing:border-box;" />
         </label>
 
         <div id="yakaji-field-phone-wrap" style="display:none;grid-template-columns:1fr 1fr;gap:10px;">
           <label style="display:grid;gap:5px;font-size:11px;font-weight:700;color:#405348;">
             Phone number
-            <input id="yakaji-auth-phone" type="tel" autocomplete="tel" placeholder="+234 800 000 0000" style="min-height:40px;padding:9px 11px;border:1px solid #dfe8e0;border-radius:8px;font-size:13px;width:100%;box-sizing:border-box;" />
+            <input id="yakaji-auth-phone" type="tel" autocomplete="tel" placeholder="+234 800 000 0000" style="min-height:42px;padding:9px 11px;border:1px solid #dfe8e0;border-radius:8px;font-size:13px;width:100%;box-sizing:border-box;" />
           </label>
           <label style="display:grid;gap:5px;font-size:11px;font-weight:700;color:#405348;">
             Delivery address
-            <input id="yakaji-auth-address" type="text" autocomplete="street-address" placeholder="Street & city" style="min-height:40px;padding:9px 11px;border:1px solid #dfe8e0;border-radius:8px;font-size:13px;width:100%;box-sizing:border-box;" />
+            <input id="yakaji-auth-address" type="text" autocomplete="street-address" placeholder="Street & city" style="min-height:42px;padding:9px 11px;border:1px solid #dfe8e0;border-radius:8px;font-size:13px;width:100%;box-sizing:border-box;" />
           </label>
         </div>
-
-        <label id="yakaji-field-code" style="display:none;gap:5px;font-size:11px;font-weight:700;color:#405348;">
-          6-digit verification code *
-          <input id="yakaji-auth-code" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="Enter 6-digit code" style="min-height:40px;padding:9px 11px;border:1px solid #dfe8e0;border-radius:8px;font-size:14px;font-weight:700;letter-spacing:0.18em;width:100%;box-sizing:border-box;" />
-        </label>
 
         <label id="yakaji-field-password" style="display:grid;gap:5px;font-size:11px;font-weight:700;color:#405348;">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
@@ -153,18 +461,17 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
             <button type="button" id="yakaji-btn-forgot" style="border:0;background:transparent;color:#087b50;font-size:11px;font-weight:700;cursor:pointer;padding:0;text-decoration:underline;">Forgot password?</button>
           </div>
           <div style="position:relative;display:flex;align-items:center;">
-            <input id="yakaji-auth-password" type="password" autocomplete="current-password" required placeholder="Enter your password" style="min-height:40px;padding:9px 60px 9px 11px;border:1px solid #dfe8e0;border-radius:8px;font-size:13px;width:100%;box-sizing:border-box;" />
+            <input id="yakaji-auth-password" type="password" autocomplete="current-password" required placeholder="Enter your password" style="min-height:42px;padding:9px 60px 9px 11px;border:1px solid #dfe8e0;border-radius:8px;font-size:13px;width:100%;box-sizing:border-box;" />
             <button type="button" id="yakaji-toggle-pw" style="position:absolute;right:8px;border:0;background:transparent;color:#4d6156;font-size:11px;font-weight:700;cursor:pointer;padding:4px 6px;">Show</button>
           </div>
         </label>
 
         <label id="yakaji-field-confirm" style="display:none;gap:5px;font-size:11px;font-weight:700;color:#405348;">
           Confirm password *
-          <input id="yakaji-auth-confirm" type="password" autocomplete="new-password" placeholder="Re-enter password" style="min-height:40px;padding:9px 11px;border:1px solid #dfe8e0;border-radius:8px;font-size:13px;width:100%;box-sizing:border-box;" />
+          <input id="yakaji-auth-confirm" type="password" autocomplete="new-password" placeholder="Re-enter password" style="min-height:42px;padding:9px 11px;border:1px solid #dfe8e0;border-radius:8px;font-size:13px;width:100%;box-sizing:border-box;" />
         </label>
 
-        <button type="submit" id="yakaji-auth-submit" style="min-height:42px;border:0;border-radius:10px;background:#087b50;color:#fff;font-size:13px;font-weight:800;cursor:pointer;margin-top:2px;">Sign In</button>
-        <button type="button" id="yakaji-btn-forgot-step" hidden style="min-height:36px;border:1px solid #d5e2da;border-radius:9px;background:#f7fbf8;color:#087b50;font-size:12px;font-weight:700;cursor:pointer;">I already have a 6-digit verification code</button>
+        <button type="submit" id="yakaji-auth-submit" style="min-height:44px;border:0;border-radius:10px;background:#087b50;color:#fff;font-size:13px;font-weight:800;cursor:pointer;margin-top:2px;">Sign In</button>
       </form>
 
       <div id="yakaji-back-to-login" hidden style="margin-top:12px;padding-top:12px;border-top:1px solid #edf1ed;text-align:center;">
@@ -183,15 +490,19 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
     const errEl = card.querySelector('#yakaji-auth-error') as HTMLElement;
     const errTextEl = card.querySelector('#yakaji-auth-error-text') as HTMLElement;
     const errGoLoginBtn = card.querySelector('#yakaji-err-go-login') as HTMLButtonElement;
+    const errResendBtn = card.querySelector('#yakaji-err-resend') as HTMLButtonElement;
     const infoEl = card.querySelector('#yakaji-auth-info') as HTMLElement;
+    const verifyPanel = card.querySelector('#yakaji-verify-panel') as HTMLElement;
+    const verifyTextEl = card.querySelector('#yakaji-verify-text') as HTMLElement;
+    const verifyResendBtn = card.querySelector('#yakaji-verify-resend') as HTMLButtonElement;
+    const verifyLoginBtn = card.querySelector('#yakaji-verify-login') as HTMLButtonElement;
+    const authFormEl = card.querySelector('#yakaji-auth-form') as HTMLFormElement;
     const fieldName = card.querySelector('#yakaji-field-name') as HTMLElement;
     const nameInput = card.querySelector('#yakaji-auth-name') as HTMLInputElement;
     const emailInput = card.querySelector('#yakaji-auth-email') as HTMLInputElement;
     const fieldPhoneWrap = card.querySelector('#yakaji-field-phone-wrap') as HTMLElement;
     const phoneInput = card.querySelector('#yakaji-auth-phone') as HTMLInputElement;
     const addressInput = card.querySelector('#yakaji-auth-address') as HTMLInputElement;
-    const fieldCode = card.querySelector('#yakaji-field-code') as HTMLElement;
-    const codeInput = card.querySelector('#yakaji-auth-code') as HTMLInputElement;
     const fieldPassword = card.querySelector('#yakaji-field-password') as HTMLElement;
     const passwordLabel = card.querySelector('#yakaji-password-label') as HTMLElement;
     const forgotBtn = card.querySelector('#yakaji-btn-forgot') as HTMLButtonElement;
@@ -200,14 +511,14 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
     const fieldConfirm = card.querySelector('#yakaji-field-confirm') as HTMLElement;
     const confirmInput = card.querySelector('#yakaji-auth-confirm') as HTMLInputElement;
     const submitBtn = card.querySelector('#yakaji-auth-submit') as HTMLButtonElement;
-    const forgotStepBtn = card.querySelector('#yakaji-btn-forgot-step') as HTMLButtonElement;
     const backToLoginWrap = card.querySelector('#yakaji-back-to-login') as HTMLElement;
     const backToLoginBtn = card.querySelector('#yakaji-btn-back-login') as HTMLButtonElement;
 
-    const showError = (msg: string, offerSignIn = false) => {
+    const showError = (msg: string, errOpts?: { offerSignIn?: boolean; offerResend?: boolean }) => {
       errTextEl.textContent = msg;
       errEl.hidden = !msg;
-      errGoLoginBtn.hidden = !msg || !offerSignIn;
+      errGoLoginBtn.hidden = !msg || !errOpts?.offerSignIn;
+      errResendBtn.hidden = !msg || !errOpts?.offerResend;
     };
 
     const showInfo = (msg: string) => {
@@ -219,11 +530,11 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
       showError('');
       const isLogin = mode === 'login';
       const isRegister = mode === 'register';
+      const isVerify = mode === 'verify-email';
       const isForgot = mode === 'forgot';
-      const isForgotVerify = isForgot && forgotStep === 'verify';
       const isAdminSetup = mode === 'admin-setup';
 
-      tabsEl.style.display = isAdminSetup || isForgot ? 'none' : 'grid';
+      tabsEl.style.display = isAdminSetup || isForgot || isVerify ? 'none' : 'grid';
       tabLoginBtn.style.background = isLogin ? '#fff' : 'transparent';
       tabLoginBtn.style.color = isLogin ? '#087b50' : '#53655b';
       tabLoginBtn.style.boxShadow = isLogin ? '0 1px 4px rgba(0,0,0,0.08)' : 'none';
@@ -232,53 +543,43 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
       tabRegisterBtn.style.color = isRegister ? '#087b50' : '#53655b';
       tabRegisterBtn.style.boxShadow = isRegister ? '0 1px 4px rgba(0,0,0,0.08)' : 'none';
 
+      verifyPanel.hidden = !isVerify;
+      verifyPanel.style.display = isVerify ? 'grid' : 'none';
+      authFormEl.style.display = isVerify ? 'none' : 'grid';
+
       fieldName.style.display = isRegister ? 'grid' : 'none';
       nameInput.required = isRegister;
       fieldPhoneWrap.style.display = isRegister ? 'grid' : 'none';
 
-      fieldCode.style.display = isForgotVerify ? 'grid' : 'none';
-      codeInput.required = isForgotVerify;
-
-      const showPasswordField = !isForgot || isForgotVerify;
+      const showPasswordField = !isForgot && !isVerify;
       fieldPassword.style.display = showPasswordField ? 'grid' : 'none';
       passwordInput.required = showPasswordField;
       forgotBtn.style.display = isLogin ? 'inline-block' : 'none';
 
-      const showConfirmField = isRegister || isAdminSetup || isForgotVerify;
+      const showConfirmField = isRegister || isAdminSetup;
       fieldConfirm.style.display = showConfirmField ? 'grid' : 'none';
       confirmInput.required = showConfirmField;
 
       emailInput.readOnly = isAdminSetup;
       emailInput.style.background = isAdminSetup ? '#f5f8f6' : '#fff';
 
-      forgotStepBtn.hidden = !isForgot;
-      if (isForgot) {
-        forgotStepBtn.textContent = isForgotVerify
-          ? 'Resend 6-digit verification code to email'
-          : 'I already have a 6-digit verification code';
-      }
-
-      if (isRegister) {
+      if (isVerify) {
+        titleEl.textContent = 'Check your email';
+        subtitleEl.textContent = 'One quick confirmation step before signing in.';
+        verifyTextEl.textContent = `We sent a confirmation link to ${pendingVerifyEmail}. Click the link inside your inbox, then return here to sign in.`;
+        if (!preserveInfo) showInfo('');
+      } else if (isRegister) {
         titleEl.textContent = 'Create your customer account';
-        subtitleEl.textContent = 'Your account details, wallet, and orders will be saved for future logins.';
+        subtitleEl.textContent = 'Your profile, wallet, and marketplace orders are saved securely.';
         passwordLabel.textContent = 'Create password (min 8 characters) *';
         passwordInput.autocomplete = 'new-password';
         passwordInput.placeholder = 'Enter your password';
         submitBtn.textContent = 'Create Account & Continue';
         if (!preserveInfo) showInfo('');
       } else if (isForgot) {
-        if (isForgotVerify) {
-          titleEl.textContent = 'Verify code & set new password';
-          subtitleEl.textContent = 'Enter your 6-digit verification code and choose a new password (min 8 characters).';
-          passwordLabel.textContent = 'New password (min 8 characters) *';
-          passwordInput.autocomplete = 'new-password';
-          passwordInput.placeholder = 'Create a new password';
-          submitBtn.textContent = 'Verify & Save New Password';
-        } else {
-          titleEl.textContent = 'Reset your password';
-          subtitleEl.textContent = 'Enter your registered email address to receive a 6-digit verification code.';
-          submitBtn.textContent = 'Send Verification Code';
-        }
+        titleEl.textContent = 'Reset your password';
+        subtitleEl.textContent = 'Enter your registered email address and we will send a password reset link.';
+        submitBtn.textContent = 'Send Reset Link';
         if (!preserveInfo) showInfo('');
       } else if (isAdminSetup) {
         titleEl.textContent = 'Confirm your account password';
@@ -291,7 +592,7 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
         showInfo('Confirm your password to save your credentials for future logins.');
       } else {
         titleEl.textContent = 'Sign in to your account';
-        subtitleEl.textContent = 'Sign in with your saved email address and password.';
+        subtitleEl.textContent = 'Sign in with your email address and password.';
         passwordLabel.textContent = 'Password *';
         passwordInput.autocomplete = 'current-password';
         passwordInput.placeholder = 'Enter your password';
@@ -299,7 +600,7 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
         if (!preserveInfo) showInfo('');
       }
 
-      backToLoginWrap.hidden = !isAdminSetup && !isForgot;
+      backToLoginWrap.hidden = !isAdminSetup && !isForgot && !isVerify;
     };
 
     syncUi();
@@ -323,57 +624,48 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
 
     forgotBtn.addEventListener('click', () => {
       mode = 'forgot';
-      forgotStep = 'request';
       passwordInput.value = '';
       confirmInput.value = '';
-      codeInput.value = '';
       syncUi();
     });
 
-    forgotStepBtn.addEventListener('click', async () => {
-      if (busy) return;
-      if (forgotStep === 'request') {
-        forgotStep = 'verify';
-        syncUi();
-        return;
-      }
-      const email = emailInput.value.trim().toLowerCase();
-      if (!email) {
-        forgotStep = 'request';
-        syncUi();
-        showError('Enter your registered email address first.');
-        return;
-      }
+    const handleResendAction = async (targetEmail: string, buttonEl: HTMLButtonElement) => {
+      if (busy || !targetEmail) return;
       busy = true;
-      forgotStepBtn.disabled = true;
-      forgotStepBtn.textContent = 'Resending code...';
+      const original = buttonEl.textContent || 'Resend confirmation email';
+      buttonEl.disabled = true;
+      buttonEl.textContent = 'Sending email...';
       showError('');
       try {
-        const res = await request<{ sent?: boolean; emailed?: boolean; message?: string }>(
-          'POST',
-          '/api/auth/forgot-password',
-          { email }
-        );
-        showInfo(
-          res.data?.emailed
-            ? `A fresh 6-digit verification code has been sent to ${email}. Enter it below to save your new password.`
-            : res.data?.message || 'Verification code prepared. Check your email or contact support.'
-        );
-        codeInput.focus();
+        const res = await resendSupabaseConfirmation(targetEmail);
+        showInfo(res.message);
       } catch (err: any) {
-        showError(err?.message || 'Could not resend verification code. Please try again.');
+        showError(err?.message || 'Could not resend confirmation email.');
       } finally {
         busy = false;
-        forgotStepBtn.disabled = false;
-        if (forgotStepBtn.isConnected) {
-          forgotStepBtn.textContent = 'Resend 6-digit verification code to email';
-        }
+        buttonEl.disabled = false;
+        if (buttonEl.isConnected) buttonEl.textContent = original;
       }
+    };
+
+    verifyResendBtn.addEventListener('click', () => {
+      void handleResendAction(pendingVerifyEmail || emailInput.value.trim().toLowerCase(), verifyResendBtn);
+    });
+
+    errResendBtn.addEventListener('click', () => {
+      void handleResendAction(offerResendEmail || emailInput.value.trim().toLowerCase(), errResendBtn);
+    });
+
+    verifyLoginBtn.addEventListener('click', () => {
+      mode = 'login';
+      passwordInput.value = '';
+      syncUi(true);
+      showInfo('Once you have clicked the confirmation link in your email, sign in below.');
+      passwordInput.focus();
     });
 
     const switchToLoginWithEmail = () => {
       mode = 'login';
-      forgotStep = 'request';
       passwordInput.value = '';
       confirmInput.value = '';
       syncUi(true);
@@ -385,50 +677,7 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
 
     backToLoginBtn.addEventListener('click', () => {
       mode = 'login';
-      forgotStep = 'request';
       syncUi();
-    });
-
-    let lastCheckedRegisterEmail = '';
-    let emailAlreadyTaken = false;
-    const checkRegisterEmail = async () => {
-      if (mode !== 'register') return false;
-      const candidate = emailInput.value.trim().toLowerCase();
-      if (!candidate || !candidate.includes('@')) {
-        emailAlreadyTaken = false;
-        return false;
-      }
-      if (candidate === lastCheckedRegisterEmail && emailAlreadyTaken) {
-        showError('This email address is already registered. Only one account is allowed per email — please go back to Sign In.', true);
-        return true;
-      }
-      try {
-        const res = await request<{ registered?: boolean; message?: string }>('POST', '/api/auth/check-email', { email: candidate });
-        lastCheckedRegisterEmail = candidate;
-        emailAlreadyTaken = Boolean(res.data?.registered);
-        if (mode === 'register' && emailAlreadyTaken) {
-          showError(
-            res.data?.message || 'This email address is already registered. Only one account is allowed per email — please go back to Sign In.',
-            true
-          );
-          return true;
-        }
-      } catch {
-        // fallback to server validation on submit
-      }
-      return false;
-    };
-
-    emailInput.addEventListener('blur', () => {
-      if (mode === 'register') void checkRegisterEmail();
-    });
-
-    emailInput.addEventListener('input', () => {
-      if (mode === 'register' && emailAlreadyTaken) {
-        emailAlreadyTaken = false;
-        lastCheckedRegisterEmail = '';
-        showError('');
-      }
     });
 
     const cancel = () => {
@@ -441,7 +690,7 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
       if (ev.target === overlay) cancel();
     });
 
-    card.querySelector('#yakaji-auth-form')?.addEventListener('submit', async (ev) => {
+    authFormEl.addEventListener('submit', async (ev) => {
       ev.preventDefault();
       if (busy) return;
       showError('');
@@ -449,156 +698,121 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
       const email = emailInput.value.trim().toLowerCase();
       const password = passwordInput.value;
       const confirmPassword = confirmInput.value;
-      const codeVal = codeInput.value.trim();
 
-      if (!email) {
-        showError('Please enter your email address.');
+      if (!isValidEmailAddress(email)) {
+        showError('Please enter a valid email address.');
         return;
       }
 
-      if (mode === 'forgot' && forgotStep === 'request') {
+      if (mode === 'forgot') {
         busy = true;
         submitBtn.disabled = true;
-        submitBtn.textContent = 'Sending code...';
+        submitBtn.textContent = 'Sending link...';
         try {
-          const res = await request<{ sent?: boolean; emailed?: boolean; message?: string }>(
-            'POST',
-            '/api/auth/forgot-password',
-            { email }
-          );
-          forgotStep = 'verify';
-          passwordInput.value = '';
-          confirmInput.value = '';
-          syncUi(true);
-          showInfo(
-            res.data?.emailed
-              ? `A 6-digit verification code has been sent to ${email}. Enter the code and your new password below.`
-              : res.data?.message || 'Enter your 6-digit verification code and new password below.'
-          );
-          codeInput.focus();
+          const res = await sendSupabasePasswordReset(email);
+          showInfo(res.message);
         } catch (err: any) {
-          showError(err?.message || 'Could not start password reset. Please try again.');
+          showError(err?.message || 'Could not send password reset email.');
         } finally {
           busy = false;
           submitBtn.disabled = false;
-          if (submitBtn.isConnected && mode === 'forgot' && forgotStep === 'request') {
-            submitBtn.textContent = 'Send Verification Code';
+          if (submitBtn.isConnected && mode === 'forgot') {
+            submitBtn.textContent = 'Send Reset Link';
           }
         }
         return;
       }
 
-      if (mode === 'forgot' && forgotStep === 'verify') {
-        if (!/^\d{6}$/.test(codeVal)) {
-          showError('Please enter the 6-digit verification code.');
-          return;
-        }
+      if (mode === 'admin-setup') {
         if (password.length < 8) {
-          showError('New password must be at least 8 characters long.');
+          showError('Password must be at least 8 characters long.');
           return;
         }
         if (password !== confirmPassword) {
           showError('Passwords do not match.');
           return;
         }
-      } else {
-        if (!password) {
-          showError('Please enter your email address and password.');
-          return;
+        busy = true;
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Saving credentials...';
+        try {
+          const res = await request<AuthResponse>('POST', '/api/auth/admin-setup', {
+            email,
+            password,
+            confirmPassword,
+          });
+          const loggedIn = res.data?.user;
+          if (!loggedIn?.userId) throw new Error('Account setup failed.');
+          const nextUser: AuthUser = {
+            ...loggedIn,
+            ...(res.data?.redirectTo ? { redirectTo: res.data.redirectTo } : {}),
+          };
+          setSessionState(nextUser, res.data?.token || null);
+          overlay.remove();
+          resolve(nextUser);
+        } catch (err: any) {
+          showError(err?.message || 'Could not save credentials.');
+        } finally {
+          busy = false;
+          submitBtn.disabled = false;
+          if (submitBtn.isConnected && mode === 'admin-setup') {
+            submitBtn.textContent = 'Save Password & Sign In';
+          }
         }
-        if ((mode === 'register' || mode === 'admin-setup') && password.length < 8) {
-          showError('Password must be at least 8 characters long.');
-          return;
-        }
-        if ((mode === 'register' || mode === 'admin-setup') && password !== confirmPassword) {
-          showError('Passwords do not match.');
-          return;
-        }
-      }
-
-      if (mode === 'register') {
-        const taken = await checkRegisterEmail();
-        if (taken) return;
+        return;
       }
 
       busy = true;
       submitBtn.disabled = true;
       const originalLabel = submitBtn.textContent || 'Continue';
-      submitBtn.textContent =
-        mode === 'register'
-          ? 'Saving account...'
-          : mode === 'forgot'
-            ? 'Verifying & saving...'
-            : mode === 'admin-setup'
-              ? 'Saving credentials...'
-              : 'Signing in...';
+      submitBtn.textContent = mode === 'register' ? 'Creating account...' : 'Signing in...';
 
       try {
-        let res: { data: AuthResponse };
         if (mode === 'register') {
-          res = await request<AuthResponse>('POST', '/api/auth/register', {
-            fullName: nameInput.value.trim(),
-            email,
-            phone: phoneInput.value.trim(),
-            address: addressInput.value.trim(),
-            password,
-          });
-        } else if (mode === 'forgot') {
-          res = await request<AuthResponse>('POST', '/api/auth/reset-password', {
-            email,
-            code: codeVal,
-            newPassword: password,
-            confirmPassword,
-          });
-        } else if (mode === 'admin-setup') {
-          res = await request<AuthResponse>('POST', '/api/auth/admin-setup', {
+          const outcome = await signUpWithSupabaseEmail({
+            fullName: nameInput.value,
             email,
             password,
             confirmPassword,
+            phone: phoneInput.value,
+            address: addressInput.value,
           });
-        } else {
-          res = await request<AuthResponse>('POST', '/api/auth/login', {
-            email,
-            password,
-          });
+          if (outcome.status === 'confirmation_required') {
+            pendingVerifyEmail = outcome.email;
+            mode = 'verify-email';
+            syncUi(true);
+            return;
+          }
+          overlay.remove();
+          resolve(outcome.user);
+          return;
         }
 
-        const loggedIn = res.data?.user;
-        if (!loggedIn?.userId) {
-          throw new Error('Authentication did not return an account session.');
-        }
-
-        setSessionState(
-          { ...loggedIn, ...(res.data?.redirectTo ? { redirectTo: res.data.redirectTo } : {}) },
-          res.data?.token || null
-        );
+        const loggedIn = await signInWithSupabaseEmail({ email, password });
         overlay.remove();
-        resolve({
-          ...loggedIn,
-          ...(res.data?.redirectTo ? { redirectTo: res.data.redirectTo } : {}),
-        });
+        resolve(loggedIn);
       } catch (err: any) {
-        const code = err?.response?.data?.code;
-        if (code === 'ADMIN_SETUP_REQUIRED') {
-          accountSetupEmail = email;
-          mode = 'admin-setup';
-          syncUi();
-          confirmInput.value = password;
-          showInfo('Confirm your password below and click "Save Password & Sign In".');
-        } else if (code === 'EMAIL_ALREADY_REGISTERED' || (mode === 'register' && err?.response?.status === 409)) {
-          emailAlreadyTaken = true;
-          lastCheckedRegisterEmail = email;
-          showError(
-            err?.message || 'This email address is already registered. Only one account is allowed per email — please go back to Sign In.',
-            true
-          );
+        if (err instanceof SupabaseAuthActionError) {
+          if (err.code === 'ADMIN_SETUP_REQUIRED') {
+            accountSetupEmail = email;
+            mode = 'admin-setup';
+            syncUi();
+            confirmInput.value = password;
+            showInfo('Confirm your password below and click "Save Password & Sign In".');
+          } else {
+            offerResendEmail = err.offerResendConfirmation ? email : '';
+            showError(err.message, {
+              offerSignIn: err.offerSignIn,
+              offerResend: err.offerResendConfirmation,
+            });
+          }
         } else {
           showError(err?.message || 'Could not sign in. Please check your details.');
         }
       } finally {
         busy = false;
         submitBtn.disabled = false;
-        if (submitBtn.isConnected && mode !== 'admin-setup') {
+        if (submitBtn.isConnected && mode !== 'admin-setup' && mode !== 'verify-email') {
           submitBtn.textContent = originalLabel;
         }
       }
@@ -623,7 +837,10 @@ export const auth = {
   },
   async signOut(): Promise<void> {
     try {
-      await request('POST', '/api/auth/logout', {});
+      await Promise.allSettled([
+        request('POST', '/api/auth/logout', {}),
+        supabase ? supabase.auth.signOut() : Promise.resolve(),
+      ]);
     } catch {
       // ignore network error on signout
     }
@@ -641,6 +858,16 @@ export const api = {
   post: <T = any>(url: string, body?: unknown) => request<T>('POST', url, body),
   put: <T = any>(url: string, body?: unknown) => request<T>('PUT', url, body),
   delete: <T = any>(url: string) => request<T>('DELETE', url),
+};
+
+export const propertyApi = {
+  list: () => request<{ properties: any[]; likedPropertyIds: string[]; storage: 'supabase' | 'local_fallback' }>('GET', '/api/properties'),
+  create: (payload: Record<string, unknown>) => request<{ property: any; storage: 'supabase' | 'local_fallback'; message?: string }>('POST', '/api/properties', payload),
+  remove: (propertyId: string) => request<{ deleted: boolean; propertyId: string }>('DELETE', `/api/properties/${encodeURIComponent(propertyId)}`),
+  like: (propertyId: string) => request<{ liked: boolean; propertyId: string; likedPropertyIds: string[] }>('POST', `/api/properties/${encodeURIComponent(propertyId)}/like`, {}),
+  unlike: (propertyId: string) => request<{ liked: boolean; propertyId: string; likedPropertyIds: string[] }>('DELETE', `/api/properties/${encodeURIComponent(propertyId)}/like`),
+  profileSummary: () => request<{ likedProperties: any[]; listedProperties: any[]; likedPropertyIds: string[]; supabaseUserId?: string; storage: 'supabase' | 'local_fallback' }>('GET', '/api/profile/properties'),
+  uploadImage: (payload: { fileName: string; contentType: string; base64: string }) => request<{ path: string; url: string }>('POST', '/api/properties/upload-image', payload),
 };
 
 export async function fetchProtectedBlobUrl(
