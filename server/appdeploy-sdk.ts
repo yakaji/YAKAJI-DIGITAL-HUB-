@@ -1480,6 +1480,7 @@ export async function syncPostgresToSupabase(): Promise<{
 }
 
 async function ensureSupabaseBootstrapped(): Promise<void> {
+  if (!process.env.SQL_HOST) return;
   if (!(await isSupabasePrimaryReady())) return;
   if (!supabaseSeedPromise) {
     supabaseSeedPromise = (async () => {
@@ -1499,6 +1500,9 @@ async function ensureSupabaseBootstrapped(): Promise<void> {
 export { getSupabaseConnectionStatus };
 
 export async function ensureInitialized(): Promise<void> {
+  if (!process.env.SQL_HOST && (await isSupabasePrimaryReady())) {
+    return;
+  }
   if (!initPromise) {
     initPromise = runLazyInitialization().catch((err) => {
       initPromise = null;
