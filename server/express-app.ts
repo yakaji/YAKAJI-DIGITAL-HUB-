@@ -1,12 +1,21 @@
 import express, { type Express } from 'express';
 import { handler } from '../index';
-import { getStoredMedia, type RouteContext } from './appdeploy-sdk';
+import { getStoredMedia, db, type RouteContext } from './appdeploy-sdk';
 import {
+  SB_ACCESS_COOKIE_NAME,
+  SB_REFRESH_COOKIE_NAME,
+  SESSION_COOKIE_NAME,
+  buildNamedHttpOnlyCookie,
+  buildSessionCookie,
   isSafeCookieMutation,
   readCookieValue,
-  SESSION_COOKIE_NAME,
+  signSessionToken,
   verifySessionToken,
 } from './auth-utils';
+import {
+  refreshSupabaseAccessToken,
+  verifySupabaseUserToken,
+} from './supabase-store';
 
 function compileRoutePattern(pattern: string) {
   const [method, rawPath] = pattern.split(' ');
@@ -80,7 +89,9 @@ export function createApiExpressApp(): Express {
     const authHeader = req.headers.authorization || '';
     const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     const cookieToken = readCookieValue(req.headers.cookie, SESSION_COOKIE_NAME) || '';
-    const usingCookieAuth = !bearerToken && Boolean(cookieToken);
+    const sbAccessCookie = readCookieValue(req.headers.cookie, SB_ACCESS_COOKIE_NAME) || '';
+    const sbRefreshCookie = readCookieValue(req.headers.cookie, SB_REFRESH_COOKIE_NAME) || '';
+    const usingCookieAuth = !bearerToken && Boolean(cookieToken || sbAccessCookie);
     if (usingCookieAuth && !isSafeCookieMutation(req)) {
       res.status(403).json({
         error: 'Cross-origin mutation rejected.',
@@ -88,7 +99,57 @@ export function createApiExpressApp(): Express {
       });
       return;
     }
-    const user = verifySessionToken(bearerToken || cookieToken);
+    let user = verifySessionToken(bearerToken || cookieToken);
+    if (!user && sbAccessCookie) {
+      let verifiedSb = await verifySupabaseUserToken(sbAccessCookie);
+      if (!verifiedSb && sbRefreshCookie) {
+        const refreshed = await refreshSupabaseAccessToken(sbRefreshCookie);
+        if (refreshed?.accessToken) {
+          verifiedSb = await verifySupabaseUserToken(refreshed.accessToken);
+          if (verifiedSb) {
+            res.append(
+              'Set-Cookie',
+              buildNamedHttpOnlyCookie(SB_ACCESS_COOKIE_NAME, refreshed.accessToken, req, refreshed.expiresIn)
+            );
+            res.append(
+              'Set-Cookie',
+              buildNamedHttpOnlyCookie(SB_REFRESH_COOKIE_NAME, refreshed.refreshToken, req, 60 * 60 * 24 * 30)
+            );
+          }
+        }
+      }
+      if (verifiedSb) {
+        const email = verifiedSb.email.trim().toLowerCase();
+        const isAdminEmail = email === 'salimaminu103@gmail.com';
+        let resolvedId = isAdminEmail ? 'owner-salimaminu103' : '';
+        let resolvedName = verifiedSb.fullName;
+        let resolvedRole = isAdminEmail ? 'admin' : 'customer';
+        try {
+          const allUsers = await db.list<Record<string, unknown>>('users', { limit: 200 });
+          const matched =
+            allUsers.items.find((u) => String(u.supabaseAuthId || '') === verifiedSb!.supabaseUserId) ||
+            allUsers.items.find((u) => String(u.email || '').trim().toLowerCase() === email);
+          if (matched) {
+            resolvedId = matched.id;
+            resolvedName = String(matched.fullName || resolvedName);
+            resolvedRole = isAdminEmail ? 'admin' : String(matched.role || resolvedRole);
+          }
+        } catch {
+          // keep verified identity even if directory lookup fails
+        }
+        if (resolvedId) {
+          user = {
+            userId: resolvedId,
+            email,
+            name: resolvedName,
+            role: resolvedRole,
+            isAdmin: isAdminEmail,
+            supabaseAuthId: verifiedSb.supabaseUserId,
+          };
+          res.append('Set-Cookie', buildSessionCookie(signSessionToken(user), req));
+        }
+      }
+    }
 
     for (const route of compiledRoutes) {
       if (route.method !== reqMethod) continue;

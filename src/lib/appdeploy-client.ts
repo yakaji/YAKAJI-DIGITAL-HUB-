@@ -1,8 +1,10 @@
 import { supabase } from './supabase';
 import {
+  classifyBackendLoginError,
   isObfuscatedExistingSupabaseUser,
   isValidEmailAddress,
   mapSupabaseAuthError,
+  shouldAttemptBackendLoginFallback,
   validatePasswordUpdateInput,
   validateSignInInput,
   validateSignUpInput,
@@ -75,7 +77,8 @@ function setSessionState(user: AuthUser | null, token?: string | null) {
 async function request<T = any>(
   method: string,
   url: string,
-  body?: unknown
+  body?: unknown,
+  retried = false
 ): Promise<{ data: T }> {
   const headers: Record<string, string> = {
     'X-Requested-With': 'yakaji-web',
@@ -89,6 +92,21 @@ async function request<T = any>(
     credentials: 'same-origin',
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
+
+  if (res.status === 401 && !retried && !url.startsWith('/api/auth/') && supabase) {
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const accessToken = sessionData?.session?.access_token;
+      if (accessToken) {
+        await exchangeSupabaseSession(accessToken, {
+          refreshToken: sessionData.session?.refresh_token,
+        });
+        return request<T>(method, url, body, true);
+      }
+    } catch {
+      // fall through to original 401 response
+    }
+  }
 
   const contentType = res.headers.get('content-type') || '';
   const text = await res.text();
@@ -232,6 +250,7 @@ export async function signInWithSupabaseEmail(input: {
   }
   const { email, password } = checked;
 
+  let supabaseError: MappedSupabaseAuthError | null = null;
   if (supabase) {
     const { data, error } = await supabase.auth.signInWithPassword({ email, password });
     if (!error && data.session?.access_token) {
@@ -241,17 +260,14 @@ export async function signInWithSupabaseEmail(input: {
     }
 
     if (error) {
-      const mapped = mapSupabaseAuthError(error);
-      if (mapped.code === 'EMAIL_NOT_CONFIRMED') {
-        throw new SupabaseAuthActionError(mapped.message, mapped);
-      }
-      if (mapped.code !== 'INVALID_CREDENTIALS') {
-        throw new SupabaseAuthActionError(mapped.message, mapped);
+      supabaseError = mapSupabaseAuthError(error);
+      if (!shouldAttemptBackendLoginFallback(supabaseError.code)) {
+        throw new SupabaseAuthActionError(supabaseError.message, supabaseError);
       }
     }
   }
 
-  // Fallback to legacy local password accounts (e.g., pre-existing local buyers/owner)
+  // Fallback to server-side / admin credential verification
   try {
     const res = await request<AuthResponse>('POST', '/api/auth/login', { email, password });
     const loggedIn = res.data?.user;
@@ -267,15 +283,65 @@ export async function signInWithSupabaseEmail(input: {
     setSessionState(nextUser, res.data?.token || null);
     return nextUser;
   } catch (err: any) {
-    if (err?.response?.data?.code === 'ADMIN_SETUP_REQUIRED') {
-      throw new SupabaseAuthActionError(err.message || 'Confirm your password to complete setup.', {
+    const classified = classifyBackendLoginError(err);
+    if (classified.code === 'ADMIN_SETUP_REQUIRED') {
+      throw new SupabaseAuthActionError(classified.message, {
         code: 'ADMIN_SETUP_REQUIRED',
       });
     }
-    throw new SupabaseAuthActionError('Invalid email or password.', {
-      code: 'INVALID_CREDENTIALS',
+    if (classified.code === 'INVALID_CREDENTIALS') {
+      if (supabaseError && supabaseError.code === 'EMAIL_NOT_CONFIRMED') {
+        throw new SupabaseAuthActionError(supabaseError.message, supabaseError);
+      }
+      throw new SupabaseAuthActionError(classified.message, {
+        code: 'INVALID_CREDENTIALS',
+      });
+    }
+    throw new SupabaseAuthActionError(classified.message, {
+      code: 'GENERIC',
     });
   }
+}
+
+export async function completeAdminSetup(input: {
+  email: string;
+  password: string;
+  confirmPassword: string;
+}): Promise<AuthUser> {
+  const email = String(input.email || '').trim().toLowerCase();
+  const password = String(input.password || '');
+  const confirmPassword = String(input.confirmPassword ?? '');
+  if (!isValidEmailAddress(email)) {
+    throw new SupabaseAuthActionError('Please enter a valid email address.', {
+      code: 'VALIDATION_ERROR',
+    });
+  }
+  if (password.length < 8 || password.length > 128) {
+    throw new SupabaseAuthActionError('Password must be between 8 and 128 characters.', {
+      code: 'VALIDATION_ERROR',
+    });
+  }
+  if (password !== confirmPassword) {
+    throw new SupabaseAuthActionError('Passwords do not match.', {
+      code: 'VALIDATION_ERROR',
+    });
+  }
+
+  const res = await request<AuthResponse>('POST', '/api/auth/admin-setup', {
+    email,
+    password,
+    confirmPassword,
+  });
+  const loggedIn = res.data?.user;
+  if (!loggedIn?.userId) {
+    throw new SupabaseAuthActionError('Account setup failed.');
+  }
+  const nextUser: AuthUser = {
+    ...loggedIn,
+    ...(res.data?.redirectTo ? { redirectTo: res.data.redirectTo } : {}),
+  };
+  setSessionState(nextUser, res.data?.token || null);
+  return nextUser;
 }
 
 export async function resendSupabaseConfirmation(email: string): Promise<{ message: string }> {

@@ -15,6 +15,7 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  completeAdminSetup,
   resendSupabaseConfirmation,
   sendSupabasePasswordReset,
   signInWithSupabaseEmail,
@@ -159,6 +160,19 @@ export function AuthPage({
         return;
       }
 
+      if (mode === 'admin-setup') {
+        const loggedIn = await completeAdminSetup({
+          email,
+          password,
+          confirmPassword,
+        });
+        await onAuthenticated(
+          loggedIn,
+          `Welcome, ${loggedIn.name || loggedIn.email || 'Owner'}! Owner admin access is configured.`
+        );
+        return;
+      }
+
       if (mode === 'update-password') {
         const updatedUser = await updateSupabasePassword({
           password,
@@ -182,9 +196,10 @@ export function AuthPage({
     } catch (err: any) {
       if (err instanceof SupabaseAuthActionError) {
         if (err.code === 'ADMIN_SETUP_REQUIRED') {
-          setErrorMsg(
-            'Initial owner setup requires confirming credentials once. Use the Sign In modal or contact administrator.'
-          );
+          setMode('admin-setup');
+          setConfirmPassword(password);
+          setErrorMsg('');
+          setInfoMsg('Confirm your password below and click "Save Password & Sign In" to activate your owner admin login.');
           return;
         }
         setErrorMsg(err.message);
@@ -206,28 +221,32 @@ export function AuthPage({
   const heading =
     mode === 'signup'
       ? 'Create your account'
-      : mode === 'verify-email'
-        ? 'Confirm your email address'
-        : mode === 'forgot'
-          ? 'Reset your password'
-          : mode === 'forgot-sent'
-            ? 'Check your email inbox'
-            : mode === 'update-password'
-              ? 'Choose a new password'
-              : 'Sign in to Yakaji Hub';
+      : mode === 'admin-setup'
+        ? 'Confirm owner admin password'
+        : mode === 'verify-email'
+          ? 'Confirm your email address'
+          : mode === 'forgot'
+            ? 'Reset your password'
+            : mode === 'forgot-sent'
+              ? 'Check your email inbox'
+              : mode === 'update-password'
+                ? 'Choose a new password'
+                : 'Sign in to Yakaji Hub';
 
   const subtitle =
     mode === 'signup'
       ? 'Register once with your email to shop, track orders, use Wallet, and message vendors.'
-      : mode === 'verify-email'
-        ? 'Open the verification link sent to your inbox to activate your account.'
-        : mode === 'forgot'
-          ? 'Enter your email address and we will send a secure password recovery link.'
-          : mode === 'forgot-sent'
-            ? 'Follow the reset link in your email to create a new password.'
-            : mode === 'update-password'
-              ? 'Set a strong password of at least 8 characters for your marketplace account.'
-              : 'Access your customer orders, saved wallet balance, vendor portal, and live chats.';
+      : mode === 'admin-setup'
+        ? 'Re-enter your password once to save your Owner Admin credentials and open the dashboard.'
+        : mode === 'verify-email'
+          ? 'Open the verification link sent to your inbox to activate your account.'
+          : mode === 'forgot'
+            ? 'Enter your email address and we will send a secure password recovery link.'
+            : mode === 'forgot-sent'
+              ? 'Follow the reset link in your email to create a new password.'
+              : mode === 'update-password'
+                ? 'Set a strong password of at least 8 characters for your marketplace account.'
+                : 'Access your customer orders, saved wallet balance, vendor portal, and live chats.';
 
   return (
     <main className="ydh-container auth-page-shell">
@@ -481,6 +500,7 @@ export function AuthPage({
                       id="auth-email"
                       type="email"
                       required
+                      readOnly={mode === 'admin-setup'}
                       autoComplete="email"
                       placeholder="name@example.com"
                       value={email}
@@ -567,7 +587,7 @@ export function AuthPage({
                 </div>
               )}
 
-              {(mode === 'signup' || mode === 'update-password') && (
+              {(mode === 'signup' || mode === 'update-password' || mode === 'admin-setup') && (
                 <div className="auth-field">
                   <label htmlFor="auth-confirm-password">Confirm password *</label>
                   <input
@@ -586,23 +606,27 @@ export function AuthPage({
                 {busy
                   ? mode === 'signup'
                     ? 'Creating account...'
-                    : mode === 'forgot'
-                      ? 'Sending reset link...'
-                      : mode === 'update-password'
-                        ? 'Updating password...'
-                        : 'Signing in...'
+                    : mode === 'admin-setup'
+                      ? 'Saving credentials...'
+                      : mode === 'forgot'
+                        ? 'Sending reset link...'
+                        : mode === 'update-password'
+                          ? 'Updating password...'
+                          : 'Signing in...'
                   : mode === 'signup'
                     ? 'Create Account'
-                    : mode === 'forgot'
-                      ? 'Send Password Reset Link'
-                      : mode === 'update-password'
-                        ? 'Save New Password'
-                        : 'Sign In'}
+                    : mode === 'admin-setup'
+                      ? 'Save Password & Sign In'
+                      : mode === 'forgot'
+                        ? 'Send Password Reset Link'
+                        : mode === 'update-password'
+                          ? 'Save New Password'
+                          : 'Sign In'}
               </button>
             </form>
           )}
 
-          {mode === 'forgot' && (
+          {(mode === 'forgot' || mode === 'admin-setup') && (
             <div className="auth-card-footer">
               <button
                 type="button"

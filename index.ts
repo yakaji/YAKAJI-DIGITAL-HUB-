@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { router, json, error, db, storage, getStoredMedia, secrets, notifications, requireAuth, requireAdminEmailAllowlist, increment, ws, ai, getSupabaseConnectionStatus, syncPostgresToSupabase, type AuthUser, type RouteContext } from './server/appdeploy-sdk';
 import {
   refreshSupabaseAccessToken,
+  isSupabasePrimaryReady,
   sbAddPropertyLike,
   sbCreateInquiry,
   sbCreateProperty,
@@ -21,6 +22,7 @@ import {
   clearNamedHttpOnlyCookie,
   clearSessionCookie,
   hashPassword,
+  hasPersistentSessionSecret,
   readCookieValue,
   signSessionToken,
   verifyPassword,
@@ -247,7 +249,7 @@ async function ensureProfileRecord(opts: {
 async function getAdminAuthStatus() {
   const envPassword = await secrets.readSecret('ADMIN_PASSWORD');
   const byId = (await db.get<Record<string, unknown>>('users', [ADMIN_OWNER_ID], { consistent: true }))[0];
-  const byEmail = byId || (await findUserByEmail(ADMIN_EMAILS[0]));
+  const byEmail = byId?.passwordHash ? byId : (await findUserByEmail(ADMIN_EMAILS[0])) || byId;
   return {
     hasEnvPassword: Boolean(envPassword),
     hasSavedHash: Boolean(byEmail?.passwordHash),
@@ -2368,9 +2370,11 @@ export const handler = router({
       await db.tx.add('users', [{
         id: adminId,
         email,
+        canonicalEmail: canonicalEmailKey(email),
         fullName: adminName,
         role: 'admin',
         passwordHash,
+        accountStatus: 'active',
         createdAt: now,
         updatedAt: now,
         lastLoginAt: now,
@@ -2602,11 +2606,15 @@ export const handler = router({
   }],
   'GET /api/admin/security': [...admin, async () => {
     const status = await getAdminAuthStatus();
+    const supabasePrimaryReady = await isSupabasePrimaryReady();
     return json({
       ownerEmail: ADMIN_EMAILS[0],
       hasEnvOverride: status.hasEnvPassword,
       hasSavedHash: status.hasSavedHash,
       lastLoginAt: status.adminRecord?.lastLoginAt || null,
+      serverlessMode: !process.env.SQL_HOST?.trim(),
+      hasPersistentSessionSecret: hasPersistentSessionSecret(),
+      supabasePrimaryReady,
     });
   }],
   'POST /api/admin/change-password': [...admin, async ({ body }) => {
@@ -2642,6 +2650,17 @@ export const handler = router({
     return json({ updated: true, message: 'Owner admin password updated securely.' });
   }],
   'GET /api/admin/backups': [...admin, async () => {
+    if (!process.env.SQL_HOST?.trim()) {
+      return json({
+        backups: [],
+        policy: {
+          schedule: 'Managed by Supabase PostgreSQL',
+          retentionDays: 30,
+          manualRetentionDays: 90,
+          engine: 'Supabase Primary (Serverless Mode)',
+        },
+      });
+    }
     await ensureDailyBackupFresh();
     const backups = await listBackups(40);
     return json({

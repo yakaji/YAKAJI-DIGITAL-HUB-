@@ -4,7 +4,8 @@ export type AuthFlowMode =
   | 'verify-email'
   | 'forgot'
   | 'forgot-sent'
-  | 'update-password';
+  | 'update-password'
+  | 'admin-setup';
 
 export type MappedSupabaseAuthError = {
   code:
@@ -230,5 +231,50 @@ export function parseAuthUrlCallback(
     errorDescription,
     isRecovery: type === 'recovery',
     hasSessionPayload: Boolean(accessToken),
+  };
+}
+
+export function shouldAttemptBackendLoginFallback(
+  mappedCode: MappedSupabaseAuthError['code']
+): boolean {
+  return (
+    mappedCode === 'INVALID_CREDENTIALS' ||
+    mappedCode === 'EMAIL_NOT_CONFIRMED' ||
+    mappedCode === 'RATE_LIMITED'
+  );
+}
+
+export function classifyBackendLoginError(err: {
+  message?: string;
+  response?: { status?: number; data?: { code?: string; error?: string; message?: string } };
+}): {
+  code: 'ADMIN_SETUP_REQUIRED' | 'INVALID_CREDENTIALS' | 'SERVER_ERROR';
+  message: string;
+} {
+  const code = err?.response?.data?.code;
+  const status = err?.response?.status;
+  const serverMessage =
+    err?.response?.data?.error ||
+    err?.response?.data?.message ||
+    err?.message ||
+    '';
+
+  if (code === 'ADMIN_SETUP_REQUIRED') {
+    return {
+      code: 'ADMIN_SETUP_REQUIRED',
+      message: serverMessage || 'Please confirm your password to complete owner setup.',
+    };
+  }
+  if (status === 401) {
+    return {
+      code: 'INVALID_CREDENTIALS',
+      message: serverMessage || 'Invalid email or password.',
+    };
+  }
+  return {
+    code: 'SERVER_ERROR',
+    message:
+      serverMessage ||
+      'Unable to reach the authentication service right now. Please try again in a moment.',
   };
 }

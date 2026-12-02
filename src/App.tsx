@@ -359,7 +359,7 @@ function App() {
   const [detailOrderFallback, setDetailOrderFallback] = useState<Order | null>(null);
   const [emailStatus, setEmailStatus] = useState<AdminEmailStatusData | null>(null);
   const [resendingOrderId, setResendingOrderId] = useState<string | null>(null);
-  const [adminSecurity, setAdminSecurity] = useState<{ ownerEmail?: string; hasEnvOverride?: boolean; hasSavedHash?: boolean; lastLoginAt?: string | null } | null>(null);
+  const [adminSecurity, setAdminSecurity] = useState<{ ownerEmail?: string; hasEnvOverride?: boolean; hasSavedHash?: boolean; lastLoginAt?: string | null; serverlessMode?: boolean; hasPersistentSessionSecret?: boolean; supabasePrimaryReady?: boolean } | null>(null);
   const [adminPwForm, setAdminPwForm] = useState({ currentPassword: '', newPassword: '', confirmPassword: '' });
   const [adminPwBusy, setAdminPwBusy] = useState(false);
   const [adminBackups, setAdminBackups] = useState<Array<{ id: string; backupType: string; status: string; verified: boolean; checksumSha256: string; recordCount: number; retentionDays: number; createdAt: string }>>([]);
@@ -5139,6 +5139,11 @@ function App() {
           </div>
           <span className="status approved">{adminSecurity?.hasEnvOverride ? 'Managed via ADMIN_PASSWORD secret' : adminSecurity?.hasSavedHash ? 'Saved encrypted password' : 'Active session'}</span>
         </div>
+        {adminSecurity?.serverlessMode && (!adminSecurity?.supabasePrimaryReady || !adminSecurity?.hasEnvOverride || !adminSecurity?.hasPersistentSessionSecret) && (
+          <p className="checkout-note">
+            Serverless hosting check: set <code>SUPABASE_SECRET_KEY</code>, <code>ADMIN_PASSWORD</code>, and <code>SESSION_SECRET</code> in Netlify Environment Variables so owner logins, database writes, and sessions persist across all deployments.
+          </p>
+        )}
         {adminSecurity?.hasEnvOverride ? (
           <p className="checkout-note">Admin login password is currently controlled by the <code>ADMIN_PASSWORD</code> environment secret. To change it, update <code>ADMIN_PASSWORD</code> in Settings → Secrets.</p>
         ) : (

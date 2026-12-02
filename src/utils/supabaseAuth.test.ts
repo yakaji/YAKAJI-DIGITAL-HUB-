@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  classifyBackendLoginError,
   isObfuscatedExistingSupabaseUser,
   isValidEmailAddress,
   mapSupabaseAuthError,
   parseAuthUrlCallback,
+  shouldAttemptBackendLoginFallback,
   validatePasswordUpdateInput,
   validateSignInInput,
   validateSignUpInput,
@@ -104,4 +106,28 @@ test('parseAuthUrlCallback extracts recovery and signup tokens from URL hash and
   const errCb = parseAuthUrlCallback('?error_description=Link+expired', '');
   assert.equal(errCb.hasSessionPayload, false);
   assert.equal(errCb.errorDescription, 'Link expired');
+});
+
+test('shouldAttemptBackendLoginFallback and classifyBackendLoginError preserve setup and server errors', () => {
+  assert.equal(shouldAttemptBackendLoginFallback('INVALID_CREDENTIALS'), true);
+  assert.equal(shouldAttemptBackendLoginFallback('EMAIL_NOT_CONFIRMED'), true);
+  assert.equal(shouldAttemptBackendLoginFallback('RATE_LIMITED'), true);
+  assert.equal(shouldAttemptBackendLoginFallback('INVALID_EMAIL'), false);
+
+  const setupReq = classifyBackendLoginError({
+    response: { status: 409, data: { code: 'ADMIN_SETUP_REQUIRED', message: 'Confirm password' } },
+  });
+  assert.equal(setupReq.code, 'ADMIN_SETUP_REQUIRED');
+
+  const badCreds = classifyBackendLoginError({
+    response: { status: 401, data: { message: 'Invalid email or password.' } },
+  });
+  assert.equal(badCreds.code, 'INVALID_CREDENTIALS');
+
+  const server500 = classifyBackendLoginError({
+    message: 'Internal server error',
+    response: { status: 500, data: { error: 'Database unavailable' } },
+  });
+  assert.equal(server500.code, 'SERVER_ERROR');
+  assert.equal(server500.message, 'Database unavailable');
 });

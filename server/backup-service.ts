@@ -111,7 +111,14 @@ export async function enforceBackupRetention(): Promise<{ deletedCount: number }
   });
 }
 
+function isSqlDatabaseConfigured(): boolean {
+  return Boolean(process.env.SQL_HOST?.trim());
+}
+
 export async function runDatabaseBackup(backupType: BackupType = 'manual'): Promise<BackupMetadata> {
+  if (!isSqlDatabaseConfigured()) {
+    throw new Error('PostgreSQL snapshot backups require a SQL_HOST database connection. Your marketplace records are stored in Supabase.');
+  }
   return withDbRetry(async () => {
     const snapshot = {} as TableSnapshotMap;
     const tableCounts: Record<string, number> = {};
@@ -164,6 +171,9 @@ export async function runDatabaseBackup(backupType: BackupType = 'manual'): Prom
 }
 
 export async function verifyBackupIntegrity(backupId: string): Promise<BackupMetadata> {
+  if (!isSqlDatabaseConfigured()) {
+    throw new Error('PostgreSQL snapshot verification is unavailable in serverless mode.');
+  }
   return withDbRetry(async () => {
     const res = await pool.query<{
       id: string;
@@ -205,6 +215,7 @@ export async function verifyBackupIntegrity(backupId: string): Promise<BackupMet
 }
 
 export async function listBackups(limit = 40): Promise<BackupMetadata[]> {
+  if (!isSqlDatabaseConfigured()) return [];
   return withDbRetry(async () => {
     const res = await pool.query<{
       id: string;
@@ -239,6 +250,7 @@ export async function listBackups(limit = 40): Promise<BackupMetadata[]> {
 }
 
 export async function getRedactedBackupDownload(backupId: string) {
+  if (!isSqlDatabaseConfigured()) return null;
   return withDbRetry(async () => {
     const res = await pool.query<{
       id: string;
@@ -275,6 +287,9 @@ export async function restoreFromBackupSafe(backupId: string): Promise<{
   restoredCounts: Record<string, number>;
   totalRestored: number;
 }> {
+  if (!isSqlDatabaseConfigured()) {
+    throw new Error('PostgreSQL snapshot restore is unavailable in serverless mode.');
+  }
   const verified = await verifyBackupIntegrity(backupId);
   if (!verified.verified) {
     throw new Error('Backup integrity check failed. Restore aborted to protect database consistency.');
@@ -334,6 +349,7 @@ export async function restoreFromBackupSafe(backupId: string): Promise<{
 let backupCheckInFlight: Promise<void> | null = null;
 
 export async function ensureDailyBackupFresh(): Promise<void> {
+  if (!isSqlDatabaseConfigured()) return;
   if (backupCheckInFlight) return backupCheckInFlight;
   backupCheckInFlight = (async () => {
     try {

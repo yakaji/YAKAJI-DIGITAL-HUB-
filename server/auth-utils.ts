@@ -13,7 +13,29 @@ const EPHEMERAL_SECRET_COMPARE_KEY = crypto.randomBytes(32);
 
 function getSessionSecret(): Buffer | string {
   const configured = process.env.SESSION_SECRET?.trim();
-  return configured && configured.length >= 16 ? configured : EPHEMERAL_SESSION_KEY;
+  if (configured && configured.length >= 16) {
+    return configured;
+  }
+  const serverSecret = (
+    process.env.SUPABASE_SECRET_KEY ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    ''
+  ).trim();
+  if (serverSecret.length >= 16) {
+    return crypto.createHmac('sha256', serverSecret).update('yakaji-session-signing-v1').digest();
+  }
+  return EPHEMERAL_SESSION_KEY;
+}
+
+export function hasPersistentSessionSecret(): boolean {
+  const configured = process.env.SESSION_SECRET?.trim();
+  if (configured && configured.length >= 16) return true;
+  const serverSecret = (
+    process.env.SUPABASE_SECRET_KEY ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    ''
+  ).trim();
+  return serverSecret.length >= 16;
 }
 
 export function hashPassword(password: string): string {

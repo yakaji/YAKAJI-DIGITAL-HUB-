@@ -1105,10 +1105,249 @@ async function runSingleOpSupabase(
   return supabaseDeleteRecords(op.table, op.ids);
 }
 
+const memoryTables = new Map<string, Map<string, Record<string, unknown>>>();
+let memoryFallbackReady = false;
+
+function getMemoryTable(tableName: string): Map<string, Record<string, unknown>> {
+  let table = memoryTables.get(tableName);
+  if (!table) {
+    table = new Map<string, Record<string, unknown>>();
+    memoryTables.set(tableName, table);
+  }
+  return table;
+}
+
+function runSingleOpMemory(op: TxOp, strictConflictThrow = false): boolean[] {
+  const table = getMemoryTable(op.table);
+  if (op.kind === 'add') {
+    const results: boolean[] = [];
+    for (const rawRec of op.records) {
+      const id = String(rawRec.id || '');
+      if (!id || table.has(id)) {
+        if (strictConflictThrow) throw new Error(`Transaction conflict adding ${op.table}:${id}`);
+        results.push(false);
+        continue;
+      }
+      table.set(id, clone({ ...rawRec, id }));
+      results.push(true);
+    }
+    return results;
+  }
+  if (op.kind === 'update') {
+    const results: boolean[] = [];
+    for (const item of op.ops) {
+      const existing = table.get(item.id);
+      if (!existing || !matchesIf(existing, item.if)) {
+        if (strictConflictThrow) throw new Error(`Transaction conflict updating ${op.table}:${item.id}`);
+        results.push(false);
+        continue;
+      }
+      const nextRec = applyRecordUpdate(existing, item.record, op.patch);
+      table.set(item.id, clone({ ...nextRec, id: item.id }));
+      results.push(true);
+    }
+    return results;
+  }
+  return op.ids.map((id) => table.delete(String(id)));
+}
+
+function buildBaselineSeedProducts(now: string) {
+  const demoVendorId = 'vendor-yakaji-studio';
+  return [
+    {
+      id: 'prod-ai-masterclass',
+      name: 'Practical AI & Productivity Masterclass',
+      category: 'Digital Courses',
+      price: 15000,
+      discountPrice: 12000,
+      discountPercent: 20,
+      description:
+        'Step-by-step video course covering modern AI workflows, automation prompts, and business productivity systems with lifetime access.',
+      stock: 45,
+      tag: 'Popular',
+      affiliateCommissionPercent: 10,
+      options: ['Standard Access', 'Pro + Templates'],
+      images: [
+        'https://images.unsplash.com/photo-1516321318423-f06f85e504b3?auto=format&fit=crop&w=900&q=85',
+      ],
+      videos: [],
+      vendorId: demoVendorId,
+      vendorName: 'Yakaji Creator Studio',
+      status: 'approved',
+      createdAt: now,
+    },
+    {
+      id: 'prod-creator-toolkit',
+      name: 'Complete Digital Business Notion & Canva Kit',
+      category: 'Digital Products',
+      price: 8500,
+      discountPrice: 0,
+      discountPercent: 0,
+      description:
+        'Ready-to-use brand kit, content calendar, client tracker, and invoice templates tailored for independent creators and SMEs.',
+      stock: 100,
+      tag: 'Bestseller',
+      affiliateCommissionPercent: 15,
+      options: ['Single License', 'Team License'],
+      images: [
+        'https://images.unsplash.com/photo-1498050108023-c5249f4df085?auto=format&fit=crop&w=900&q=85',
+      ],
+      videos: [],
+      vendorId: demoVendorId,
+      vendorName: 'Yakaji Creator Studio',
+      status: 'approved',
+      createdAt: now,
+    },
+    {
+      id: 'prod-social-growth',
+      name: 'Social Media Brand Audit & Content Strategy',
+      category: 'Digital Services',
+      price: 25000,
+      discountPrice: 22000,
+      discountPercent: 12,
+      description:
+        'Personalized 30-day content roadmap, profile optimization, and conversion playbook delivered within 48 hours.',
+      stock: 18,
+      tag: 'Service',
+      affiliateCommissionPercent: 10,
+      options: ['Instagram & TikTok', 'Full Multi-Channel'],
+      images: [
+        'https://images.unsplash.com/photo-1611162617474-5b21e879e113?auto=format&fit=crop&w=900&q=85',
+      ],
+      videos: [],
+      vendorId: demoVendorId,
+      vendorName: 'Yakaji Creator Studio',
+      status: 'approved',
+      createdAt: now,
+    },
+    {
+      id: 'prod-wireless-mic',
+      name: 'Studio Wireless Lavalier Creator Microphone',
+      category: 'Electronics',
+      price: 32000,
+      discountPrice: 0,
+      discountPercent: 0,
+      description:
+        'Plug-and-play noise-cancelling dual wireless microphone compatible with USB-C and Lightning smartphones for crisp recordings.',
+      stock: 14,
+      tag: 'New',
+      affiliateCommissionPercent: 5,
+      options: ['USB-C', 'Lightning'],
+      images: [
+        'https://images.unsplash.com/photo-1590602847861-f357a9332bbc?auto=format&fit=crop&w=900&q=85',
+      ],
+      videos: [],
+      vendorId: demoVendorId,
+      vendorName: 'Yakaji Creator Studio',
+      status: 'approved',
+      createdAt: now,
+    },
+    {
+      id: 'prod-minimal-tote',
+      name: 'Everyday Canvas Tech & Laptop Tote Bag',
+      category: 'Fashion',
+      price: 18500,
+      discountPrice: 16000,
+      discountPercent: 14,
+      description:
+        'Durable water-resistant canvas carryall with padded 15-inch laptop sleeve and organized pockets for work and travel.',
+      stock: 22,
+      tag: 'Sale',
+      affiliateCommissionPercent: 8,
+      options: ['Forest Green', 'Charcoal Black'],
+      images: [
+        'https://images.unsplash.com/photo-1553062407-98eeb64c6a62?auto=format&fit=crop&w=900&q=85',
+      ],
+      videos: [],
+      vendorId: demoVendorId,
+      vendorName: 'Yakaji Creator Studio',
+      status: 'approved',
+      createdAt: now,
+    },
+  ];
+}
+
+function ensureMemoryFallbackInitialized(): void {
+  if (memoryFallbackReady) return;
+  memoryFallbackReady = true;
+
+  if (fs.existsSync(DB_FILE)) {
+    try {
+      const raw = fs.readFileSync(DB_FILE, 'utf-8');
+      if (raw.trim()) {
+        const parsed = JSON.parse(raw) as Record<string, Array<[string, Record<string, unknown>]>>;
+        if (parsed && typeof parsed === 'object') {
+          for (const [tableName, entries] of Object.entries(parsed)) {
+            if (!Array.isArray(entries)) continue;
+            const table = getMemoryTable(tableName);
+            for (const pair of entries) {
+              if (!Array.isArray(pair) || typeof pair[0] !== 'string' || !pair[1] || typeof pair[1] !== 'object') {
+                continue;
+              }
+              const rec = { ...pair[1], id: String(pair[1].id || pair[0]) };
+              table.set(rec.id, rec);
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore missing/unreadable legacy json file in serverless runtime
+    }
+  }
+
+  const now = new Date().toISOString();
+  const settingsTable = getMemoryTable('settings');
+  if (!settingsTable.has('marketplace')) {
+    settingsTable.set('marketplace', {
+      id: 'marketplace',
+      customerTransferFee: 100,
+      withdrawalFee: 100,
+      walletFundingFee: 100,
+      commissionPercent: 8,
+      cashbackPercent: 1,
+      commissionMigratedTo8: true,
+    });
+  }
+
+  const supportTable = getMemoryTable('support_settings');
+  if (!supportTable.has('marketplace')) {
+    supportTable.set('marketplace', {
+      id: 'marketplace',
+      online: true,
+      maxConcurrent: 1,
+      offlineMessage:
+        'Live support is currently offline. Leave a message and our team will reply, or use WhatsApp or email.',
+    });
+  }
+
+  const vendorsTable = getMemoryTable('vendors');
+  const productsTable = getMemoryTable('products');
+  if (vendorsTable.size === 0 && productsTable.size === 0) {
+    vendorsTable.set('vendor-yakaji-studio', {
+      id: 'vendor-yakaji-studio',
+      shopName: 'Yakaji Creator Studio',
+      ownerName: 'Yakaji Creators',
+      email: 'creators@yakajihub.example',
+      phone: '+2348000000001',
+      description: 'Curated digital courses, templates, and creator essentials.',
+      status: 'approved',
+      createdAt: now,
+    });
+  }
+  if (productsTable.size === 0) {
+    for (const prod of buildBaselineSeedProducts(now)) {
+      productsTable.set(prod.id, prod);
+    }
+  }
+}
+
 async function runSingleOp(op: TxOp): Promise<boolean[]> {
   await ensureInitialized();
   if (await isSupabasePrimaryReady()) {
     return runSingleOpSupabase(op, false);
+  }
+  if (!process.env.SQL_HOST?.trim()) {
+    return runSingleOpMemory(op, false);
   }
   return withDbRetry(() =>
     withPoolClient(async (client) => {
@@ -1500,7 +1739,11 @@ async function ensureSupabaseBootstrapped(): Promise<void> {
 export { getSupabaseConnectionStatus };
 
 export async function ensureInitialized(): Promise<void> {
-  if (!process.env.SQL_HOST && (await isSupabasePrimaryReady())) {
+  if (!process.env.SQL_HOST?.trim()) {
+    if (await isSupabasePrimaryReady()) {
+      return;
+    }
+    ensureMemoryFallbackInitialized();
     return;
   }
   if (!initPromise) {
@@ -1523,6 +1766,13 @@ export const db = {
     await ensureInitialized();
     if (await isSupabasePrimaryReady()) {
       return supabaseGetRecords<T>(tableName, ids);
+    }
+    if (!process.env.SQL_HOST?.trim()) {
+      const table = getMemoryTable(tableName);
+      return ids.map((id) => {
+        const rec = table.get(String(id));
+        return rec ? (clone(rec) as T & { id: string }) : undefined;
+      });
     }
     const stringIds = ids.map((id) => String(id));
     return withDbRetry(async () => {
@@ -1559,6 +1809,13 @@ export const db = {
     }
     const limit = Math.max(1, Number(opts?.limit || 100));
     const offset = Math.max(0, Number(opts?.nextToken || 0));
+    if (!process.env.SQL_HOST?.trim()) {
+      const table = getMemoryTable(tableName);
+      const all = Array.from(table.values()).map((rec) => clone(rec) as T & { id: string });
+      const sliced = all.slice(offset, offset + limit);
+      const nextToken = offset + limit < all.length ? String(offset + limit) : undefined;
+      return { items: sliced, ...(nextToken ? { nextToken } : {}) };
+    }
     return withDbRetry(async () => {
       if (DEDICATED_TABLES.has(tableName)) {
         const orderExpr = tableName === 'wallet_accounts' ? 'updated_at ASC, id ASC' : 'created_at ASC, id ASC';
@@ -1620,6 +1877,25 @@ export const db = {
       }
       return;
     }
+    if (!process.env.SQL_HOST?.trim()) {
+      const snapshot = new Map<string, Map<string, Record<string, unknown>>>();
+      for (const op of ops) {
+        if (!snapshot.has(op.table)) {
+          snapshot.set(op.table, new Map(Array.from(getMemoryTable(op.table).entries()).map(([k, v]) => [k, clone(v)])));
+        }
+      }
+      try {
+        for (const op of ops) {
+          runSingleOpMemory(op, true);
+        }
+      } catch (err) {
+        for (const [tbl, prev] of snapshot.entries()) {
+          memoryTables.set(tbl, prev);
+        }
+        throw err;
+      }
+      return;
+    }
     await withDbRetry(() =>
       withPoolClient(async (client) => {
         try {
@@ -1663,7 +1939,7 @@ export const storage = {
         const buffer = Buffer.from(cleanBase64, 'base64');
         if (useSupabase) {
           await supabaseWriteMediaAsset(item.path, item.contentType, cleanBase64, buffer.byteLength);
-        } else {
+        } else if (process.env.SQL_HOST?.trim()) {
           await withDbRetry(async () => {
             await pool.query(
               `INSERT INTO media_assets (path, content_type, data_base64, size_bytes, created_at)
@@ -1712,20 +1988,22 @@ export async function getStoredMedia(relPath: string) {
         return entry;
       }
     }
-    const res = await withDbRetry(async () =>
-      pool.query<{ content_type: string; data_base64: string }>(
-        `SELECT content_type, data_base64 FROM media_assets WHERE path = $1`,
-        [relPath]
-      )
-    );
-    const row = res.rows[0];
-    if (row) {
-      const entry = {
-        buffer: Buffer.from(row.data_base64, 'base64'),
-        contentType: row.content_type || 'application/octet-stream',
-      };
-      mediaStore.set(relPath, entry);
-      return entry;
+    if (process.env.SQL_HOST?.trim()) {
+      const res = await withDbRetry(async () =>
+        pool.query<{ content_type: string; data_base64: string }>(
+          `SELECT content_type, data_base64 FROM media_assets WHERE path = $1`,
+          [relPath]
+        )
+      );
+      const row = res.rows[0];
+      if (row) {
+        const entry = {
+          buffer: Buffer.from(row.data_base64, 'base64'),
+          contentType: row.content_type || 'application/octet-stream',
+        };
+        mediaStore.set(relPath, entry);
+        return entry;
+      }
     }
   } catch (err) {
     console.warn('Database media lookup fallback:', err);
