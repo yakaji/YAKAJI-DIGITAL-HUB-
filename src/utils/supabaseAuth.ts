@@ -5,7 +5,8 @@ export type AuthFlowMode =
   | 'forgot'
   | 'forgot-sent'
   | 'update-password'
-  | 'admin-setup';
+  | 'admin-setup'
+  | 'admin-2fa';
 
 export type MappedSupabaseAuthError = {
   code:

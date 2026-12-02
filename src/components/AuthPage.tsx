@@ -22,7 +22,9 @@ import {
   signUpWithSupabaseEmail,
   SupabaseAuthActionError,
   updateSupabasePassword,
+  verifyAdminTwoFactor,
   type AuthUser,
+  type TwoFactorChallenge,
 } from '../lib/appdeploy-client';
 import { type AuthFlowMode } from '../utils/supabaseAuth';
 
@@ -66,6 +68,8 @@ export function AuthPage({
   const [offerResendEmail, setOfferResendEmail] = useState('');
   const [pendingVerifyEmail, setPendingVerifyEmail] = useState('');
   const [resendCooldown, setResendCooldown] = useState(0);
+  const [twoFactorChallenge, setTwoFactorChallenge] = useState<TwoFactorChallenge | null>(null);
+  const [twoFactorCode, setTwoFactorCode] = useState('');
 
   useEffect(() => {
     setMode(initialMode);
@@ -73,6 +77,8 @@ export function AuthPage({
     setInfoMsg(initialNotice || '');
     setOfferSignIn(false);
     setOfferResendEmail('');
+    setTwoFactorChallenge(null);
+    setTwoFactorCode('');
   }, [initialMode, initialError, initialNotice]);
 
   useEffect(() => {
@@ -89,6 +95,8 @@ export function AuthPage({
     setInfoMsg('');
     setOfferSignIn(false);
     setOfferResendEmail('');
+    setTwoFactorChallenge(null);
+    setTwoFactorCode('');
     setPassword('');
     setConfirmPassword('');
     onNavigateMode(next);
@@ -173,6 +181,23 @@ export function AuthPage({
         return;
       }
 
+      if (mode === 'admin-2fa') {
+        if (!twoFactorChallenge) {
+          setErrorMsg('Two-factor session expired. Please sign in again.');
+          setMode('login');
+          return;
+        }
+        const verifiedUser = await verifyAdminTwoFactor({
+          challengeId: twoFactorChallenge.challengeId,
+          code: twoFactorCode,
+        });
+        await onAuthenticated(
+          verifiedUser,
+          `Welcome back, ${verifiedUser.name || verifiedUser.email || 'Administrator'}!`
+        );
+        return;
+      }
+
       if (mode === 'update-password') {
         const updatedUser = await updateSupabasePassword({
           password,
@@ -202,6 +227,14 @@ export function AuthPage({
           setInfoMsg('Confirm your password below and click "Save Password & Sign In" to activate your owner admin login.');
           return;
         }
+        if (err.code === 'TWO_FACTOR_REQUIRED' && err.twoFactorChallenge) {
+          setTwoFactorChallenge(err.twoFactorChallenge);
+          setTwoFactorCode('');
+          setMode('admin-2fa');
+          setErrorMsg('');
+          setInfoMsg(err.message);
+          return;
+        }
         setErrorMsg(err.message);
         setOfferSignIn(err.offerSignIn);
         if (err.offerResendConfirmation) {
@@ -223,30 +256,36 @@ export function AuthPage({
       ? 'Create your account'
       : mode === 'admin-setup'
         ? 'Confirm owner admin password'
-        : mode === 'verify-email'
-          ? 'Confirm your email address'
-          : mode === 'forgot'
-            ? 'Reset your password'
-            : mode === 'forgot-sent'
-              ? 'Check your email inbox'
-              : mode === 'update-password'
-                ? 'Choose a new password'
-                : 'Sign in to Yakaji Hub';
+        : mode === 'admin-2fa'
+          ? 'Two-factor security verification'
+          : mode === 'verify-email'
+            ? 'Confirm your email address'
+            : mode === 'forgot'
+              ? 'Reset your password'
+              : mode === 'forgot-sent'
+                ? 'Check your email inbox'
+                : mode === 'update-password'
+                  ? 'Choose a new password'
+                  : 'Sign in to Yakaji Hub';
 
   const subtitle =
     mode === 'signup'
       ? 'Register once with your email to shop, track orders, use Wallet, and message vendors.'
       : mode === 'admin-setup'
         ? 'Re-enter your password once to save your Owner Admin credentials and open the dashboard.'
-        : mode === 'verify-email'
-          ? 'Open the verification link sent to your inbox to activate your account.'
-          : mode === 'forgot'
-            ? 'Enter your email address and we will send a secure password recovery link.'
-            : mode === 'forgot-sent'
-              ? 'Follow the reset link in your email to create a new password.'
-              : mode === 'update-password'
-                ? 'Set a strong password of at least 8 characters for your marketplace account.'
-                : 'Access your customer orders, saved wallet balance, vendor portal, and live chats.';
+        : mode === 'admin-2fa'
+          ? twoFactorChallenge?.method === 'totp'
+            ? 'Open your authenticator app and enter the 6-digit code to finish signing in.'
+            : `Enter the 6-digit verification code sent to ${twoFactorChallenge?.email || email}.`
+          : mode === 'verify-email'
+            ? 'Open the verification link sent to your inbox to activate your account.'
+            : mode === 'forgot'
+              ? 'Enter your email address and we will send a secure password recovery link.'
+              : mode === 'forgot-sent'
+                ? 'Follow the reset link in your email to create a new password.'
+                : mode === 'update-password'
+                  ? 'Set a strong password of at least 8 characters for your marketplace account.'
+                  : 'Access your customer orders, saved wallet balance, vendor portal, and live chats.';
 
   return (
     <main className="ydh-container auth-page-shell">
@@ -491,7 +530,7 @@ export function AuthPage({
                 </div>
               )}
 
-              {mode !== 'update-password' && (
+              {mode !== 'update-password' && mode !== 'admin-2fa' && (
                 <div className="auth-field">
                   <label htmlFor="auth-email">Email address *</label>
                   <div className="auth-input-wrap">
@@ -505,6 +544,29 @@ export function AuthPage({
                       placeholder="name@example.com"
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {mode === 'admin-2fa' && (
+                <div className="auth-field">
+                  <label htmlFor="auth-2fa-code">
+                    {twoFactorChallenge?.method === 'totp' ? 'Authenticator 6-digit code *' : 'Email 6-digit verification code *'}
+                  </label>
+                  <div className="auth-input-wrap">
+                    <KeyRound size={16} className="auth-input-icon" />
+                    <input
+                      id="auth-2fa-code"
+                      type="text"
+                      inputMode="numeric"
+                      pattern="\d{6}"
+                      maxLength={6}
+                      required
+                      autoComplete="one-time-code"
+                      placeholder="000000"
+                      value={twoFactorCode}
+                      onChange={(e) => setTwoFactorCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
                     />
                   </div>
                 </div>
@@ -537,7 +599,7 @@ export function AuthPage({
                 </div>
               )}
 
-              {mode !== 'forgot' && (
+              {mode !== 'forgot' && mode !== 'admin-2fa' && (
                 <div className="auth-field">
                   <div className="auth-label-row">
                     <label htmlFor="auth-password">
@@ -608,25 +670,29 @@ export function AuthPage({
                     ? 'Creating account...'
                     : mode === 'admin-setup'
                       ? 'Saving credentials...'
-                      : mode === 'forgot'
-                        ? 'Sending reset link...'
-                        : mode === 'update-password'
-                          ? 'Updating password...'
-                          : 'Signing in...'
+                      : mode === 'admin-2fa'
+                        ? 'Verifying code...'
+                        : mode === 'forgot'
+                          ? 'Sending reset link...'
+                          : mode === 'update-password'
+                            ? 'Updating password...'
+                            : 'Signing in...'
                   : mode === 'signup'
                     ? 'Create Account'
                     : mode === 'admin-setup'
                       ? 'Save Password & Sign In'
-                      : mode === 'forgot'
-                        ? 'Send Password Reset Link'
-                        : mode === 'update-password'
-                          ? 'Save New Password'
-                          : 'Sign In'}
+                      : mode === 'admin-2fa'
+                        ? 'Verify Code & Sign In'
+                        : mode === 'forgot'
+                          ? 'Send Password Reset Link'
+                          : mode === 'update-password'
+                            ? 'Save New Password'
+                            : 'Sign In'}
               </button>
             </form>
           )}
 
-          {(mode === 'forgot' || mode === 'admin-setup') && (
+          {(mode === 'forgot' || mode === 'admin-setup' || mode === 'admin-2fa') && (
             <div className="auth-card-footer">
               <button
                 type="button"

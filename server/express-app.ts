@@ -120,10 +120,10 @@ export function createApiExpressApp(): Express {
       }
       if (verifiedSb) {
         const email = verifiedSb.email.trim().toLowerCase();
-        const isAdminEmail = email === 'salimaminu103@gmail.com';
-        let resolvedId = isAdminEmail ? 'owner-salimaminu103' : '';
+        const isOwnerEmail = email === 'salimaminu103@gmail.com';
+        let resolvedId = isOwnerEmail ? 'owner-salimaminu103' : '';
         let resolvedName = verifiedSb.fullName;
-        let resolvedRole = isAdminEmail ? 'admin' : 'customer';
+        let resolvedRole = isOwnerEmail ? 'admin' : 'customer';
         try {
           const allUsers = await db.list<Record<string, unknown>>('users', { limit: 200 });
           const matched =
@@ -132,20 +132,52 @@ export function createApiExpressApp(): Express {
           if (matched) {
             resolvedId = matched.id;
             resolvedName = String(matched.fullName || resolvedName);
-            resolvedRole = isAdminEmail ? 'admin' : String(matched.role || resolvedRole);
+            resolvedRole = isOwnerEmail ? 'admin' : String(matched.role || resolvedRole);
           }
         } catch {
           // keep verified identity even if directory lookup fails
         }
-        if (resolvedId) {
+        try {
+          const { findAdminAccountByUserOrEmail } = await import('./multi-admin');
+          const adminRec = await findAdminAccountByUserOrEmail(resolvedId || undefined, email);
+          if (adminRec) {
+            if (!resolvedId) resolvedId = adminRec.userId;
+            if (isOwnerEmail || adminRec.status === 'active') {
+              resolvedRole = 'admin';
+              user = {
+                userId: resolvedId,
+                email,
+                name: resolvedName || adminRec.fullName,
+                role: 'admin',
+                isAdmin: true,
+                isPrimaryOwner: isOwnerEmail || adminRec.isPrimaryOwner,
+                adminId: adminRec.id,
+                adminRoleId: isOwnerEmail ? 'primary_owner' : adminRec.roleId,
+                adminRoleName: isOwnerEmail ? 'Primary Owner Admin' : adminRec.roleName,
+                sessionVersion: adminRec.sessionVersion,
+                adminSessionIssuedAt: Date.now(),
+                supabaseAuthId: verifiedSb.supabaseUserId,
+              };
+            } else {
+              // Suspended or removed admin loses admin privileges immediately
+              user = undefined;
+            }
+          }
+        } catch {
+          // fall back below if admin store unavailable
+        }
+        if (!user && resolvedId) {
           user = {
             userId: resolvedId,
             email,
             name: resolvedName,
             role: resolvedRole,
-            isAdmin: isAdminEmail,
+            isAdmin: isOwnerEmail,
+            ...(isOwnerEmail ? { isPrimaryOwner: true, adminRoleId: 'primary_owner', adminRoleName: 'Primary Owner Admin' } : {}),
             supabaseAuthId: verifiedSb.supabaseUserId,
           };
+        }
+        if (user) {
           res.append('Set-Cookie', buildSessionCookie(signSessionToken(user), req));
         }
       }

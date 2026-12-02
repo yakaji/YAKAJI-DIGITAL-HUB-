@@ -1,9 +1,21 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { auth, api, exchangeSupabaseSession, notifications, propertyApi, ws } from './lib/appdeploy-client';
+import { auth, api, exchangeSupabaseSession, multiAdminApi, notifications, propertyApi, ws } from './lib/appdeploy-client';
 import { supabase } from './lib/supabase';
 import { AuthPage, type RecoveryTokens } from './components/AuthPage';
+import { AdminInviteAcceptView } from './components/AdminInviteAcceptView';
+import { AdminOwnerControlCenter, type MultiAdminTab } from './components/AdminOwnerControlCenter';
+import { AdminManagementConsole } from './components/AdminManagementConsole';
+import { AdminNotificationsCenter } from './components/AdminNotificationsCenter';
 import { PropertiesPage } from './components/PropertiesPage';
 import { UserProfilePage } from './components/UserProfilePage';
+import {
+  PRIMARY_OWNER_EMAIL,
+  countEnabledPermissions,
+  hasPermission,
+  type PermissionAction,
+  type PermissionCategory,
+  type ResolvedAdminContext,
+} from './utils/multiAdmin';
 import { parseAuthUrlCallback } from './utils/supabaseAuth';
 import {
   LISTING_TYPE_LABELS,
@@ -98,7 +110,22 @@ import {
   Trash2, TrendingUp, Truck, UploadCloud, UserRound, Users, Utensils, Wallet, X, Zap
 } from 'lucide-react';
 
-type User = { userId: string; email?: string; name?: string; picture?: string; role?: string; isAdmin?: boolean; supabaseAuthId?: string; redirectTo?: string };
+type User = {
+  userId: string;
+  email?: string;
+  name?: string;
+  picture?: string;
+  role?: string;
+  isAdmin?: boolean;
+  isPrimaryOwner?: boolean;
+  adminId?: string;
+  adminRoleId?: string;
+  adminRoleName?: string;
+  sessionVersion?: number;
+  adminProfile?: ResolvedAdminContext;
+  supabaseAuthId?: string;
+  redirectTo?: string;
+};
 type Media = { path: string; url: string; type: 'image' | 'video' };
 type Product = {
   id: string; name: string; category: string; price: number; description: string;
@@ -326,7 +353,11 @@ function App() {
     description: '',
     returnPolicy: '',
   });
-  const [page, setPage] = useState<'home' | 'catalog' | 'category' | 'properties' | 'shops' | 'shop' | 'vendor' | 'admin' | 'admin-history' | 'profile' | 'wallet' | 'support' | 'orders' | 'affiliate' | 'login' | 'signup' | 'reset-password'>('home');
+  const [page, setPage] = useState<'home' | 'catalog' | 'category' | 'properties' | 'shops' | 'shop' | 'vendor' | 'admin' | 'admin-history' | 'admin-invite' | 'profile' | 'wallet' | 'support' | 'orders' | 'affiliate' | 'login' | 'signup' | 'reset-password'>('home');
+  const [adminProfile, setAdminProfile] = useState<ResolvedAdminContext | null>(null);
+  const [inviteToken, setInviteToken] = useState('');
+  const [multiAdminTab, setMultiAdminTab] = useState<MultiAdminTab>('all');
+  const [ownerControlRefreshKey, setOwnerControlRefreshKey] = useState(0);
   const [properties, setProperties] = useState<PropertyRecord[]>([]);
   const [likedPropertyIds, setLikedPropertyIds] = useState<string[]>([]);
   const [propertiesLoading, setPropertiesLoading] = useState(false);
@@ -434,7 +465,32 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
-  const isAdmin = Boolean(user?.isAdmin || user?.email?.toLowerCase() === 'salimaminu103@gmail.com');
+  const isPrimaryOwner = Boolean(
+    adminProfile?.isPrimaryOwner ||
+    user?.isPrimaryOwner ||
+    user?.email?.toLowerCase() === PRIMARY_OWNER_EMAIL
+  );
+  const isAdmin = Boolean(
+    isPrimaryOwner ||
+    (adminProfile ? adminProfile.isAdmin && adminProfile.status === 'active' : user?.isAdmin)
+  );
+  function canAdmin(category: PermissionCategory, action: PermissionAction = 'view'): boolean {
+    if (!isAdmin) return false;
+    if (isPrimaryOwner) return true;
+    const effective = adminProfile || user?.adminProfile || null;
+    if (!effective) return false;
+    return hasPermission(effective, category, action);
+  }
+  async function refreshMyAdminProfile(): Promise<ResolvedAdminContext | null> {
+    try {
+      const res = await multiAdminApi.getMe();
+      const next = res.data?.adminProfile || null;
+      setAdminProfile(next);
+      return next;
+    } catch {
+      return adminProfile || user?.adminProfile || null;
+    }
+  }
   const supportDictation = useSpeechDictation({
     value: supportDraft,
     onChange: setSupportDraft,
@@ -1051,28 +1107,60 @@ function App() {
       }
     }
   }
-  async function loadAdmin() {
-    await api.post('/api/admin/products/affiliate-default', {});
+  async function loadAdmin(overrideProfile?: ResolvedAdminContext | null) {
+    let activeProfile = overrideProfile || adminProfile || user?.adminProfile || null;
+    if (!activeProfile) {
+      activeProfile = await refreshMyAdminProfile();
+    }
+    const owner = Boolean(
+      activeProfile?.isPrimaryOwner ||
+      user?.isPrimaryOwner ||
+      user?.email?.toLowerCase() === PRIMARY_OWNER_EMAIL
+    );
+    const checkPerm = (category: PermissionCategory, action: PermissionAction = 'view') =>
+      owner || (activeProfile ? hasPermission(activeProfile, category, action) : false);
+
+    if (owner) {
+      await api.post('/api/admin/products/affiliate-default', {}).catch(() => null);
+    }
+
+    const canVendors = checkPerm('vendors', 'view');
+    const canOrders = checkPerm('orders', 'view');
+    const canProducts = checkPerm('products', 'view');
+    const canAnalytics = checkPerm('analytics', 'view') || checkPerm('dashboard', 'view');
+    const canSettings = checkPerm('settings', 'view');
+    const canWithdrawals = checkPerm('withdrawals', 'view') || checkPerm('financial', 'view');
+    const canCustomers = checkPerm('customers', 'view');
+    const canDeposits = checkPerm('deposits', 'view') || checkPerm('financial', 'view');
+    const canMarketing = checkPerm('marketing', 'view');
+    const canAnnouncements = canMarketing || checkPerm('notifications', 'view');
+    const canAffiliates = checkPerm('affiliates', 'view');
+
     const [v, o, p, a, s, w, u, t, c, af, announcements, mailStatus, secStatus, bkpRes, verRes, cryptoRes] = await Promise.all([
-      api.get('/api/admin/vendors'),
-      api.get('/api/admin/orders'),
-      api.get('/api/admin/products'),
-      api.get('/api/admin/analytics'),
-      api.get('/api/admin/settings'),
-      api.get('/api/admin/withdrawals'),
-      api.get('/api/admin/users'),
-      api.get('/api/admin/wallet-topups'),
-      api.get('/api/admin/coupons'),
-      api.get('/api/admin/affiliates'),
-      api.get('/api/admin/announcements'),
-      api.get('/api/admin/email-status').catch(()=>({data:null})),
-      api.get('/api/admin/security').catch(()=>({data:null})),
-      api.get('/api/admin/backups').catch(()=>({data:null})),
-      api.get('/api/admin/verifications').catch(()=>({data:{verifications:[]}})),
-      api.get('/api/admin/crypto-settings').catch(()=>({data:null})),
+      canVendors ? api.get('/api/admin/vendors') : Promise.resolve({ data: { vendors: [] } }),
+      canOrders ? api.get('/api/admin/orders') : Promise.resolve({ data: { orders: [] } }),
+      canProducts ? api.get('/api/admin/products') : Promise.resolve({ data: { products: [] } }),
+      canAnalytics ? api.get('/api/admin/analytics') : Promise.resolve({ data: null }),
+      canSettings ? api.get('/api/admin/settings') : Promise.resolve({ data: null }),
+      canWithdrawals ? api.get('/api/admin/withdrawals') : Promise.resolve({ data: { withdrawals: [] } }),
+      canCustomers ? api.get('/api/admin/users') : Promise.resolve({ data: { users: [] } }),
+      canDeposits ? api.get('/api/admin/wallet-topups') : Promise.resolve({ data: { topups: [] } }),
+      canMarketing ? api.get('/api/admin/coupons') : Promise.resolve({ data: { coupons: [] } }),
+      canAffiliates ? api.get('/api/admin/affiliates') : Promise.resolve({ data: { affiliates: [], commissions: [], withdrawals: [], summary: {} } }),
+      canAnnouncements ? api.get('/api/admin/announcements') : Promise.resolve({ data: { announcements: [] } }),
+      canSettings ? api.get('/api/admin/email-status').catch(() => ({ data: null })) : Promise.resolve({ data: null }),
+      owner ? api.get('/api/admin/security').catch(() => ({ data: null })) : Promise.resolve({ data: null }),
+      owner ? api.get('/api/admin/backups').catch(() => ({ data: null })) : Promise.resolve({ data: null }),
+      canVendors ? api.get('/api/admin/verifications').catch(() => ({ data: { verifications: [] } })) : Promise.resolve({ data: { verifications: [] } }),
+      canSettings ? api.get('/api/admin/crypto-settings').catch(() => ({ data: null })) : Promise.resolve({ data: null }),
     ]);
-    setAdminCoupons(c.data?.coupons || []); setAffiliateData(af.data || {affiliates:[],commissions:[],withdrawals:[],summary:{}});
-    setSettings(current => normalizeMarketSettings(s.data?.settings, current)); setWithdrawals(w.data?.withdrawals||[]); setAdminUsers(u.data?.users||[]); setWalletTopups(t.data?.topups||[]);
+
+    setAdminCoupons(c.data?.coupons || []);
+    setAffiliateData(af.data || { affiliates: [], commissions: [], withdrawals: [], summary: {} });
+    if (s.data?.settings) setSettings(current => normalizeMarketSettings(s.data?.settings, current));
+    setWithdrawals(w.data?.withdrawals || []);
+    setAdminUsers(u.data?.users || []);
+    setWalletTopups(t.data?.topups || []);
     setVendors(v.data?.vendors || []);
     setOrders(o.data?.orders || []);
     setProducts(p.data?.products || []);
@@ -1084,6 +1172,9 @@ function App() {
     setAdminVerifications(verRes?.data?.verifications || []);
     if (cryptoRes?.data?.crypto) {
       setCryptoSettings(normalizeCryptoSettings(cryptoRes.data.crypto));
+    }
+    if (owner) {
+      setOwnerControlRefreshKey(k => k + 1);
     }
   }
 
@@ -1113,6 +1204,7 @@ function App() {
         }
         if (!active) return;
         setUser(restored);
+        setAdminProfile(restored?.adminProfile || null);
         const [r, s, sh, ann] = await Promise.all([
           api.get('/api/products'),
           api.get('/api/settings/public'),
@@ -1259,7 +1351,7 @@ function App() {
       if (entity.entity_type === 'support_conversation' && entity.entity_id === supportConversationRef.current) {
         api.get('/api/support/messages?conversationId=' + encodeURIComponent(supportConversationRef.current)).then(r => { setSupportMessages(r.data.messages || []); setSupportStatus((current: any) => ({ ...current, conversation: r.data.conversation })); if (r.data.messages?.some((item:any) => item.sender === 'admin')) void loadNotifications(); }).catch(() => {});
       }
-      if (entity.entity_type === 'support_admin_queue' && isAdmin) {
+      if (entity.entity_type === 'support_admin_queue' && isAdmin && canAdmin('support', 'view')) {
         api.get('/api/admin/support/conversations').then(r => setSupportConversations(r.data.conversations || [])).catch(() => {});
       }
       if (entity.entity_type === 'user_notifications' && entity.entity_id === user.userId) {
@@ -1281,18 +1373,19 @@ function App() {
   useEffect(() => {
     const conn = supportSocketRef.current;
     if (!conn || !conn.connectionId) return;
+    const canSupportQueue = isAdmin && canAdmin('support', 'view');
     const subscriptions = async () => {
       if (user?.userId) await api.post('/api/subscriptions', { entity_type: 'user_notifications', entity_id: user.userId, connection_id: conn.connectionId });
       if (page === 'support' && supportConversation) await api.post('/api/subscriptions', { entity_type: 'support_conversation', entity_id: supportConversation, connection_id: conn.connectionId });
-      if (page === 'admin' && isAdmin) await api.post('/api/subscriptions', { entity_type: 'support_admin_queue', entity_id: 'marketplace', connection_id: conn.connectionId });
+      if (page === 'admin' && canSupportQueue) await api.post('/api/subscriptions', { entity_type: 'support_admin_queue', entity_id: 'marketplace', connection_id: conn.connectionId });
     };
     conn.ready.then(subscriptions).catch(() => {});
     return () => {
       if (user?.userId) void api.post('/api/subscriptions/remove', { entity_type: 'user_notifications', entity_id: user.userId, connection_id: conn.connectionId });
       if (page === 'support' && supportConversation) void api.post('/api/subscriptions/remove', { entity_type: 'support_conversation', entity_id: supportConversation, connection_id: conn.connectionId });
-      if (page === 'admin' && isAdmin) void api.post('/api/subscriptions/remove', { entity_type: 'support_admin_queue', entity_id: 'marketplace', connection_id: conn.connectionId });
+      if (page === 'admin' && canSupportQueue) void api.post('/api/subscriptions/remove', { entity_type: 'support_admin_queue', entity_id: 'marketplace', connection_id: conn.connectionId });
     };
-  }, [page, supportConversation, isAdmin, user]);
+  }, [page, supportConversation, isAdmin, user, adminProfile]);
   useEffect(() => {
     if (!user) { setUserNotifications([]); setUnreadNotifications(0); return; }
     void loadNotifications();
@@ -1443,12 +1536,12 @@ function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [photoViewerOpen, photoCount]);
   useEffect(() => {
-    if (page !== 'admin' || !isAdmin) return;
-    Promise.all([api.get('/api/admin/support/conversations'), api.get('/api/admin/support/settings')]).then(([c,s]) => {
+    if (page !== 'admin' || !isAdmin || !canAdmin('support', 'view')) return;
+    Promise.all([api.get('/api/admin/support/conversations'), api.get('/api/admin/support/settings')]).then(([c, s]) => {
       setSupportConversations(c.data.conversations || []);
       setSupportAdminSettings(s.data.settings || { online: true, maxConcurrent: 1, offlineMessage: '' });
     }).catch(e => setError(errorText(e)));
-  }, [page, isAdmin]);
+  }, [page, isAdmin, adminProfile]);
 
   useEffect(() => {
     if ((page === 'admin' || page === 'admin-history') && isAdmin) {
@@ -1465,6 +1558,12 @@ function App() {
   useEffect(() => {
     const applyPath = () => {
       const path = window.location.pathname.replace(/\/+$/, '') || '/';
+      if (path === '/admin-invite') {
+        const tokenParam = new URLSearchParams(window.location.search).get('token') || '';
+        setInviteToken(tokenParam);
+        setPage('admin-invite');
+        return;
+      }
       if (path === '/admin/order-history') {
         setPage('admin-history');
         return;
@@ -1530,7 +1629,7 @@ function App() {
       }
       if (path === '/') {
         setCategory('All');
-        setPage(current => (['catalog', 'category', 'properties', 'profile', 'shops', 'shop', 'admin', 'admin-history', 'login', 'signup', 'reset-password'].includes(current) ? 'home' : current));
+        setPage(current => (['catalog', 'category', 'properties', 'profile', 'shops', 'shop', 'admin', 'admin-history', 'admin-invite', 'login', 'signup', 'reset-password'].includes(current) ? 'home' : current));
       }
     };
     applyPath();
@@ -1899,36 +1998,52 @@ function App() {
 
   async function completeAuthenticatedUser(signedUser: User, noticeMessage?: string) {
     setUser(signedUser);
+    let nextProfile = signedUser?.adminProfile || null;
+    setAdminProfile(nextProfile);
     setRecoveryTokens(null);
     setAuthRouteError('');
     setAuthRouteNotice('');
     await hydrateSignedInUser(signedUser);
-    const isOwner = Boolean(
+    const isAdminUser = Boolean(
       signedUser?.isAdmin ||
+      signedUser?.isPrimaryOwner ||
       signedUser?.redirectTo === 'admin' ||
-      signedUser?.email?.toLowerCase() === 'salimaminu103@gmail.com'
+      signedUser?.email?.toLowerCase() === PRIMARY_OWNER_EMAIL ||
+      (nextProfile?.isAdmin && nextProfile?.status === 'active')
     );
-    if (isOwner) {
+    if (isAdminUser) {
+      if (!nextProfile) {
+        nextProfile = await refreshMyAdminProfile();
+      }
+      const ownerFlag = Boolean(
+        nextProfile?.isPrimaryOwner ||
+        signedUser?.isPrimaryOwner ||
+        signedUser?.email?.toLowerCase() === PRIMARY_OWNER_EMAIL
+      );
+      const canSupportDesk = ownerFlag || (nextProfile ? hasPermission(nextProfile, 'support', 'view') : false);
+
       setPage('admin');
       if (window.location.pathname !== '/admin') pushCleanPath('/admin');
       window.scrollTo({ top: 0, behavior: 'auto' });
       try {
-        const [supportRes, inbox] = await Promise.all([
-          api.get('/api/admin/support/settings'),
-          api.get('/api/admin/support/conversations'),
-        ]);
-        if (supportRes.data?.settings) setSupportAdminSettings(supportRes.data.settings);
-        setSupportConversations(inbox.data?.conversations || []);
-        await loadAdmin();
+        if (canSupportDesk) {
+          const [supportRes, inbox] = await Promise.all([
+            api.get('/api/admin/support/settings'),
+            api.get('/api/admin/support/conversations'),
+          ]);
+          if (supportRes.data?.settings) setSupportAdminSettings(supportRes.data.settings);
+          setSupportConversations(inbox.data?.conversations || []);
+        }
+        await loadAdmin(nextProfile);
       } catch (adminErr) {
         setError(errorText(adminErr));
       }
       flash(noticeMessage || 'Welcome back! Signed in successfully.');
     } else {
       setPage(current =>
-        current === 'login' || current === 'signup' || current === 'reset-password' ? 'home' : current
+        current === 'login' || current === 'signup' || current === 'reset-password' || current === 'admin-invite' ? 'home' : current
       );
-      if (['/login', '/signup', '/reset-password'].includes(window.location.pathname)) {
+      if (['/login', '/signup', '/reset-password', '/admin-invite'].includes(window.location.pathname)) {
         pushCleanPath('/');
       }
       flash(noticeMessage || 'Welcome, ' + (signedUser.name || signedUser.email || 'Customer') + '!');
@@ -1949,6 +2064,7 @@ function App() {
   async function signOut() {
     await auth.signOut();
     setUser(null);
+    setAdminProfile(null);
     setProfile(null);
     setVendor(null);
     syncVendorProfileForm(null);
@@ -3023,10 +3139,20 @@ function App() {
     if (window.location.pathname !== '/admin') pushCleanPath('/admin');
     window.scrollTo({ top: 0, behavior: 'auto' });
     try {
-      const [supportRes, inbox] = await Promise.all([api.get('/api/admin/support/settings'), api.get('/api/admin/support/conversations')]);
-      if (supportRes.data?.settings) setSupportAdminSettings(supportRes.data.settings);
-      setSupportConversations(inbox.data?.conversations || []);
-      await loadAdmin();
+      const profile = adminProfile || user?.adminProfile || await refreshMyAdminProfile();
+      const canSupportDesk =
+        isPrimaryOwner ||
+        Boolean(profile?.isPrimaryOwner) ||
+        Boolean(profile && hasPermission(profile, 'support', 'view'));
+      if (canSupportDesk) {
+        const [supportRes, inbox] = await Promise.all([
+          api.get('/api/admin/support/settings'),
+          api.get('/api/admin/support/conversations'),
+        ]);
+        if (supportRes.data?.settings) setSupportAdminSettings(supportRes.data.settings);
+        setSupportConversations(inbox.data?.conversations || []);
+      }
+      await loadAdmin(profile);
     } catch (e) { setError(errorText(e)); }
   }
   async function openAdminOrderHistory() {
@@ -3504,7 +3630,11 @@ function App() {
           <button className="nav-portal-link" onClick={openVendor}><Store size={14}/> Vendor Portal</button>
           <button className="nav-portal-link" onClick={openAffiliate}><TrendingUp size={14}/> Affiliate</button>
           <button className="nav-portal-link" onClick={() => setPage('support')}><Headphones size={14}/> Support</button>
-          {isAdmin && <button className="nav-portal-link" onClick={openAdmin}><ShieldCheck size={14}/> Owner Console</button>}
+          {isAdmin && (
+            <button className="nav-portal-link" onClick={openAdmin}>
+              <ShieldCheck size={14}/> {isPrimaryOwner ? 'Owner Console' : (adminProfile?.roleName || 'Admin Console')}
+            </button>
+          )}
         </div>
       </nav>
     </div>
@@ -3544,7 +3674,11 @@ function App() {
           <button className="mobile-drawer-item" onClick={() => { setMobileMenuOpen(false); void openVendor(); }}><span><Store size={17}/> Vendor Dashboard</span><ChevronRight size={16}/></button>
           <button className="mobile-drawer-item" onClick={() => { setMobileMenuOpen(false); void openAffiliate(); }}><span><TrendingUp size={17}/> Affiliate Program</span><ChevronRight size={16}/></button>
           <button className="mobile-drawer-item" onClick={() => { setMobileMenuOpen(false); setPage('support'); }}><span><Headphones size={17}/> Help &amp; Live Support</span><ChevronRight size={16}/></button>
-          {isAdmin && <button className="mobile-drawer-item" onClick={() => { setMobileMenuOpen(false); void openAdmin(); }}><span><ShieldCheck size={17}/> Owner Dashboard</span><ChevronRight size={16}/></button>}
+          {isAdmin && (
+            <button className="mobile-drawer-item" onClick={() => { setMobileMenuOpen(false); void openAdmin(); }}>
+              <span><ShieldCheck size={17}/> {isPrimaryOwner ? 'Owner Dashboard' : (adminProfile?.roleName || 'Admin Console')}</span><ChevronRight size={16}/>
+            </button>
+          )}
         </div>
 
         <div className="mobile-drawer-group">
@@ -3560,7 +3694,7 @@ function App() {
       </aside>
     </div>}
 
-    {page !== 'admin' && page !== 'admin-history' && page !== 'login' && page !== 'signup' && page !== 'reset-password' && visibleMarketAnnouncements.length > 0 && (
+    {page !== 'admin' && page !== 'admin-history' && page !== 'admin-invite' && page !== 'login' && page !== 'signup' && page !== 'reset-password' && visibleMarketAnnouncements.length > 0 && (
       <div className="ydh-container announcement-board-wrap">
         <AnnouncementBoard
           announcements={visibleMarketAnnouncements}
@@ -3569,6 +3703,14 @@ function App() {
           surface={page === 'vendor' ? 'vendor' : page === 'affiliate' ? 'affiliate' : 'market'}
         />
       </div>
+    )}
+
+    {page === 'admin-invite' && (
+      <AdminInviteAcceptView
+        token={inviteToken}
+        onAccepted={completeAuthenticatedUser}
+        onBackHome={navigateHome}
+      />
     )}
 
     {(page === 'login' || page === 'signup' || page === 'reset-password') && (
@@ -4325,65 +4467,148 @@ function App() {
       <div className="admin-heading">
         <div className="workspace-heading">
           <div>
-            <span className="eyebrow">YAKAJI DIGITAL HUB · CONTROL CENTRE</span>
-            <h1>Marketplace overview</h1>
-            <p>Monitor performance, manage daily operations and control your marketplace cleanly.</p>
+            <span className="eyebrow">
+              {isPrimaryOwner ? 'YAKAJI DIGITAL HUB · OWNER CONTROL CENTRE' : 'YAKAJI DIGITAL HUB · ADMIN WORKSPACE'}
+            </span>
+            <h1>{isPrimaryOwner ? 'Marketplace overview' : `${adminProfile?.roleName || 'Administrator'} Workspace`}</h1>
+            <p>
+              {isPrimaryOwner
+                ? 'Monitor performance, manage daily operations, and govern appointed marketplace administrators.'
+                : 'Your workspace automatically displays the marketplace modules and actions granted to your role.'}
+            </p>
           </div>
-          <span className="role-pill"><ShieldCheck size={16}/> Owner / Admin</span>
+          <span className="role-pill">
+            <ShieldCheck size={16}/> {isPrimaryOwner ? 'Primary Owner (Super Admin)' : (adminProfile?.roleName || 'Administrator')}
+          </span>
         </div>
         <div className="admin-heading-actions">
-          <button type="button" className="secondary-btn" onClick={() => void openAdminOrderHistory()}>
-            <History size={16}/> Order History ({allFulfilledOrders.length})
-          </button>
-          <button type="button" className="secondary-btn admin-refresh" onClick={loadAdmin}>
+          {canAdmin('orders', 'view') && (
+            <button type="button" className="secondary-btn" onClick={() => void openAdminOrderHistory()}>
+              <History size={16}/> Order History ({allFulfilledOrders.length})
+            </button>
+          )}
+          <button type="button" className="secondary-btn admin-refresh" onClick={() => void loadAdmin()}>
             <TrendingUp size={16}/> Refresh live data
           </button>
         </div>
       </div>
 
-      <nav className="admin-nav" aria-label="Owner dashboard navigation">
-        <a href="#admin-overview"><LayoutDashboard size={15}/> Overview</a>
-        <a href="#admin-announcements"><Bell size={15}/> Announcements</a>
-        <a href="#admin-support"><MessageSquare size={15}/> Live support</a>
-        <a href="#admin-orders"><Package size={15}/> Active orders ({activeAdminOrders.length})</a>
-        <a href="#admin-payments"><Wallet size={15}/> Payments</a>
-        <a href="#admin-commission-profit"><Calendar size={15}/> Profit calendar</a>
-        <a href="#admin-analytics"><BarChart3 size={15}/> Analytics</a>
-        <a href="#admin-affiliate-marketing"><TrendingUp size={15}/> Affiliates</a>
-        <a href="#admin-products"><ShoppingBag size={15}/> Products</a>
-        <a href="#admin-vendors"><Store size={15}/> Vendors</a>
-        <a href="#admin-withdrawals"><Wallet size={15}/> Withdrawals</a>
-        <a href="#admin-crypto"><Coins size={15}/> Crypto Payments</a>
-        <a href="#admin-order-history"><History size={15}/> Fulfilled history</a>
+      <nav className="admin-nav" aria-label="Admin dashboard navigation">
+        {isPrimaryOwner && <a href="#admin-owner-control"><ShieldCheck size={15}/> Owner Control</a>}
+        {isPrimaryOwner && <a href="#admin-management"><Users size={15}/> Administrators</a>}
+        {(canAdmin('dashboard', 'view') || canAdmin('analytics', 'view')) && (
+          <a href="#admin-overview"><LayoutDashboard size={15}/> Overview</a>
+        )}
+        <a href="#admin-my-notifications"><Bell size={15}/> My Alerts &amp; Security</a>
+        {(canAdmin('marketing', 'view') || canAdmin('notifications', 'view')) && (
+          <a href="#admin-announcements"><Megaphone size={15}/> Announcements</a>
+        )}
+        {canAdmin('support', 'view') && <a href="#admin-support"><MessageSquare size={15}/> Live support</a>}
+        {canAdmin('orders', 'view') && (
+          <a href="#admin-orders"><Package size={15}/> Active orders ({activeAdminOrders.length})</a>
+        )}
+        {canAdmin('financial', 'view') && <a href="#admin-payments"><Wallet size={15}/> Payments</a>}
+        {canAdmin('commissions', 'view') && (
+          <a href="#admin-commission-profit"><Calendar size={15}/> Profit calendar</a>
+        )}
+        {canAdmin('analytics', 'view') && <a href="#admin-analytics"><BarChart3 size={15}/> Analytics</a>}
+        {canAdmin('affiliates', 'view') && <a href="#admin-affiliate-marketing"><TrendingUp size={15}/> Affiliates</a>}
+        {canAdmin('products', 'view') && <a href="#admin-products"><ShoppingBag size={15}/> Products</a>}
+        {canAdmin('vendors', 'view') && <a href="#admin-vendors"><Store size={15}/> Vendors</a>}
+        {canAdmin('marketing', 'view') && <a href="#admin-coupons"><Tag size={15}/> Coupons</a>}
+        {(canAdmin('withdrawals', 'view') || canAdmin('financial', 'view')) && (
+          <a href="#admin-withdrawals"><Wallet size={15}/> Withdrawals</a>
+        )}
+        {canAdmin('customers', 'view') && <a href="#admin-users"><UserRound size={15}/> Customers</a>}
+        {canAdmin('settings', 'view') && <a href="#admin-crypto"><Coins size={15}/> Crypto &amp; Settings</a>}
+        {canAdmin('orders', 'view') && <a href="#admin-order-history"><History size={15}/> Fulfilled history</a>}
       </nav>
 
-      <section className="admin-kpis tabular-nums" id="admin-overview">
-        <article className="admin-kpi kpi-green"><span><Wallet size={18}/></span><small>Paid revenue · all time</small><b>{money(adminAnalytics?.paidRevenue || 0)}</b><em>Verified completed payments</em></article>
-        <article className="admin-kpi"><span><Package size={18}/></span><small>Active orders queue</small><b>{orders.filter(o => !isFulfilledOrderStatus(o.status)).length.toLocaleString()}</b><em>{allFulfilledOrders.length} fulfilled in Order History</em></article>
-        <article className="admin-kpi"><span><Store size={18}/></span><small>Active vendors</small><b>{vendors.filter(v=>v.status==='approved').length}</b><em>{vendors.filter(v=>v.status==='pending').length} awaiting review</em></article>
-        <article className="admin-kpi"><span><ShoppingBag size={18}/></span><small>Marketplace products</small><b>{products.length.toLocaleString()}</b><em>{products.filter(p=>p.status==='approved').length} published</em></article>
-        <article className="admin-kpi"><span><Users size={18}/></span><small>Registered customers</small><b>{adminUsers.length.toLocaleString()}</b><em>Profiles in marketplace</em></article>
-      </section>
+      {(canAdmin('dashboard', 'view') || canAdmin('analytics', 'view')) && (
+        <section className="admin-kpis tabular-nums" id="admin-overview">
+          {(canAdmin('financial', 'view') || canAdmin('analytics', 'view')) && (
+            <article className="admin-kpi kpi-green"><span><Wallet size={18}/></span><small>Paid revenue · all time</small><b>{money(adminAnalytics?.paidRevenue || 0)}</b><em>Verified completed payments</em></article>
+          )}
+          {canAdmin('orders', 'view') && (
+            <article className="admin-kpi"><span><Package size={18}/></span><small>Active orders queue</small><b>{orders.filter(o => !isFulfilledOrderStatus(o.status)).length.toLocaleString()}</b><em>{allFulfilledOrders.length} fulfilled in Order History</em></article>
+          )}
+          {canAdmin('vendors', 'view') && (
+            <article className="admin-kpi"><span><Store size={18}/></span><small>Active vendors</small><b>{vendors.filter(v=>v.status==='approved').length}</b><em>{vendors.filter(v=>v.status==='pending').length} awaiting review</em></article>
+          )}
+          {canAdmin('products', 'view') && (
+            <article className="admin-kpi"><span><ShoppingBag size={18}/></span><small>Marketplace products</small><b>{products.length.toLocaleString()}</b><em>{products.filter(p=>p.status==='approved').length} published</em></article>
+          )}
+          {canAdmin('customers', 'view') && (
+            <article className="admin-kpi"><span><Users size={18}/></span><small>Registered customers</small><b>{adminUsers.length.toLocaleString()}</b><em>Profiles in marketplace</em></article>
+          )}
+          {adminProfile && (
+            <article className="admin-kpi">
+              <span><ShieldCheck size={18}/></span>
+              <small>Assigned admin scope</small>
+              <b>{isPrimaryOwner ? 'Super Owner' : `${countEnabledPermissions(adminProfile.permissions)} perms`}</b>
+              <em>{adminProfile.roleName}</em>
+            </article>
+          )}
+        </section>
+      )}
 
-      <section className="admin-quick-controls" aria-label="Quick owner controls">
-        <div className="admin-quick-heading"><div><span className="eyebrow">QUICK ACTIONS</span><h2>Owner Control Shortcuts</h2><p>Jump straight to any marketplace control panel or open the dedicated Order History ledger.</p></div></div>
-        <div className="admin-quick-grid">
-          <a href="#admin-announcements"><Bell/><b>Marketplace announcements</b><small>Send saved updates &amp; notifications to customers or vendors</small></a>
-          <a href="#admin-support"><Headphones/><b>Live support desk</b><small>Collapsible fixed-height customer chat inbox</small></a>
-          <a href="#admin-orders"><Package/><b>Active order queue</b><small>Update stages, shipping &amp; payment checks cleanly</small></a>
-          <button type="button" className="admin-quick-action-btn" onClick={() => void openAdminOrderHistory()}><History/><b>Dedicated Order History Page</b><small>Browse &amp; filter all {allFulfilledOrders.length} completed/closed orders</small></button>
-          <a href="#admin-commission-profit"><Calendar/><b>Profit calendar</b><small>Filter daily, monthly &amp; date-range commission profit</small></a>
-          <a href="#admin-payments"><Wallet/><b>Payment verification</b><small>Verify Paystack or confirm incoming bank/crypto payments</small></a>
-          <a href="#admin-crypto"><Coins/><b>Crypto checkout setup</b><small>Configure USDT, USDC, BTC, ETH &amp; wallet networks</small></a>
-          <a href="#admin-vendors"><Store/><b>Manage vendors</b><small>Approve, reject or suspend sellers</small></a>
-          <a href="#admin-products"><ShoppingBag/><b>Manage products</b><small>Add, edit, approve or remove listings</small></a>
-          <a href="#admin-affiliate-marketing"><TrendingUp/><b>Affiliate marketing</b><small>Review applicants, commissions and withdrawals</small></a>
-          <a href="#admin-topups"><Wallet/><b>Wallet top-ups</b><small>Confirm customer bank or Paystack wallet funding</small></a>
-          <a href="#admin-withdrawals"><ArrowRight/><b>Withdrawals</b><small>Approve or mark customer &amp; vendor bank payouts</small></a>
-          <a href="#admin-finance"><ShieldCheck/><b>Fees &amp; commission</b><small>Configure marketplace charges and rates</small></a>
-        </div>
-      </section>
+      {isPrimaryOwner && (
+        <AdminOwnerControlCenter
+          refreshKey={ownerControlRefreshKey}
+          onJumpToManagement={(tab) => setMultiAdminTab(tab)}
+        />
+      )}
 
+      {isPrimaryOwner && (
+        <AdminManagementConsole
+          activeTab={multiAdminTab}
+          onTabChange={setMultiAdminTab}
+          onDataChanged={() => setOwnerControlRefreshKey((k) => k + 1)}
+          onFlash={flash}
+          onError={setError}
+        />
+      )}
+
+      {adminProfile && (
+        <AdminNotificationsCenter
+          adminProfile={adminProfile}
+          onProfileRefresh={async () => {
+            await refreshMyAdminProfile();
+          }}
+          onFlash={flash}
+          onError={setError}
+        />
+      )}
+
+      {canAdmin('dashboard', 'view') && (
+        <section className="admin-quick-controls" aria-label="Quick admin controls">
+          <div className="admin-quick-heading">
+            <div>
+              <span className="eyebrow">QUICK ACTIONS</span>
+              <h2>{isPrimaryOwner ? 'Owner Control Shortcuts' : 'Permitted Action Shortcuts'}</h2>
+              <p>Jump straight to any marketplace workspace module enabled for your role.</p>
+            </div>
+          </div>
+          <div className="admin-quick-grid">
+            {isPrimaryOwner && <a href="#admin-management"><Users/><b>Administrator Management</b><small>Add admins, customize permissions &amp; inspect audit logs</small></a>}
+            {(canAdmin('marketing', 'view') || canAdmin('notifications', 'view')) && <a href="#admin-announcements"><Bell/><b>Marketplace announcements</b><small>Send saved updates &amp; notifications to customers or vendors</small></a>}
+            {canAdmin('support', 'view') && <a href="#admin-support"><Headphones/><b>Live support desk</b><small>Collapsible fixed-height customer chat inbox</small></a>}
+            {canAdmin('orders', 'view') && <a href="#admin-orders"><Package/><b>Active order queue</b><small>Update stages, shipping &amp; payment checks cleanly</small></a>}
+            {canAdmin('orders', 'view') && <button type="button" className="admin-quick-action-btn" onClick={() => void openAdminOrderHistory()}><History/><b>Dedicated Order History Page</b><small>Browse &amp; filter all {allFulfilledOrders.length} completed/closed orders</small></button>}
+            {canAdmin('commissions', 'view') && <a href="#admin-commission-profit"><Calendar/><b>Profit calendar</b><small>Filter daily, monthly &amp; date-range commission profit</small></a>}
+            {canAdmin('financial', 'view') && <a href="#admin-payments"><Wallet/><b>Payment verification</b><small>Verify Paystack or confirm incoming bank/crypto payments</small></a>}
+            {canAdmin('settings', 'view') && <a href="#admin-crypto"><Coins/><b>Crypto checkout setup</b><small>Configure USDT, USDC, BTC, ETH &amp; wallet networks</small></a>}
+            {canAdmin('vendors', 'view') && <a href="#admin-vendors"><Store/><b>Manage vendors</b><small>Approve, reject or suspend sellers</small></a>}
+            {canAdmin('products', 'view') && <a href="#admin-products"><ShoppingBag/><b>Manage products</b><small>Add, edit, approve or remove listings</small></a>}
+            {canAdmin('affiliates', 'view') && <a href="#admin-affiliate-marketing"><TrendingUp/><b>Affiliate marketing</b><small>Review applicants, commissions and withdrawals</small></a>}
+            {(canAdmin('deposits', 'view') || canAdmin('financial', 'view')) && <a href="#admin-topups"><Wallet/><b>Wallet top-ups</b><small>Confirm customer bank or Paystack wallet funding</small></a>}
+            {(canAdmin('withdrawals', 'view') || canAdmin('financial', 'view')) && <a href="#admin-withdrawals"><ArrowRight/><b>Withdrawals</b><small>Approve or mark customer &amp; vendor bank payouts</small></a>}
+            {canAdmin('settings', 'view') && <a href="#admin-finance"><ShieldCheck/><b>Fees &amp; commission</b><small>Configure marketplace charges and rates</small></a>}
+          </div>
+        </section>
+      )}
+
+      {(canAdmin('marketing', 'view') || canAdmin('notifications', 'view')) && (
       <section className="panel" id="admin-announcements">
         <div className="panel-title">
           <div>
@@ -4393,12 +4618,14 @@ function App() {
           </div>
           <button type="button" className="secondary-btn" onClick={async()=>{try{const r=await api.get('/api/admin/announcements');setAnnouncementHistory(r.data.announcements||[]);}catch(e){setError(errorText(e));}}}>Refresh history</button>
         </div>
-        <form className="product-form" onSubmit={sendAnnouncement}>
-          <label>Announcement title<input required maxLength={120} value={announcement.title} onChange={e=>setAnnouncement({...announcement,title:e.target.value})} placeholder="Announcement title"/></label>
-          <label>Audience<select value={announcement.audience} onChange={e=>setAnnouncement({...announcement,audience:e.target.value})}>{ANNOUNCEMENT_AUDIENCE_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}</select></label>
-          <label className="full-field">Message<textarea required maxLength={1000} rows={3} value={announcement.message} onChange={e=>setAnnouncement({...announcement,message:e.target.value})} placeholder="Write your announcement..."/></label>
-          <button className="primary-btn" disabled={busy || !announcement.title.trim() || !announcement.message.trim()}>{busy?'Sending...':'Send & publish announcement'}</button>
-        </form>
+        {(canAdmin('notifications', 'create') || canAdmin('marketing', 'create') || canAdmin('marketing', 'manage')) && (
+          <form className="product-form" onSubmit={sendAnnouncement}>
+            <label>Announcement title<input required maxLength={120} value={announcement.title} onChange={e=>setAnnouncement({...announcement,title:e.target.value})} placeholder="Announcement title"/></label>
+            <label>Audience<select value={announcement.audience} onChange={e=>setAnnouncement({...announcement,audience:e.target.value})}>{ANNOUNCEMENT_AUDIENCE_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}</select></label>
+            <label className="full-field">Message<textarea required maxLength={1000} rows={3} value={announcement.message} onChange={e=>setAnnouncement({...announcement,message:e.target.value})} placeholder="Write your announcement..."/></label>
+            <button className="primary-btn" disabled={busy || !announcement.title.trim() || !announcement.message.trim()}>{busy?'Sending...':'Send & publish announcement'}</button>
+          </form>
+        )}
         <h3>Recent announcements ({announcementHistory.length})</h3>
         <div className="admin-scroll-list">
           {announcementHistory.length ? announcementHistory.map((item:any) => {
@@ -4428,7 +4655,9 @@ function App() {
           }) : <p className="muted">No announcements have been sent yet.</p>}
         </div>
       </section>
+      )}
 
+      {canAdmin('support', 'view') && (
       <section className={'panel admin-support-panel' + (adminSupportCollapsed ? ' is-collapsed' : '')} id="admin-support">
         <div className="panel-title">
           <div>
@@ -4522,7 +4751,7 @@ function App() {
                     <div className="support-admin-messages" ref={supportAdminMessagesRef}>
                       {supportMessages.filter(m => m.conversationId === activeSupportConversation).map((m:any) => (
                         <div key={m.id} className={'support-admin-msg is-' + m.sender}>
-                          <small>{m.sender === 'admin' ? 'You (Owner)' : m.sender === 'assistant' ? 'Yakaji AI Assistant' : m.customerName || 'Customer'}</small>
+                          <small>{m.sender === 'admin' ? (isPrimaryOwner ? 'You (Owner)' : (adminProfile?.name || 'Admin Support')) : m.sender === 'assistant' ? 'Yakaji AI Assistant' : m.customerName || 'Customer'}</small>
                           <p>{m.message}</p>
                         </div>
                       ))}
@@ -4576,11 +4805,13 @@ function App() {
           ) : <p className="muted">No support conversations yet.</p>}
         </>}
       </section>
+      )}
 
+      {canAdmin('orders', 'view') && (
       <section className="panel" id="admin-orders">
         <div className="panel-title">
           <div>
-            <span className="eyebrow">OWNER ONLY · ACTIVE ORDER QUEUE</span>
+            <span className="eyebrow">{isPrimaryOwner ? 'OWNER CONTROL · ACTIVE ORDER QUEUE' : 'ORDER MANAGEMENT · ACTIVE QUEUE'}</span>
             <h2>Order Management</h2>
             <p>Active orders in compact collapsible rows. Completed, cancelled and refunded transactions move to Order History.</p>
           </div>
@@ -4596,7 +4827,7 @@ function App() {
             <button type="button" className="secondary-btn" onClick={() => void openAdminOrderHistory()}>
               <History size={15}/> Order History ({allFulfilledOrders.length})
             </button>
-            <button type="button" className="secondary-btn" onClick={loadAdmin}>Refresh orders</button>
+            <button type="button" className="secondary-btn" onClick={() => void loadAdmin()}>Refresh orders</button>
           </div>
         </div>
 
@@ -4637,7 +4868,7 @@ function App() {
           </div>
         </div>
 
-        {activeAdminOrders.length > 0 && (
+        {activeAdminOrders.length > 0 && canAdmin('orders', 'edit') && (
           <div
             className={'admin-bulk-order-bar' + (selectedVisibleOrderIds.length > 0 ? ' has-selection' : '')}
             role="region"
@@ -4738,11 +4969,13 @@ function App() {
           )}
         </div>
       </section>
+      )}
 
+      {canAdmin('financial', 'view') && (
       <section className="panel" id="admin-payments">
         <div className="panel-title">
           <div>
-            <span className="eyebrow">OWNER ONLY · PAYMENT CONTROL</span>
+            <span className="eyebrow">{isPrimaryOwner ? 'OWNER CONTROL · PAYMENT VERIFICATION' : 'FINANCE ADMIN · PAYMENT VERIFICATION'}</span>
             <h2>Order Payment Management</h2>
             <p>Verify received money before fulfilment. Expand any compact row for items, reference and manual review.</p>
           </div>
@@ -4754,7 +4987,7 @@ function App() {
             >
               {showPaidInPayments ? 'Show pending only' : 'Include already paid active orders'}
             </button>
-            <button type="button" className="secondary-btn" onClick={loadAdmin}>Refresh</button>
+            <button type="button" className="secondary-btn" onClick={() => void loadAdmin()}>Refresh</button>
           </div>
         </div>
 
@@ -4791,16 +5024,23 @@ function App() {
           )}
         </div>
 
-        <AdminSendGridPanel
-          emailStatus={emailStatus}
-          onRefresh={refreshEmailStatus}
-          onToggleActivity={saveEmailActivitySettings}
-          onSendTestEmail={sendAdminTestEmail}
-        />
+        {canAdmin('settings', 'view') && (
+          <AdminSendGridPanel
+            emailStatus={emailStatus}
+            onRefresh={refreshEmailStatus}
+            onToggleActivity={saveEmailActivitySettings}
+            onSendTestEmail={sendAdminTestEmail}
+          />
+        )}
       </section>
+      )}
 
-      <AdminProfitCalendar commissionAnalytics={adminAnalytics?.commissionAnalytics} money={money} />
+      {canAdmin('commissions', 'view') && (
+        <AdminProfitCalendar commissionAnalytics={adminAnalytics?.commissionAnalytics} money={money} />
+      )}
 
+      {canAdmin('analytics', 'view') && (
+      <>
       <section className="admin-chart-grid" id="admin-analytics">
         <article className="admin-chart-card admin-chart-wide">
           <div className="admin-chart-head"><div><span className="eyebrow">REVENUE PERFORMANCE</span><h2>Paid revenue by month</h2><p>Last 6 months · verified completed payments only</p></div><span className="chart-key"><i/> Paid revenue</span></div>
@@ -4823,9 +5063,12 @@ function App() {
       </section>
 
       <section className="panel" id="admin-sales-reports"><h2>Sales reports by period</h2><p className="muted">All marketplace vendors and Yakaji Digital Hub owner products are included.</p><div className="category-list">{(['day','week','month','year'] as const).map(period=><button key={period} className={analyticsPeriod===period?'selected':''} onClick={()=>setAnalyticsPeriod(period)}>{period==='day'?'Today':period==='week'?'This week':period==='month'?'This month':'This year'}</button>)}</div><div className="stats-row tabular-nums"><div><small>Orders</small><b>{adminAnalytics?.reports?.[analyticsPeriod]?.orders || 0}</b></div><div><small>Units sold</small><b>{adminAnalytics?.reports?.[analyticsPeriod]?.unitsSold || 0}</b></div><div><small>Gross sales</small><b>{money(adminAnalytics?.reports?.[analyticsPeriod]?.grossSales || 0)}</b></div><div><small>Completed earnings</small><b>{money(adminAnalytics?.reports?.[analyticsPeriod]?.completedEarnings || 0)}</b></div><div><small>Pending sales</small><b>{money(adminAnalytics?.reports?.[analyticsPeriod]?.pendingSales || 0)}</b></div></div><h3>Vendor sales ranking</h3><div className="admin-scroll-list tabular-nums">{(adminAnalytics?.vendorSales || []).map((v:any)=><div className="manage-row" key={v.vendorId}><div className="manage-main"><b>{v.shopName}</b><small>{v.orders} orders · {v.unitsSold} units · Completed {money(v.completedEarnings)}</small></div><b>{money(v.grossSales)}</b></div>)}</div></section>
+      </>
+      )}
 
+      {canAdmin('affiliates', 'view') && (
       <section className="panel" id="admin-affiliate-marketing">
-        <div className="panel-title"><div><span className="eyebrow">OWNER ONLY · AFFILIATE PROGRAM</span><h2>Affiliate Marketing Dashboard</h2><p>One place to monitor affiliate applicants, approved marketers, tracked sales, commissions and withdrawal requests.</p></div><button className="secondary-btn" onClick={loadAdmin}>Refresh affiliate data</button></div>
+        <div className="panel-title"><div><span className="eyebrow">AFFILIATE PROGRAM MANAGEMENT</span><h2>Affiliate Marketing Dashboard</h2><p>One place to monitor affiliate applicants, approved marketers, tracked sales, commissions and withdrawal requests.</p></div><button className="secondary-btn" onClick={() => void loadAdmin()}>Refresh affiliate data</button></div>
         <div className="stats-row tabular-nums">
           <div><small>Affiliate applications</small><b>{Number(affiliateData.summary?.totalApplicants||0)}</b></div>
           <div><small>Awaiting approval</small><b>{Number(affiliateData.summary?.pendingApplicants||0)}</b></div>
@@ -4845,15 +5088,23 @@ function App() {
         {affiliateData.withdrawals?.length ? affiliateData.withdrawals.map((w:any)=><div className="manage-row" key={w.id}><div className="manage-main"><b>{w.affiliateName || w.affiliateEmail || 'Affiliate'} · {money(Number(w.amount||0))}</b><small>{w.bankName || 'Bank not provided'} · {w.accountName || ''} · {w.accountNumber || ''} · Requested {w.createdAt ? new Date(w.createdAt).toLocaleString() : ''}</small></div><span className={'status '+(w.status==='paid'?'approved':w.status==='rejected'?'rejected':'pending')}>{w.status || 'pending'}</span><select aria-label={'Affiliate withdrawal status '+w.id} value={w.status || 'pending'} onChange={e=>updateAffiliateWithdrawal(w.id,e.target.value)}><option value="pending">Pending</option><option value="approved" disabled={w.status!=='pending'}>Approve</option><option value="rejected" disabled={!['pending','approved'].includes(w.status)}>Reject</option><option value="paid" disabled={w.status!=='approved'}>Mark paid</option></select></div>) : <p className="muted">No affiliate withdrawal requests yet.</p>}
         <div className="checkout-note"><b>Affiliate programme:</b> Approved affiliates can access eligible active products, create unique product links, track clicks and verified completed sales, and request bank withdrawals. Each product uses the commission percentage selected by its vendor.</div>
       </section>
+      )}
 
-      <section className="panel" id="admin-products"><div className="panel-title" id="product-editor"><div><h2>{editing ? 'Edit marketplace product' : 'Add a product to Yakaji Digital Hub'}</h2><p>Publish products directly as the marketplace owner. Add photos, videos, options and stock.</p></div>{editing && <button className="secondary-btn" onClick={startNewProduct}>Cancel edit</button>}</div><form className="product-form" onSubmit={saveProduct}><label>Product name<input required value={draft.name} onChange={e => setDraft({...draft,name:e.target.value})} placeholder="Enter product name"/></label><label>Category<select value={draft.category} onChange={e => setDraft({...draft,category:e.target.value})}>{categories.map(x=><option key={x}>{x}</option>)}</select></label><label>Standard price (₦)<input required type="number" min="1" value={draft.price} onChange={e => setDraft({...draft,price:e.target.value})}/></label>
+      {canAdmin('products', 'view') && (
+      <>
+      {(canAdmin('products', 'create') || (editing && canAdmin('products', 'edit'))) && (
+      <section className="panel" id="admin-products"><div className="panel-title" id="product-editor"><div><h2>{editing ? 'Edit marketplace product' : 'Add a product to Yakaji Digital Hub'}</h2><p>Publish products directly to the marketplace. Add photos, videos, options and stock.</p></div>{editing && <button className="secondary-btn" onClick={startNewProduct}>Cancel edit</button>}</div><form className="product-form" onSubmit={saveProduct}><label>Product name<input required value={draft.name} onChange={e => setDraft({...draft,name:e.target.value})} placeholder="Enter product name"/></label><label>Category<select value={draft.category} onChange={e => setDraft({...draft,category:e.target.value})}>{categories.map(x=><option key={x}>{x}</option>)}</select></label><label>Standard price (₦)<input required type="number" min="1" value={draft.price} onChange={e => setDraft({...draft,price:e.target.value})}/></label>
         <label>Discount method<select value={draft.discountMode} onChange={e=>setDraft({...draft,discountMode:e.target.value,discountValue:''})}><option value="none">No discount</option><option value="manual">Enter discount price</option><option value="percentage">Enter discount percentage</option></select></label>
         {draft.discountMode !== 'none' && <label>{draft.discountMode === 'manual' ? 'Discount price (₦)' : 'Discount percentage (%)'}<input required type="number" min="1" max={draft.discountMode === 'percentage' ? 99 : undefined} step="1" value={draft.discountValue} onChange={e=>setDraft({...draft,discountValue:e.target.value})}/><small>{draft.discountMode === 'manual' ? 'Enter the exact sale price. It must be lower than the standard price.' : 'The sale price will be calculated automatically from the standard price.'}</small></label>}
-        {draft.discountMode !== 'none' && <><label>Discount starts (optional)<input type="datetime-local" value={draft.discountStartAt} onChange={e=>setDraft({...draft,discountStartAt:e.target.value})}/></label><label>Discount ends (optional)<input type="datetime-local" value={draft.discountEndAt} onChange={e=>setDraft({...draft,discountEndAt:e.target.value})}/></label></>}<label>Available stock<input required type="number" min="0" value={draft.stock} onChange={e => setDraft({...draft,stock:e.target.value})}/></label><label>Product label<input value={draft.tag} onChange={e => setDraft({...draft,tag:e.target.value})} placeholder="New / Popular / Sale"/></label><label>Options / variations<input value={draft.options} onChange={e => setDraft({...draft,options:e.target.value})} placeholder="Small, Medium, Large or Basic, Pro"/></label><label>Affiliate commission (%)<input type="number" required min="0" max="25" step="1" value={draft.affiliateCommissionPercent} onChange={e => setDraft({...draft,affiliateCommissionPercent:e.target.value})}/><small>Choose 0% to disable affiliate earnings, or 5%–25% to pay an affiliate on verified sales.</small></label>{isAdmin && <label>Marketplace commission (%)<input type="number" min="0" max="100" step="0.1" value={draft.marketplaceCommissionPercent} onChange={e=>setDraft({...draft,marketplaceCommissionPercent:e.target.value})} placeholder={'Use marketplace default: '+(settings?.commissionPercent ?? 8)+'%'}/><small>Owner only. Leave blank to use the current marketplace default of {settings?.commissionPercent ?? 8}%.</small></label>}<label className="full-field">Description<textarea required rows={3} value={draft.description} onChange={e => setDraft({...draft,description:e.target.value})} placeholder="Describe the product clearly"/></label><label className="full-field upload-field"><span><ImagePlus/> Product images and videos (optional when editing)</span><input type="file" multiple accept="image/*,video/mp4,video/webm,video/quicktime" onChange={e => setSelectedFiles(Array.from(e.target.files || []))}/><small>Choose new photos or videos to add. Existing media stays unless you remove it below. Images up to 8MB and videos up to 30MB each.</small>{selectedFiles.length > 0 && <b>{selectedFiles.length} new file(s) selected</b>}{(draft.images.length + draft.videos.length > 0) && <small>{draft.images.length} saved image(s), {draft.videos.length} saved video(s)</small>}</label>{editing && draft.id && <div className="full-field product-media-editor"><b>Current product photos</b><div className="product-media-edit-grid">{(products.find(p=>p.id===draft.id)?.images || []).map((src,index)=><div className="product-media-edit-item" key={draft.images[index] || index}><img src={src} alt={'Product photo '+(index+1)}/><button type="button" className="danger-icon" onClick={()=>setDraft(current=>({...current,images:current.images.filter((_,i)=>i!==index)}))}>Remove photo</button></div>)}</div><small>Photo changes are optional. Removing a photo updates the product gallery when you save.</small></div>}<button className="primary-btn" disabled={busy}>{busy ? 'Saving product...' : editing ? 'Save changes' : 'Publish product'} <UploadCloud size={17}/></button></form>
+        {draft.discountMode !== 'none' && <><label>Discount starts (optional)<input type="datetime-local" value={draft.discountStartAt} onChange={e=>setDraft({...draft,discountStartAt:e.target.value})}/></label><label>Discount ends (optional)<input type="datetime-local" value={draft.discountEndAt} onChange={e=>setDraft({...draft,discountEndAt:e.target.value})}/></label></>}<label>Available stock<input required type="number" min="0" value={draft.stock} onChange={e => setDraft({...draft,stock:e.target.value})}/></label><label>Product label<input value={draft.tag} onChange={e => setDraft({...draft,tag:e.target.value})} placeholder="New / Popular / Sale"/></label><label>Options / variations<input value={draft.options} onChange={e => setDraft({...draft,options:e.target.value})} placeholder="Small, Medium, Large or Basic, Pro"/></label><label>Affiliate commission (%)<input type="number" required min="0" max="25" step="1" value={draft.affiliateCommissionPercent} onChange={e => setDraft({...draft,affiliateCommissionPercent:e.target.value})}/><small>Choose 0% to disable affiliate earnings, or 5%–25% to pay an affiliate on verified sales.</small></label>{isPrimaryOwner && <label>Marketplace commission (%)<input type="number" min="0" max="100" step="0.1" value={draft.marketplaceCommissionPercent} onChange={e=>setDraft({...draft,marketplaceCommissionPercent:e.target.value})} placeholder={'Use marketplace default: '+(settings?.commissionPercent ?? 8)+'%'}/><small>Owner only. Leave blank to use the current marketplace default of {settings?.commissionPercent ?? 8}%.</small></label>}<label className="full-field">Description<textarea required rows={3} value={draft.description} onChange={e => setDraft({...draft,description:e.target.value})} placeholder="Describe the product clearly"/></label><label className="full-field upload-field"><span><ImagePlus/> Product images and videos (optional when editing)</span><input type="file" multiple accept="image/*,video/mp4,video/webm,video/quicktime" onChange={e => setSelectedFiles(Array.from(e.target.files || []))}/><small>Choose new photos or videos to add. Existing media stays unless you remove it below. Images up to 8MB and videos up to 30MB each.</small>{selectedFiles.length > 0 && <b>{selectedFiles.length} new file(s) selected</b>}{(draft.images.length + draft.videos.length > 0) && <small>{draft.images.length} saved image(s), {draft.videos.length} saved video(s)</small>}</label>{editing && draft.id && <div className="full-field product-media-editor"><b>Current product photos</b><div className="product-media-edit-grid">{(products.find(p=>p.id===draft.id)?.images || []).map((src,index)=><div className="product-media-edit-item" key={draft.images[index] || index}><img src={src} alt={'Product photo '+(index+1)}/><button type="button" className="danger-icon" onClick={()=>setDraft(current=>({...current,images:current.images.filter((_,i)=>i!==index)}))}>Remove photo</button></div>)}</div><small>Photo changes are optional. Removing a photo updates the product gallery when you save.</small></div>}<button className="primary-btn" disabled={busy}>{busy ? 'Saving product...' : editing ? 'Save changes' : 'Publish product'} <UploadCloud size={17}/></button></form>
       </section>
+      )}
 
-      <section className="panel"><div className="panel-title"><div><h2>All marketplace products ({products.length})</h2><p>Review, edit product details, photos, pricing, stock and affiliate commission.</p></div><button className="secondary-btn" onClick={setDefaultAffiliateRates} disabled={busy}>Set missing affiliate rates to 5%</button></div><div className="admin-scroll-list">{products.map(p=><div className="manage-row" key={p.id}><div className="mini-product">{p.images?.[0]?<img src={p.images[0]} alt=""/>:<Package/>}</div><div className="manage-main"><b>{p.name}</b><small>{p.vendorName} · {money(p.price)} · Affiliate {Number(p.affiliateCommissionPercent ?? 0)}% · {p.status}</small></div><button onClick={()=>startEdit(p)}>Edit</button>{p.status !== 'approved' && <button onClick={()=>approveProduct(p.id,'approved')}>Approve</button>}<select aria-label={'Product status for '+p.name} value={p.status} onChange={e=>approveProduct(p.id,e.target.value)}><option value="pending">Pending</option><option value="approved">Approved</option><option value="rejected">Rejected</option></select><button className="danger-icon" onClick={()=>deleteProduct(p.id)}><Trash2 size={17}/></button></div>)}</div></section>
+      <section className="panel" id={!canAdmin('products', 'create') ? 'admin-products' : undefined}><div className="panel-title"><div><h2>All marketplace products ({products.length})</h2><p>Review, edit product details, photos, pricing, stock and affiliate commission.</p></div>{isPrimaryOwner && <button className="secondary-btn" onClick={setDefaultAffiliateRates} disabled={busy}>Set missing affiliate rates to 5%</button>}</div><div className="admin-scroll-list">{products.map(p=><div className="manage-row" key={p.id}><div className="mini-product">{p.images?.[0]?<img src={p.images[0]} alt=""/>:<Package/>}</div><div className="manage-main"><b>{p.name}</b><small>{p.vendorName} · {money(p.price)} · Affiliate {Number(p.affiliateCommissionPercent ?? 0)}% · {p.status}</small></div>{canAdmin('products', 'edit') && <button onClick={()=>startEdit(p)}>Edit</button>}{canAdmin('products', 'approve') && p.status !== 'approved' && <button onClick={()=>approveProduct(p.id,'approved')}>Approve</button>}{(canAdmin('products', 'approve') || canAdmin('products', 'manage')) && <select aria-label={'Product status for '+p.name} value={p.status} onChange={e=>approveProduct(p.id,e.target.value)}><option value="pending">Pending</option><option value="approved">Approved</option><option value="rejected">Rejected</option></select>}{canAdmin('products', 'delete') && <button className="danger-icon" onClick={()=>deleteProduct(p.id)}><Trash2 size={17}/></button>}</div>)}</div></section>
+      </>
+      )}
 
+      {canAdmin('vendors', 'view') && (
       <section className="panel" id="admin-vendors">
         <h2>Vendor applications and permissions</h2>
         {vendors.length ? vendors.map(v => {
@@ -4870,12 +5121,14 @@ function App() {
                 <small>{v.description}</small>
               </div>
               <span className={'status ' + v.status}>{v.status}</span>
-              <select value={v.status} onChange={e => approveVendor(v.id, e.target.value)}>
-                <option value="pending">Pending</option>
-                <option value="approved">Approve vendor</option>
-                <option value="rejected">Reject</option>
-                <option value="suspended">Suspend</option>
-              </select>
+              {(canAdmin('vendors', 'approve') || canAdmin('vendors', 'manage')) && (
+                <select value={v.status} onChange={e => approveVendor(v.id, e.target.value)}>
+                  <option value="pending">Pending</option>
+                  <option value="approved">Approve vendor</option>
+                  <option value="rejected">Reject</option>
+                  <option value="suspended">Suspend</option>
+                </select>
+              )}
             </div>
           );
         }) : <p className="muted">No vendor applications yet.</p>}
@@ -4887,11 +5140,13 @@ function App() {
             busy={adminVerifyBusy}
             onConfirmTransfer={confirmAdminVerificationTransfer}
             onReviewVerification={reviewAdminVerification}
-            onRefresh={loadAdmin}
+            onRefresh={async () => { await loadAdmin(); }}
           />
         </div>
       </section>
+      )}
 
+      {canAdmin('marketing', 'view') && (
       <section className="panel" id="admin-coupons"><div className="panel-title"><div><h2>Marketplace coupon management</h2><p>Create coupons that apply to all marketplace products or selected products. Choose an exact expiry date and time.</p></div></div>
         <form className="product-form" onSubmit={saveAdminCoupon}>
           <label>Coupon code<input required minLength={3} maxLength={32} value={adminCouponDraft.code} onChange={e=>setAdminCouponDraft({...adminCouponDraft,code:e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g,'')})} placeholder="e.g. YAKAJI20"/></label>
@@ -4907,20 +5162,34 @@ function App() {
         </form>
         <h3>Marketplace coupons</h3>{adminCoupons.filter(coupon=>coupon.vendorId==='marketplace').length ? adminCoupons.filter(coupon=>coupon.vendorId==='marketplace').map(coupon=><div className="manage-row" key={coupon.id}><div className="manage-main"><b>{coupon.code} · {coupon.discountType==='percentage'?coupon.discountValue+'%':money(Number(coupon.discountValue))} off</b><small>Expires {new Date(coupon.expiresAt).toLocaleString()} · Used {coupon.usedCount || 0}{coupon.usageLimit?' / '+coupon.usageLimit:''}</small></div><span className={'status '+(coupon.status==='active'?'approved':'suspended')}>{new Date(coupon.expiresAt).getTime()<=Date.now()?'expired':coupon.status}</span>{coupon.status==='active' && <button className="secondary-btn" onClick={()=>updateAdminCoupon(coupon.id,'inactive')}>Deactivate</button>}{coupon.status==='inactive' && <button className="secondary-btn" onClick={()=>updateAdminCoupon(coupon.id,'active')}>Activate</button>}<button className="danger-icon" onClick={()=>deleteAdminCoupon(coupon.id)}><Trash2 size={17}/></button></div>) : <p className="muted">No marketplace coupons created yet.</p>}
       </section>
+      )}
 
-      <section className="panel" id="admin-finance"><h2>Marketplace fees &amp; earnings settings</h2><div className="product-form"><label>Customer transfer fee (₦)<input type="number" min="0" value={settings?.customerTransferFee ?? 100} onChange={e=>setSettings(current => ({...normalizeMarketSettings(current),customerTransferFee:Number(e.target.value)}))}/></label><label>Vendor withdrawal fee (₦)<input type="number" min="0" value={settings?.withdrawalFee ?? 100} onChange={e=>setSettings(current => ({...normalizeMarketSettings(current),withdrawalFee:Number(e.target.value)}))}/></label><label>Default marketplace commission (%)<input type="number" min="0" max="100" step="0.1" value={settings?.commissionPercent ?? 8} onChange={e=>setSettings(current => ({...normalizeMarketSettings(current),commissionPercent:Number(e.target.value)}))}/><small>Default is 8%. The owner can override this percentage on individual products.</small></label><label>Wallet funding fee (₦)<input type="number" value="100" readOnly/><small>Fixed at ₦100 for every wallet funding request.</small></label><label>Customer cashback (%)<input type="number" min="0" max="100" step="0.1" value={settings?.cashbackPercent ?? 1} onChange={e=>setSettings(current => ({...normalizeMarketSettings(current),cashbackPercent:Number(e.target.value)}))}/></label><button className="primary-btn" onClick={saveSettings}>Save marketplace settings</button></div><p className="muted">Cashback percentage is stored as a setting; customer wallet crediting is not enabled in this release.</p></section>
-      <AdminCryptoPanel
-        cryptoSettings={cryptoSettings}
-        onChangeCryptoSettings={setCryptoSettings}
-        onSaveCryptoSettings={saveAdminCryptoSettings}
-        onSyncGoogleRate={syncAdminGoogleCryptoRate}
-        saving={cryptoSettingsBusy}
-        syncingRate={cryptoRateSyncBusy}
-      />
-      <section className="panel" id="admin-vendor-funding"><h2>Fund a vendor wallet</h2><p className="muted">As marketplace owner, manually add any amount to an approved vendor&apos;s spendable wallet balance.</p><form className="product-form" onSubmit={fundVendorWallet}><label>Vendor<select required value={vendorCreditForm.vendorId} onChange={e=>setVendorCreditForm({...vendorCreditForm,vendorId:e.target.value})}><option value="">Select approved vendor</option>{vendors.filter(v=>v.status==='approved').map(v=><option key={v.id} value={v.id}>{v.shopName} — {v.email}</option>)}</select></label><label>Amount to add (₦)<input type="number" min="1" max="10000000" required value={vendorCreditForm.amount} onChange={e=>setVendorCreditForm({...vendorCreditForm,amount:e.target.value})}/></label><button className="primary-btn" disabled={busy || !vendorCreditForm.vendorId}>Add money to vendor wallet</button></form></section>
-      <section className="panel" id="admin-topups"><h2>Customer wallet top-up requests</h2><p className="muted">Review all incoming wallet funding. For manual bank transfers, confirm only after the money is received in your bank account. For Paystack, use server-side verification: the wallet is credited only when Paystack confirms success and the amount, currency and reference match. If Paystack still reports pending or failed, the request stays pending and no credit is made. Rejecting a request never credits the wallet.</p>{walletTopups.length ? walletTopups.map(t=><div className="manage-row" key={t.id}><div className="manage-main"><b>{t.userName || t.email || 'Customer'} · {money(t.amount)} wallet credit</b><small>{t.role} · {t.email || 'No email'} · {t.paymentMethod} · Fee {money(t.fee)} · Total received {money(t.total)} · {new Date(t.createdAt).toLocaleString()}</small><small>Reference: {t.id}{t.paystackReference ? ' · Paystack reference: '+t.paystackReference : ''} · Status: {t.status}</small></div>{t.status==='pending' && <>{t.paymentMethod==='Bank transfer' ? <button className="primary-btn" onClick={()=>confirmWalletTopup(t.id)}>Confirm received transfer &amp; credit</button> : t.paymentMethod==='Paystack' ? <button className="primary-btn" onClick={()=>confirmWalletTopup(t.id)}>Verify Paystack &amp; credit if successful</button> : null}<button className="secondary-btn" onClick={()=>rejectWalletTopup(t.id)}>Reject request</button></>}<span className={'status '+(t.status==='completed'?'approved':t.status)}>{t.status}</span></div>) : <p className="muted">No customer wallet top-up requests.</p>}</section>
-      <section className="panel" id="admin-customer-funding"><h2>Manually fund a customer wallet</h2><p className="muted">As marketplace owner, select a customer and add any amount directly to their spendable wallet balance. This is separate from vendor wallet funding and customer top-up requests.</p><form className="product-form" onSubmit={fundCustomerWallet}><label>Customer<select required value={customerCreditForm.customerId} onChange={e=>setCustomerCreditForm({...customerCreditForm,customerId:e.target.value})}><option value="">Select customer account</option>{adminUsers.filter(u=>u.vendorStatus==='customer').map(u=><option key={u.id} value={u.id}>{u.fullName || 'Customer'} — {u.email || u.id}</option>)}</select></label><label>Amount to add (₦)<input type="number" min="1" max="10000000" required value={customerCreditForm.amount} onChange={e=>setCustomerCreditForm({...customerCreditForm,amount:e.target.value})} placeholder="Enter amount"/></label><button type="submit" className="primary-btn" disabled={busy || !customerCreditForm.customerId || !customerCreditForm.amount}>Manually add money to customer wallet</button></form><p className="checkout-note">Customer accounts appear after they sign in and open their profile. Manual credits are recorded in wallet transaction history.</p></section>
-      <section className="panel" id="admin-withdrawals"><h2>Customer &amp; vendor bank withdrawals</h2><p className="muted">Review customer wallet withdrawals and vendor sales withdrawals separately. Approve a pending request before marking it paid. Rejecting a customer request automatically returns the reserved amount and fee to the customer&apos;s wallet. Bank transfers are completed manually by the owner.</p>{withdrawals.length?withdrawals.map(w=><div className="manage-row" key={w.id}><div className="manage-main"><b>{w.withdrawalType==='customer' ? (w.customerName || w.email || 'Customer') : (w.shopName || 'Vendor')} · {money(w.amount)}</b><small>{w.withdrawalType==='customer' ? 'CUSTOMER WALLET' : 'VENDOR SALES'} · {w.bankName} · {w.accountNumber} · {w.accountName}</small><small>Fee {money(w.fee)} · {w.withdrawalType==='customer' ? 'Customer receives' : 'Vendor receives'} {money(w.netAmount ?? Math.max(0,Number(w.amount)-Number(w.fee)))}</small></div><span className={'status '+(w.status==='paid'?'approved':w.status)}>{w.status}</span><select value={w.status} onChange={e=>updateWithdrawal(w.id,e.target.value)}><option value="pending">Pending</option><option value="approved" disabled={w.status!=='pending'}>Approve</option><option value="rejected" disabled={!['pending','approved'].includes(w.status)}>Reject</option><option value="paid" disabled={w.status!=='approved'}>Mark paid</option></select></div>):<p className="muted">No withdrawal requests.</p>}</section>
+      {canAdmin('settings', 'view') && (
+        <section className="panel" id="admin-finance"><h2>Marketplace fees &amp; earnings settings</h2><div className="product-form"><label>Customer transfer fee (₦)<input type="number" min="0" value={settings?.customerTransferFee ?? 100} onChange={e=>setSettings(current => ({...normalizeMarketSettings(current),customerTransferFee:Number(e.target.value)}))}/></label><label>Vendor withdrawal fee (₦)<input type="number" min="0" value={settings?.withdrawalFee ?? 100} onChange={e=>setSettings(current => ({...normalizeMarketSettings(current),withdrawalFee:Number(e.target.value)}))}/></label><label>Default marketplace commission (%)<input type="number" min="0" max="100" step="0.1" value={settings?.commissionPercent ?? 8} onChange={e=>setSettings(current => ({...normalizeMarketSettings(current),commissionPercent:Number(e.target.value)}))}/><small>Default is 8%. The owner can override this percentage on individual products.</small></label><label>Wallet funding fee (₦)<input type="number" value="100" readOnly/><small>Fixed at ₦100 for every wallet funding request.</small></label><label>Customer cashback (%)<input type="number" min="0" max="100" step="0.1" value={settings?.cashbackPercent ?? 1} onChange={e=>setSettings(current => ({...normalizeMarketSettings(current),cashbackPercent:Number(e.target.value)}))}/></label><button className="primary-btn" onClick={saveSettings}>Save marketplace settings</button></div><p className="muted">Cashback percentage is stored as a setting; customer wallet crediting is not enabled in this release.</p></section>
+      )}
+      {canAdmin('settings', 'view') && (
+        <AdminCryptoPanel
+          cryptoSettings={cryptoSettings}
+          onChangeCryptoSettings={setCryptoSettings}
+          onSaveCryptoSettings={saveAdminCryptoSettings}
+          onSyncGoogleRate={syncAdminGoogleCryptoRate}
+          saving={cryptoSettingsBusy}
+          syncingRate={cryptoRateSyncBusy}
+        />
+      )}
+      {(canAdmin('wallet', 'create') || canAdmin('wallet', 'manage')) && (
+        <section className="panel" id="admin-vendor-funding"><h2>Fund a vendor wallet</h2><p className="muted">Manually add funds to an approved vendor&apos;s spendable wallet balance.</p><form className="product-form" onSubmit={fundVendorWallet}><label>Vendor<select required value={vendorCreditForm.vendorId} onChange={e=>setVendorCreditForm({...vendorCreditForm,vendorId:e.target.value})}><option value="">Select approved vendor</option>{vendors.filter(v=>v.status==='approved').map(v=><option key={v.id} value={v.id}>{v.shopName} — {v.email}</option>)}</select></label><label>Amount to add (₦)<input type="number" min="1" max="10000000" required value={vendorCreditForm.amount} onChange={e=>setVendorCreditForm({...vendorCreditForm,amount:e.target.value})}/></label><button className="primary-btn" disabled={busy || !vendorCreditForm.vendorId}>Add money to vendor wallet</button></form></section>
+      )}
+      {(canAdmin('deposits', 'view') || canAdmin('financial', 'view')) && (
+        <section className="panel" id="admin-topups"><h2>Customer wallet top-up requests</h2><p className="muted">Review all incoming wallet funding. For manual bank transfers, confirm only after the money is received in your bank account. For Paystack, use server-side verification: the wallet is credited only when Paystack confirms success and the amount, currency and reference match. If Paystack still reports pending or failed, the request stays pending and no credit is made. Rejecting a request never credits the wallet.</p>{walletTopups.length ? walletTopups.map(t=><div className="manage-row" key={t.id}><div className="manage-main"><b>{t.userName || t.email || 'Customer'} · {money(t.amount)} wallet credit</b><small>{t.role} · {t.email || 'No email'} · {t.paymentMethod} · Fee {money(t.fee)} · Total received {money(t.total)} · {new Date(t.createdAt).toLocaleString()}</small><small>Reference: {t.id}{t.paystackReference ? ' · Paystack reference: '+t.paystackReference : ''} · Status: {t.status}</small></div>{t.status==='pending' && <>{t.paymentMethod==='Bank transfer' ? <button className="primary-btn" onClick={()=>confirmWalletTopup(t.id)}>Confirm received transfer &amp; credit</button> : t.paymentMethod==='Paystack' ? <button className="primary-btn" onClick={()=>confirmWalletTopup(t.id)}>Verify Paystack &amp; credit if successful</button> : null}<button className="secondary-btn" onClick={()=>rejectWalletTopup(t.id)}>Reject request</button></>}<span className={'status '+(t.status==='completed'?'approved':t.status)}>{t.status}</span></div>) : <p className="muted">No customer wallet top-up requests.</p>}</section>
+      )}
+      {(canAdmin('wallet', 'create') || canAdmin('wallet', 'manage')) && (
+        <section className="panel" id="admin-customer-funding"><h2>Manually fund a customer wallet</h2><p className="muted">Select a customer and add funds directly to their spendable wallet balance. This is separate from vendor wallet funding and customer top-up requests.</p><form className="product-form" onSubmit={fundCustomerWallet}><label>Customer<select required value={customerCreditForm.customerId} onChange={e=>setCustomerCreditForm({...customerCreditForm,customerId:e.target.value})}><option value="">Select customer account</option>{adminUsers.filter(u=>u.vendorStatus==='customer').map(u=><option key={u.id} value={u.id}>{u.fullName || 'Customer'} — {u.email || u.id}</option>)}</select></label><label>Amount to add (₦)<input type="number" min="1" max="10000000" required value={customerCreditForm.amount} onChange={e=>setCustomerCreditForm({...customerCreditForm,amount:e.target.value})} placeholder="Enter amount"/></label><button type="submit" className="primary-btn" disabled={busy || !customerCreditForm.customerId || !customerCreditForm.amount}>Manually add money to customer wallet</button></form><p className="checkout-note">Customer accounts appear after they sign in and open their profile. Manual credits are recorded in wallet transaction history.</p></section>
+      )}
+      {(canAdmin('withdrawals', 'view') || canAdmin('financial', 'view')) && (
+        <section className="panel" id="admin-withdrawals"><h2>Customer &amp; vendor bank withdrawals</h2><p className="muted">Review customer wallet withdrawals and vendor sales withdrawals separately. Approve a pending request before marking it paid. Rejecting a customer request automatically returns the reserved amount and fee to the customer&apos;s wallet. Bank transfers are completed manually by the owner.</p>{withdrawals.length?withdrawals.map(w=><div className="manage-row" key={w.id}><div className="manage-main"><b>{w.withdrawalType==='customer' ? (w.customerName || w.email || 'Customer') : (w.shopName || 'Vendor')} · {money(w.amount)}</b><small>{w.withdrawalType==='customer' ? 'CUSTOMER WALLET' : 'VENDOR SALES'} · {w.bankName} · {w.accountNumber} · {w.accountName}</small><small>Fee {money(w.fee)} · {w.withdrawalType==='customer' ? 'Customer receives' : 'Vendor receives'} {money(w.netAmount ?? Math.max(0,Number(w.amount)-Number(w.fee)))}</small></div><span className={'status '+(w.status==='paid'?'approved':w.status)}>{w.status}</span><select value={w.status} onChange={e=>updateWithdrawal(w.id,e.target.value)}><option value="pending">Pending</option><option value="approved" disabled={w.status!=='pending'}>Approve</option><option value="rejected" disabled={!['pending','approved'].includes(w.status)}>Reject</option><option value="paid" disabled={w.status!=='approved'}>Mark paid</option></select></div>):<p className="muted">No withdrawal requests.</p>}</section>
+      )}
+      {canAdmin('customers', 'view') && (
       <section className="panel" id="admin-users">
         <div className="panel-title">
           <div>
@@ -5066,7 +5335,7 @@ function App() {
                         );
                       })()}
 
-                      {!isOwnerRow && (
+                      {!isOwnerRow && (isPrimaryOwner || canAdmin('customers', 'manage')) && (
                         <div className="admin-user-subbox admin-user-security-box">
                           <div className="admin-user-security-head">
                             <div>
@@ -5129,7 +5398,9 @@ function App() {
           })()}
         </div>
       </section>
+      )}
 
+      {isPrimaryOwner && (
       <section className="panel" id="admin-security">
         <div className="panel-title">
           <div>
@@ -5155,7 +5426,9 @@ function App() {
           </form>
         )}
       </section>
+      )}
 
+      {isPrimaryOwner && (
       <section className="panel" id="admin-backups">
         <div className="panel-title">
           <div>
@@ -5189,7 +5462,9 @@ function App() {
           )}
         </div>
       </section>
+      )}
 
+      {canAdmin('orders', 'view') && (
       <section className="panel" id="admin-order-history">
         <div className="panel-title">
           <div>
@@ -5237,6 +5512,7 @@ function App() {
           </div>
         )}
       </section>
+      )}
       </>}
     </main>}
 
@@ -5245,7 +5521,7 @@ function App() {
         {isAdmin && <button className="back-link" onClick={() => void openAdmin()}><ArrowLeft size={16}/> Back to Admin Dashboard</button>}
         <button className="back-link" onClick={navigateHome}>Marketplace Home</button>
       </div>
-      {!isAdmin ? (
+      {!(isAdmin && canAdmin('orders', 'view')) ? (
         <div className="panel centered">
           <Package size={40}/>
           <h2>Page unavailable</h2>
@@ -5267,7 +5543,7 @@ function App() {
               <button type="button" className="secondary-btn" onClick={() => void openAdmin()}>
                 <LayoutDashboard size={16}/> Admin Overview
               </button>
-              <button type="button" className="secondary-btn" onClick={loadAdmin}>
+              <button type="button" className="secondary-btn" onClick={() => void loadAdmin()}>
                 <TrendingUp size={16}/> Refresh archive
               </button>
             </div>
@@ -5706,7 +5982,7 @@ function App() {
     )}
     {error && <div className="alert-error"><span>{error}</span><button onClick={()=>setError('')}><X size={16}/></button></div>}
     {notice && <div className="toast"><CheckCircle2 size={18}/>{notice}</div>}
-    {!isAdmin && page !== 'support' && page !== 'login' && page !== 'signup' && page !== 'reset-password' && <button type="button" className="floating-support-help" onClick={()=>setPage('support')} aria-label="Open customer support"><MessageCircle size={18}/><span>Live Support</span></button>}
+    {!isAdmin && page !== 'support' && page !== 'login' && page !== 'signup' && page !== 'reset-password' && page !== 'admin-invite' && <button type="button" className="floating-support-help" onClick={()=>setPage('support')} aria-label="Open customer support"><MessageCircle size={18}/><span>Live Support</span></button>}
     <footer className="footer">
       <div className="footer-box">
         <div className="footer-inner">

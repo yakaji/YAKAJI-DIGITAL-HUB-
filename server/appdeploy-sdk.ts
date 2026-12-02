@@ -17,6 +17,8 @@ import {
   supabaseWriteMediaAsset,
 } from './supabase-store.ts';
 
+import type { ResolvedAdminContext } from '../src/utils/multiAdmin';
+
 export type AuthUser = {
   userId: string;
   email?: string;
@@ -24,6 +26,12 @@ export type AuthUser = {
   picture?: string;
   role?: string;
   isAdmin?: boolean;
+  isPrimaryOwner?: boolean;
+  adminId?: string;
+  adminRoleId?: string;
+  adminRoleName?: string;
+  sessionVersion?: number;
+  adminSessionIssuedAt?: number;
   supabaseAuthId?: string;
 };
 
@@ -34,6 +42,7 @@ export type RouteContext = {
   query: Record<string, string>;
   body: unknown;
   user?: AuthUser;
+  adminContext?: ResolvedAdminContext;
 };
 
 export type RouteResult = {

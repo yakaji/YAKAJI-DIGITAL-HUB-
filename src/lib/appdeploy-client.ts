@@ -10,6 +10,25 @@ import {
   validateSignUpInput,
   type MappedSupabaseAuthError,
 } from '../utils/supabaseAuth';
+import type {
+  AdminAccountRecord,
+  AdminActivityLogRecord,
+  AdminInvitationRecord,
+  AdminLoginEventRecord,
+  AdminNotificationEventType,
+  AdminPermissionMatrix,
+  AdminRoleRecord,
+  CategoryPermissions,
+  PermissionCategory,
+  ResolvedAdminContext,
+} from '../utils/multiAdmin';
+
+export type TwoFactorChallenge = {
+  challengeId: string;
+  method: 'totp' | 'email_otp';
+  email: string;
+  message?: string;
+};
 
 export type AuthUser = {
   userId: string;
@@ -18,6 +37,12 @@ export type AuthUser = {
   picture?: string;
   role?: string;
   isAdmin?: boolean;
+  isPrimaryOwner?: boolean;
+  adminId?: string;
+  adminRoleId?: string;
+  adminRoleName?: string;
+  sessionVersion?: number;
+  adminProfile?: ResolvedAdminContext;
   supabaseAuthId?: string;
   redirectTo?: string;
 };
@@ -28,6 +53,11 @@ type AuthResponse = {
   redirectTo?: string;
   message?: string;
   isNewAccount?: boolean;
+  adminProfile?: ResolvedAdminContext;
+  requiresTwoFactor?: boolean;
+  challengeId?: string;
+  method?: 'totp' | 'email_otp';
+  email?: string;
 };
 
 export type SupabaseSignUpOutcome =
@@ -35,9 +65,14 @@ export type SupabaseSignUpOutcome =
   | { status: 'confirmation_required'; email: string; message: string };
 
 export class SupabaseAuthActionError extends Error {
-  code: MappedSupabaseAuthError['code'] | 'ADMIN_SETUP_REQUIRED' | 'VALIDATION_ERROR';
+  code:
+    | MappedSupabaseAuthError['code']
+    | 'ADMIN_SETUP_REQUIRED'
+    | 'TWO_FACTOR_REQUIRED'
+    | 'VALIDATION_ERROR';
   offerSignIn: boolean;
   offerResendConfirmation: boolean;
+  twoFactorChallenge?: TwoFactorChallenge;
 
   constructor(
     message: string,
@@ -45,6 +80,7 @@ export class SupabaseAuthActionError extends Error {
       code?: SupabaseAuthActionError['code'];
       offerSignIn?: boolean;
       offerResendConfirmation?: boolean;
+      twoFactorChallenge?: TwoFactorChallenge;
     }
   ) {
     super(message);
@@ -52,6 +88,7 @@ export class SupabaseAuthActionError extends Error {
     this.code = opts?.code || 'GENERIC';
     this.offerSignIn = Boolean(opts?.offerSignIn);
     this.offerResendConfirmation = Boolean(opts?.offerResendConfirmation);
+    this.twoFactorChallenge = opts?.twoFactorChallenge;
   }
 }
 
@@ -155,6 +192,7 @@ export async function exchangeSupabaseSession(
   }
   const nextUser: AuthUser = {
     ...loggedIn,
+    ...(res.data?.adminProfile ? { adminProfile: res.data.adminProfile } : {}),
     ...(res.data?.redirectTo ? { redirectTo: res.data.redirectTo } : {}),
   };
   setSessionState(nextUser, res.data?.token || null);
@@ -270,6 +308,21 @@ export async function signInWithSupabaseEmail(input: {
   // Fallback to server-side / admin credential verification
   try {
     const res = await request<AuthResponse>('POST', '/api/auth/login', { email, password });
+    if (res.data?.requiresTwoFactor && res.data?.challengeId) {
+      const challenge: TwoFactorChallenge = {
+        challengeId: String(res.data.challengeId),
+        method: res.data.method === 'totp' ? 'totp' : 'email_otp',
+        email: String(res.data.email || email),
+        message: res.data.message,
+      };
+      throw new SupabaseAuthActionError(
+        res.data?.message || 'Enter your 6-digit security verification code.',
+        {
+          code: 'TWO_FACTOR_REQUIRED',
+          twoFactorChallenge: challenge,
+        }
+      );
+    }
     const loggedIn = res.data?.user;
     if (!loggedIn?.userId) {
       throw new SupabaseAuthActionError('Invalid email or password.', {
@@ -278,11 +331,15 @@ export async function signInWithSupabaseEmail(input: {
     }
     const nextUser: AuthUser = {
       ...loggedIn,
+      ...(res.data?.adminProfile ? { adminProfile: res.data.adminProfile } : {}),
       ...(res.data?.redirectTo ? { redirectTo: res.data.redirectTo } : {}),
     };
     setSessionState(nextUser, res.data?.token || null);
     return nextUser;
   } catch (err: any) {
+    if (err instanceof SupabaseAuthActionError && err.code === 'TWO_FACTOR_REQUIRED') {
+      throw err;
+    }
     const classified = classifyBackendLoginError(err);
     if (classified.code === 'ADMIN_SETUP_REQUIRED') {
       throw new SupabaseAuthActionError(classified.message, {
@@ -301,6 +358,34 @@ export async function signInWithSupabaseEmail(input: {
       code: 'GENERIC',
     });
   }
+}
+
+export async function verifyAdminTwoFactor(input: {
+  challengeId: string;
+  code: string;
+}): Promise<AuthUser> {
+  const challengeId = String(input.challengeId || '').trim();
+  const code = String(input.code || '').trim();
+  if (!challengeId || !/^\d{6}$/.test(code)) {
+    throw new SupabaseAuthActionError('Enter the 6-digit verification code.', {
+      code: 'VALIDATION_ERROR',
+    });
+  }
+  const res = await request<AuthResponse>('POST', '/api/auth/2fa/verify', {
+    challengeId,
+    code,
+  });
+  const loggedIn = res.data?.user;
+  if (!loggedIn?.userId) {
+    throw new SupabaseAuthActionError('Two-factor verification failed.');
+  }
+  const nextUser: AuthUser = {
+    ...loggedIn,
+    ...(res.data?.adminProfile ? { adminProfile: res.data.adminProfile } : {}),
+    ...(res.data?.redirectTo ? { redirectTo: res.data.redirectTo } : {}),
+  };
+  setSessionState(nextUser, res.data?.token || null);
+  return nextUser;
 }
 
 export async function completeAdminSetup(input: {
@@ -444,7 +529,7 @@ export async function updateSupabasePassword(input: {
   return null;
 }
 
-type ModalMode = 'login' | 'register' | 'verify-email' | 'forgot' | 'admin-setup';
+type ModalMode = 'login' | 'register' | 'verify-email' | 'forgot' | 'admin-setup' | 'admin-2fa';
 
 function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise<AuthUser> {
   return new Promise((resolve, reject) => {
@@ -455,6 +540,7 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
     let accountSetupEmail = '';
     let pendingVerifyEmail = '';
     let offerResendEmail = '';
+    let activeChallenge: TwoFactorChallenge | null = null;
     let busy = false;
 
     const overlay = document.createElement('div');
@@ -537,6 +623,11 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
           <input id="yakaji-auth-confirm" type="password" autocomplete="new-password" placeholder="Re-enter password" style="min-height:42px;padding:9px 11px;border:1px solid #dfe8e0;border-radius:8px;font-size:13px;width:100%;box-sizing:border-box;" />
         </label>
 
+        <label id="yakaji-field-2fa" style="display:none;gap:5px;font-size:11px;font-weight:700;color:#405348;">
+          6-digit verification code *
+          <input id="yakaji-auth-2fa" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="000000" style="min-height:44px;padding:9px 11px;border:1px solid #dfe8e0;border-radius:8px;font-size:18px;letter-spacing:0.25em;text-align:center;font-weight:700;width:100%;box-sizing:border-box;" />
+        </label>
+
         <button type="submit" id="yakaji-auth-submit" style="min-height:44px;border:0;border-radius:10px;background:#087b50;color:#fff;font-size:13px;font-weight:800;cursor:pointer;margin-top:2px;">Sign In</button>
       </form>
 
@@ -576,6 +667,8 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
     const togglePwBtn = card.querySelector('#yakaji-toggle-pw') as HTMLButtonElement;
     const fieldConfirm = card.querySelector('#yakaji-field-confirm') as HTMLElement;
     const confirmInput = card.querySelector('#yakaji-auth-confirm') as HTMLInputElement;
+    const field2fa = card.querySelector('#yakaji-field-2fa') as HTMLElement;
+    const twoFaInput = card.querySelector('#yakaji-auth-2fa') as HTMLInputElement;
     const submitBtn = card.querySelector('#yakaji-auth-submit') as HTMLButtonElement;
     const backToLoginWrap = card.querySelector('#yakaji-back-to-login') as HTMLElement;
     const backToLoginBtn = card.querySelector('#yakaji-btn-back-login') as HTMLButtonElement;
@@ -599,8 +692,9 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
       const isVerify = mode === 'verify-email';
       const isForgot = mode === 'forgot';
       const isAdminSetup = mode === 'admin-setup';
+      const is2fa = mode === 'admin-2fa';
 
-      tabsEl.style.display = isAdminSetup || isForgot || isVerify ? 'none' : 'grid';
+      tabsEl.style.display = isAdminSetup || isForgot || isVerify || is2fa ? 'none' : 'grid';
       tabLoginBtn.style.background = isLogin ? '#fff' : 'transparent';
       tabLoginBtn.style.color = isLogin ? '#087b50' : '#53655b';
       tabLoginBtn.style.boxShadow = isLogin ? '0 1px 4px rgba(0,0,0,0.08)' : 'none';
@@ -617,7 +711,7 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
       nameInput.required = isRegister;
       fieldPhoneWrap.style.display = isRegister ? 'grid' : 'none';
 
-      const showPasswordField = !isForgot && !isVerify;
+      const showPasswordField = !isForgot && !isVerify && !is2fa;
       fieldPassword.style.display = showPasswordField ? 'grid' : 'none';
       passwordInput.required = showPasswordField;
       forgotBtn.style.display = isLogin ? 'inline-block' : 'none';
@@ -626,14 +720,25 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
       fieldConfirm.style.display = showConfirmField ? 'grid' : 'none';
       confirmInput.required = showConfirmField;
 
-      emailInput.readOnly = isAdminSetup;
-      emailInput.style.background = isAdminSetup ? '#f5f8f6' : '#fff';
+      field2fa.style.display = is2fa ? 'grid' : 'none';
+      twoFaInput.required = is2fa;
+
+      emailInput.readOnly = isAdminSetup || is2fa;
+      emailInput.style.background = isAdminSetup || is2fa ? '#f5f8f6' : '#fff';
 
       if (isVerify) {
         titleEl.textContent = 'Check your email';
         subtitleEl.textContent = 'One quick confirmation step before signing in.';
         verifyTextEl.textContent = `We sent a confirmation link to ${pendingVerifyEmail}. Click the link inside your inbox, then return here to sign in.`;
         if (!preserveInfo) showInfo('');
+      } else if (is2fa) {
+        titleEl.textContent = 'Two-factor security check';
+        subtitleEl.textContent = activeChallenge?.method === 'totp'
+          ? 'Enter the 6-digit code from your authenticator app.'
+          : `Enter the 6-digit verification code sent to ${activeChallenge?.email || emailInput.value}.`;
+        if (activeChallenge?.email) emailInput.value = activeChallenge.email;
+        submitBtn.textContent = 'Verify Code & Sign In';
+        if (!preserveInfo) showInfo(activeChallenge?.message || 'Enter your 6-digit code to finish signing in.');
       } else if (isRegister) {
         titleEl.textContent = 'Create your customer account';
         subtitleEl.textContent = 'Your profile, wallet, and marketplace orders are saved securely.';
@@ -666,7 +771,7 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
         if (!preserveInfo) showInfo('');
       }
 
-      backToLoginWrap.hidden = !isAdminSetup && !isForgot && !isVerify;
+      backToLoginWrap.hidden = !isAdminSetup && !isForgot && !isVerify && !is2fa;
     };
 
     syncUi();
@@ -828,6 +933,33 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
         return;
       }
 
+      if (mode === 'admin-2fa') {
+        if (!activeChallenge) {
+          showError('Verification challenge expired. Please sign in again.');
+          return;
+        }
+        busy = true;
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Verifying code...';
+        try {
+          const verifiedUser = await verifyAdminTwoFactor({
+            challengeId: activeChallenge.challengeId,
+            code: twoFaInput.value,
+          });
+          overlay.remove();
+          resolve(verifiedUser);
+        } catch (err: any) {
+          showError(err?.message || 'Invalid verification code.');
+        } finally {
+          busy = false;
+          submitBtn.disabled = false;
+          if (submitBtn.isConnected && mode === 'admin-2fa') {
+            submitBtn.textContent = 'Verify Code & Sign In';
+          }
+        }
+        return;
+      }
+
       busy = true;
       submitBtn.disabled = true;
       const originalLabel = submitBtn.textContent || 'Continue';
@@ -865,6 +997,13 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
             syncUi();
             confirmInput.value = password;
             showInfo('Confirm your password below and click "Save Password & Sign In".');
+          } else if (err.code === 'TWO_FACTOR_REQUIRED' && err.twoFactorChallenge) {
+            activeChallenge = err.twoFactorChallenge;
+            mode = 'admin-2fa';
+            twoFaInput.value = '';
+            syncUi(true);
+            showInfo(err.message);
+            twoFaInput.focus();
           } else {
             offerResendEmail = err.offerResendConfirmation ? email : '';
             showError(err.message, {
@@ -878,7 +1017,7 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
       } finally {
         busy = false;
         submitBtn.disabled = false;
-        if (submitBtn.isConnected && mode !== 'admin-setup' && mode !== 'verify-email') {
+        if (submitBtn.isConnected && mode !== 'admin-setup' && mode !== 'verify-email' && mode !== 'admin-2fa') {
           submitBtn.textContent = originalLabel;
         }
       }
@@ -890,7 +1029,12 @@ export const auth = {
   async getUser(): Promise<AuthUser | null> {
     try {
       const res = await request<AuthResponse>('GET', '/api/auth/me');
-      const user = res.data?.user || null;
+      const user = res.data?.user
+        ? {
+            ...res.data.user,
+            ...(res.data.adminProfile ? { adminProfile: res.data.adminProfile } : {}),
+          }
+        : null;
       setSessionState(user, res.data?.token || null);
       return user;
     } catch {
@@ -934,6 +1078,214 @@ export const propertyApi = {
   unlike: (propertyId: string) => request<{ liked: boolean; propertyId: string; likedPropertyIds: string[] }>('DELETE', `/api/properties/${encodeURIComponent(propertyId)}/like`),
   profileSummary: () => request<{ likedProperties: any[]; listedProperties: any[]; likedPropertyIds: string[]; supabaseUserId?: string; storage: 'supabase' | 'local_fallback' }>('GET', '/api/profile/properties'),
   uploadImage: (payload: { fileName: string; contentType: string; base64: string }) => request<{ path: string; url: string }>('POST', '/api/properties/upload-image', payload),
+};
+
+export const adminInviteApi = {
+  verify: (token: string) =>
+    request<{
+      valid: boolean;
+      invitation: {
+        id: string;
+        fullName: string;
+        email: string;
+        username: string;
+        roleName: string;
+        expiresAt: string;
+        invitedByName: string;
+      };
+    }>('GET', `/api/admin-invites/verify?token=${encodeURIComponent(token)}`),
+  accept: async (payload: { token: string; password: string; confirmPassword: string }): Promise<AuthUser> => {
+    const res = await request<AuthResponse>('POST', '/api/admin-invites/accept', payload);
+    const loggedIn = res.data?.user;
+    if (!loggedIn?.userId) {
+      throw new Error('Could not complete administrator invitation activation.');
+    }
+    const nextUser: AuthUser = {
+      ...loggedIn,
+      ...(res.data?.adminProfile ? { adminProfile: res.data.adminProfile } : {}),
+      ...(res.data?.redirectTo ? { redirectTo: res.data.redirectTo } : {}),
+    };
+    setSessionState(nextUser, res.data?.token || null);
+    return nextUser;
+  },
+};
+
+export type OwnerOverviewResponse = {
+  metrics: {
+    totalAdministrators: number;
+    activeAdministrators: number;
+    suspendedAdministrators: number;
+    pendingInvitations: number;
+    totalRoles: number;
+    customRoles: number;
+  };
+  recentLogins: AdminLoginEventRecord[];
+  recentPermissionChanges: AdminActivityLogRecord[];
+  recentSensitiveActivities: AdminActivityLogRecord[];
+};
+
+export type AdminNotificationPrefRow = {
+  adminId: string;
+  name: string;
+  email: string;
+  roleName: string;
+  isPrimaryOwner: boolean;
+  enabledEvents: Record<AdminNotificationEventType, boolean>;
+  permissions: AdminPermissionMatrix;
+};
+
+export const multiAdminApi = {
+  getMe: () => request<{ adminProfile: ResolvedAdminContext }>('GET', '/api/admin/multi/me'),
+  getOverview: () => request<OwnerOverviewResponse>('GET', '/api/admin/multi/overview'),
+  listAdmins: () => request<{ administrators: AdminAccountRecord[] }>('GET', '/api/admin/multi/admins'),
+  createAdmin: (payload: {
+    fullName: string;
+    email: string;
+    phone: string;
+    username: string;
+    roleId: string;
+    status?: 'active' | 'invited' | 'suspended';
+    sendInvitation: boolean;
+    password?: string;
+    twoFactorEnabled?: boolean;
+    customPermissions?: Partial<Record<PermissionCategory, Partial<CategoryPermissions>>>;
+  }) =>
+    request<{
+      administrator: AdminAccountRecord;
+      invitation: Omit<AdminInvitationRecord, 'tokenHash'> | null;
+      inviteLink?: string;
+      emailed?: boolean;
+      message: string;
+    }>('POST', '/api/admin/multi/admins', payload),
+  updateAdmin: (
+    adminId: string,
+    payload: {
+      fullName?: string;
+      phone?: string;
+      username?: string;
+      roleId?: string;
+      twoFactorEnabled?: boolean;
+      customPermissions?: Partial<Record<PermissionCategory, Partial<CategoryPermissions>>> | null;
+    }
+  ) =>
+    request<{ administrator: AdminAccountRecord; message: string }>(
+      'PUT',
+      `/api/admin/multi/admins/${encodeURIComponent(adminId)}`,
+      payload
+    ),
+  suspendAdmin: (adminId: string, reason?: string) =>
+    request<{ suspended: boolean; message: string }>(
+      'POST',
+      `/api/admin/multi/admins/${encodeURIComponent(adminId)}/suspend`,
+      { reason }
+    ),
+  reactivateAdmin: (adminId: string) =>
+    request<{ reactivated: boolean; message: string }>(
+      'POST',
+      `/api/admin/multi/admins/${encodeURIComponent(adminId)}/reactivate`,
+      {}
+    ),
+  removeAdmin: (adminId: string) =>
+    request<{ removed: boolean; message: string }>(
+      'DELETE',
+      `/api/admin/multi/admins/${encodeURIComponent(adminId)}`
+    ),
+  listRoles: () => request<{ roles: AdminRoleRecord[] }>('GET', '/api/admin/multi/roles'),
+  createRole: (payload: {
+    name: string;
+    description: string;
+    permissions: Partial<Record<PermissionCategory, Partial<CategoryPermissions>>>;
+  }) => request<{ role: AdminRoleRecord; message: string }>('POST', '/api/admin/multi/roles', payload),
+  updateRole: (
+    roleId: string,
+    payload: {
+      name?: string;
+      description?: string;
+      permissions?: Partial<Record<PermissionCategory, Partial<CategoryPermissions>>>;
+    }
+  ) =>
+    request<{ role: AdminRoleRecord; message: string }>(
+      'PUT',
+      `/api/admin/multi/roles/${encodeURIComponent(roleId)}`,
+      payload
+    ),
+  deleteRole: (roleId: string) =>
+    request<{ deleted: boolean; message: string }>(
+      'DELETE',
+      `/api/admin/multi/roles/${encodeURIComponent(roleId)}`
+    ),
+  listInvitations: () =>
+    request<{ invitations: Array<Omit<AdminInvitationRecord, 'tokenHash'>> }>('GET', '/api/admin/multi/invitations'),
+  resendInvitation: (inviteId: string) =>
+    request<{ resent: boolean; emailed: boolean; inviteLink: string; expiresAt: string }>(
+      'POST',
+      `/api/admin/multi/invitations/${encodeURIComponent(inviteId)}/resend`,
+      {}
+    ),
+  revokeInvitation: (inviteId: string) =>
+    request<{ revoked: boolean; message: string }>(
+      'POST',
+      `/api/admin/multi/invitations/${encodeURIComponent(inviteId)}/revoke`,
+      {}
+    ),
+  listActivityLogs: (filters?: { adminId?: string; category?: string; search?: string }) => {
+    const qs = new URLSearchParams();
+    if (filters?.adminId) qs.set('adminId', filters.adminId);
+    if (filters?.category) qs.set('category', filters.category);
+    if (filters?.search) qs.set('search', filters.search);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ logs: AdminActivityLogRecord[]; total: number }>(
+      'GET',
+      `/api/admin/multi/activity-logs${suffix}`
+    );
+  },
+  listLoginEvents: () =>
+    request<{ events: AdminLoginEventRecord[] }>('GET', '/api/admin/multi/login-events'),
+  getNotificationPrefs: () =>
+    request<{
+      preferences: AdminNotificationPrefRow[];
+      eventMeta: Array<{
+        key: AdminNotificationEventType;
+        label: string;
+        category: PermissionCategory;
+      }>;
+    }>('GET', '/api/admin/multi/notification-prefs'),
+  updateNotificationPrefs: (
+    adminId: string,
+    enabledEvents: Record<AdminNotificationEventType, boolean>
+  ) =>
+    request<{ saved: boolean }>(
+      'PUT',
+      `/api/admin/multi/notification-prefs/${encodeURIComponent(adminId)}`,
+      { enabledEvents }
+    ),
+  getMyNotifications: () =>
+    request<{ notifications: any[]; unreadCount: number }>('GET', '/api/admin/multi/my-notifications'),
+  setup2FA: (method: 'totp' | 'email_otp') =>
+    request<{ method: 'totp' | 'email_otp'; secret?: string; otpauthUri?: string }>(
+      'POST',
+      '/api/admin/multi/2fa/setup',
+      { method }
+    ),
+  enable2FA: (payload: { method: 'totp' | 'email_otp'; code?: string }) =>
+    request<{ twoFactorEnabled: boolean; method: string }>(
+      'POST',
+      '/api/admin/multi/2fa/enable',
+      payload
+    ),
+  disable2FA: (adminId?: string) =>
+    request<{ twoFactorEnabled: boolean }>('POST', '/api/admin/multi/2fa/disable', { adminId }),
+  changeMyPassword: async (payload: {
+    currentPassword: string;
+    newPassword: string;
+    confirmPassword: string;
+  }) => {
+    const res = await request<AuthResponse>('POST', '/api/admin/multi/change-my-password', payload);
+    if (res.data?.user && res.data?.token) {
+      setSessionState(res.data.user, res.data.token);
+    }
+    return res;
+  },
 };
 
 export async function fetchProtectedBlobUrl(

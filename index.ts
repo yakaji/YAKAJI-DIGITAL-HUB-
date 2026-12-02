@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { router, json, error, db, storage, getStoredMedia, secrets, notifications, requireAuth, requireAdminEmailAllowlist, increment, ws, ai, getSupabaseConnectionStatus, syncPostgresToSupabase, type AuthUser, type RouteContext } from './server/appdeploy-sdk';
+import { router, json, error, db, storage, getStoredMedia, secrets, notifications, requireAuth, increment, ws, ai, getSupabaseConnectionStatus, syncPostgresToSupabase, type AuthUser, type RouteContext } from './server/appdeploy-sdk';
 import {
   refreshSupabaseAccessToken,
   isSupabasePrimaryReady,
@@ -90,10 +90,63 @@ import {
   validateChatMessageInput,
   type ChatAttachment,
 } from './src/utils/notificationAndChat';
+import {
+  COLLECTION_ADMIN_ACCOUNTS,
+  COLLECTION_ADMIN_ACTIVITY_LOGS,
+  COLLECTION_ADMIN_INVITATIONS,
+  COLLECTION_ADMIN_LOGIN_EVENTS,
+  COLLECTION_ADMIN_NOTIFICATION_PREFS,
+  COLLECTION_ADMIN_ROLES,
+  assertCanManageAdminTarget,
+  assertOwnerOnly,
+  buildDefaultNotificationEventsForRole,
+  buildTotpOtpAuthUri,
+  createAdmin2FAChallenge,
+  ensureMultiAdminBootstrapped,
+  extractClientIp,
+  findAdminAccountByUserOrEmail,
+  generateInviteToken,
+  generateTotpSecret,
+  getAllActiveResolvedAdmins,
+  getAllAdminRoles,
+  getRoleById,
+  hasPermission,
+  hashInviteToken,
+  isPrimaryOwnerIdentity,
+  listCollection,
+  notifyAdminsForEvent,
+  recordAdminActivity,
+  recordAdminLoginEvent,
+  requireAdminPermission,
+  requirePrimaryOwner,
+  resolveAdminContext,
+  verifyAdmin2FAChallenge,
+  verifyTotpCode,
+} from './server/multi-admin';
+import {
+  ADMIN_NOTIFICATION_EVENT_META,
+  PRIMARY_OWNER_ADMIN_ID,
+  PRIMARY_OWNER_EMAIL,
+  PRIMARY_OWNER_USER_ID,
+  createEmptyPermissionMatrix,
+  normalizePermissionMatrix,
+  resolveEffectivePermissions,
+  sanitizeAnalyticsForAdmin,
+  validateCustomRoleInput,
+  validateNewAdminInput,
+  type AdminAccountRecord,
+  type AdminActivityLogRecord,
+  type AdminInvitationRecord,
+  type AdminLoginEventRecord,
+  type AdminNotificationEventType,
+  type AdminNotificationPrefRecord,
+  type AdminRoleRecord,
+  type PermissionCategory,
+} from './src/utils/multiAdmin';
 
-const ADMIN_EMAILS = ['salimaminu103@gmail.com'];
-const ADMIN_OWNER_ID = 'owner-salimaminu103';
-const admin = [requireAuth(), requireAdminEmailAllowlist(ADMIN_EMAILS)];
+const ADMIN_EMAILS = [PRIMARY_OWNER_EMAIL];
+const ADMIN_OWNER_ID = PRIMARY_OWNER_USER_ID;
+const admin = [requireAdminPermission('dashboard', 'view')];
 const fail = (message: string, status = 400) => error(message, status);
 const safeId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 
@@ -141,6 +194,12 @@ function sanitizeUserForClient(record: {
   name: string;
   role: string;
   isAdmin: boolean;
+  isPrimaryOwner?: boolean;
+  adminId?: string;
+  adminRoleId?: string;
+  adminRoleName?: string;
+  sessionVersion?: number;
+  adminSessionIssuedAt?: number;
   picture?: string;
   supabaseAuthId?: string;
 }): AuthUser {
@@ -150,6 +209,12 @@ function sanitizeUserForClient(record: {
     name: record.name,
     role: record.role,
     isAdmin: record.isAdmin,
+    ...(typeof record.isPrimaryOwner === 'boolean' ? { isPrimaryOwner: record.isPrimaryOwner } : {}),
+    ...(record.adminId ? { adminId: record.adminId } : {}),
+    ...(record.adminRoleId ? { adminRoleId: record.adminRoleId } : {}),
+    ...(record.adminRoleName ? { adminRoleName: record.adminRoleName } : {}),
+    ...(typeof record.sessionVersion === 'number' ? { sessionVersion: record.sessionVersion } : {}),
+    ...(typeof record.adminSessionIssuedAt === 'number' ? { adminSessionIssuedAt: record.adminSessionIssuedAt } : {}),
     ...(record.picture ? { picture: record.picture } : {}),
     ...(record.supabaseAuthId ? { supabaseAuthId: record.supabaseAuthId } : {}),
   };
@@ -692,6 +757,25 @@ async function notifyUser(
   }
 }
 
+function mapAdminNotificationEvent(kind: string, title: string): AdminNotificationEventType {
+  const k = kind.toLowerCase();
+  const t = title.toLowerCase();
+  if (k === 'support') return 'support_complaint';
+  if (k === 'affiliate') return 'affiliate_registration';
+  if (k === 'vendor' || k === 'vendor_verification') return 'vendor_registration';
+  if (k === 'order') {
+    if (t.includes('cancel') || t.includes('refund')) return 'order_cancellation';
+    if (t.includes('paid') || t.includes('payment')) return 'payment_confirmation';
+    return 'new_order';
+  }
+  if (k === 'wallet' || k === 'withdrawal') {
+    if (t.includes('withdrawal')) return 'pending_withdrawal';
+    if (t.includes('top-up') || t.includes('deposit') || t.includes('funding')) return 'pending_deposit';
+    return 'pending_withdrawal';
+  }
+  return 'marketplace_event';
+}
+
 async function notifyAdmin(
   title: string,
   message: string,
@@ -700,9 +784,14 @@ async function notifyAdmin(
   extraFields?: Record<string, unknown>
 ) {
   try {
-    const status = await getAdminAuthStatus();
-    const adminIds = [...new Set([ADMIN_OWNER_ID, String(status.adminRecord?.id || '').trim()].filter(Boolean))];
-    await Promise.all(adminIds.map((adminId) => notifyUser(adminId, title, message, kind, link, extraFields)));
+    const eventType = mapAdminNotificationEvent(kind, title);
+    await notifyAdminsForEvent({
+      eventType,
+      title,
+      body: message,
+      link,
+      meta: { kind, ...(extraFields || {}) },
+    });
   } catch (e) {
     console.error('Admin notification error:', e);
   }
@@ -1793,8 +1882,16 @@ export const handler = router({
     const [userRec] = await db.get<Record<string, unknown>>('users', [user.userId], { consistent: true });
     const [profileRec] = await db.get<Record<string, unknown>>('profiles', [user.userId], { consistent: true });
     const email = String(userRec?.email || user.email || '').trim().toLowerCase();
-    const isAdmin = ADMIN_EMAILS.includes(email);
-    const name = String(profileRec?.fullName || userRec?.fullName || user.name || email || 'Account');
+    const adminCtx = await resolveAdminContext({ ...user, email });
+    if (adminCtx && !adminCtx.isAdmin) {
+      return json({
+        user: null,
+        revoked: true,
+        message: 'Administrator access is no longer active.',
+      });
+    }
+    const isAdmin = Boolean(adminCtx?.isAdmin);
+    const name = String(adminCtx?.name || profileRec?.fullName || userRec?.fullName || user.name || email || 'Account');
     const role = isAdmin ? 'admin' : String(userRec?.role || user.role || 'customer');
     const supabaseAuthId = String(user.supabaseAuthId || userRec?.supabaseAuthId || '').trim() || undefined;
     const cleanUser = sanitizeUserForClient({
@@ -1803,6 +1900,14 @@ export const handler = router({
       name,
       role,
       isAdmin,
+      ...(isAdmin && adminCtx ? {
+        isPrimaryOwner: adminCtx.isPrimaryOwner,
+        adminId: adminCtx.adminId,
+        adminRoleId: adminCtx.roleId,
+        adminRoleName: adminCtx.roleName,
+        sessionVersion: adminCtx.sessionVersion,
+        adminSessionIssuedAt: user.adminSessionIssuedAt || Date.now(),
+      } : {}),
       picture: user.picture,
       supabaseAuthId,
     });
@@ -1811,6 +1916,7 @@ export const handler = router({
       user: cleanUser,
       token,
       redirectTo: isAdmin ? 'admin' : 'home',
+      ...(isAdmin && adminCtx ? { adminProfile: adminCtx } : {}),
     });
   }],
   'POST /api/auth/supabase-session': [async ({ req, body }) => {
@@ -1877,6 +1983,7 @@ export const handler = router({
       }
       await ensureProfileRecord({ userId: adminId, email, fullName: adminName });
       await ensureWalletAccount(adminId);
+      const ownerCtx = await resolveAdminContext({ userId: adminId, email, name: adminName });
 
       const cleanUser = sanitizeUserForClient({
         userId: adminId,
@@ -1884,7 +1991,21 @@ export const handler = router({
         name: adminName,
         role: 'admin',
         isAdmin: true,
+        isPrimaryOwner: true,
+        adminId: ownerCtx?.adminId || PRIMARY_OWNER_ADMIN_ID,
+        adminRoleId: 'primary_owner',
+        adminRoleName: 'Primary Owner Admin',
+        sessionVersion: ownerCtx?.sessionVersion || 1,
+        adminSessionIssuedAt: Date.now(),
         supabaseAuthId: verified.supabaseUserId,
+      });
+      await recordAdminLoginEvent({
+        adminId: cleanUser.adminId || PRIMARY_OWNER_ADMIN_ID,
+        email,
+        adminName,
+        roleName: 'Primary Owner Admin',
+        outcome: 'success',
+        req,
       });
       const token = signSessionToken(cleanUser);
       return jsonWithCookies(
@@ -1892,6 +2013,79 @@ export const handler = router({
           user: cleanUser,
           token,
           redirectTo: 'admin',
+          adminProfile: ownerCtx,
+          message: 'Signed in successfully.',
+        },
+        buildAuthCookies(token)
+      );
+    }
+
+    const appointedAdmin = await findAdminAccountByUserOrEmail(undefined, email);
+    if (appointedAdmin) {
+      if (appointedAdmin.status === 'suspended') {
+        await recordAdminLoginEvent({
+          adminId: appointedAdmin.id,
+          email,
+          adminName: appointedAdmin.fullName,
+          roleName: appointedAdmin.roleName,
+          outcome: 'blocked_suspended',
+          reason: 'Suspended admin attempted Supabase login',
+          req,
+        });
+        return fail('This administrator account has been suspended by the Primary Owner.', 403);
+      }
+      if (appointedAdmin.status === 'removed') {
+        await recordAdminLoginEvent({
+          adminId: appointedAdmin.id,
+          email,
+          adminName: appointedAdmin.fullName,
+          roleName: appointedAdmin.roleName,
+          outcome: 'blocked_removed',
+          reason: 'Removed admin attempted login',
+          req,
+        });
+        return fail('This administrator account has been permanently removed.', 403);
+      }
+      if (appointedAdmin.status === 'invited') {
+        return fail('Your administrator invitation has not been accepted yet. Use your invitation link to set your password.', 403);
+      }
+      await db.tx.update(COLLECTION_ADMIN_ACCOUNTS, [{
+        id: appointedAdmin.id,
+        record: { lastLoginAt: now, lastLoginIp: extractClientIp(req), lastActivityAt: now, updatedAt: now },
+      }], { patch: true });
+      const adminCtx = await resolveAdminContext({ userId: appointedAdmin.userId, email });
+      if (!adminCtx || !adminCtx.isAdmin) {
+        return fail('Administrator access is currently inactive.', 403);
+      }
+      const cleanUser = sanitizeUserForClient({
+        userId: appointedAdmin.userId,
+        email,
+        name: appointedAdmin.fullName,
+        role: 'admin',
+        isAdmin: true,
+        isPrimaryOwner: false,
+        adminId: appointedAdmin.id,
+        adminRoleId: adminCtx.roleId,
+        adminRoleName: adminCtx.roleName,
+        sessionVersion: appointedAdmin.sessionVersion,
+        adminSessionIssuedAt: Date.now(),
+        supabaseAuthId: verified.supabaseUserId,
+      });
+      await recordAdminLoginEvent({
+        adminId: appointedAdmin.id,
+        email,
+        adminName: appointedAdmin.fullName,
+        roleName: adminCtx.roleName,
+        outcome: 'success',
+        req,
+      });
+      const token = signSessionToken(cleanUser);
+      return jsonWithCookies(
+        {
+          user: cleanUser,
+          token,
+          redirectTo: 'admin',
+          adminProfile: adminCtx,
           message: 'Signed in successfully.',
         },
         buildAuthCookies(token)
@@ -2270,13 +2464,70 @@ export const handler = router({
         }], { patch: true });
       }
       await ensureProfileRecord({ userId: adminId, email, fullName: adminName });
+      await ensureMultiAdminBootstrapped();
+      const [ownerAdminRec] = await db.get<AdminAccountRecord>(COLLECTION_ADMIN_ACCOUNTS, [PRIMARY_OWNER_ADMIN_ID], { consistent: true });
+      if (ownerAdminRec?.twoFactorEnabled) {
+        const method = ownerAdminRec.twoFactorMethod === 'totp' ? 'totp' : 'email_otp';
+        const challenge = await createAdmin2FAChallenge({ adminAccount: ownerAdminRec, method });
+        if (method === 'email_otp' && challenge.codeForEmail) {
+          void sendEmail(
+            email,
+            'Your Yakaji Admin 2FA Verification Code',
+            emailShell(
+              'TWO-FACTOR AUTHENTICATION',
+              'Primary Owner Security Code',
+              `Verify sign-in for ${email}`,
+              `<p>Your 6-digit 2FA verification code is:</p><div style="margin:14px 0;padding:14px;text-align:center;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:10px;"><strong style="font-size:26px;letter-spacing:0.2em;color:#065f46;">${htmlSafe(challenge.codeForEmail)}</strong></div>`
+            ),
+            { role: 'admin', recipientName: adminName, trigger: 'admin_2fa' }
+          );
+        }
+        await recordAdminLoginEvent({
+          adminId: ownerAdminRec.id,
+          email,
+          adminName,
+          roleName: 'Primary Owner Admin',
+          outcome: '2fa_challenge',
+          req,
+        });
+        return json({
+          requiresTwoFactor: true,
+          challengeId: challenge.challengeId,
+          method,
+          email,
+          message: method === 'totp'
+            ? 'Enter the 6-digit code from your authenticator app to complete sign-in.'
+            : 'A 6-digit verification code was sent to your owner email.',
+        });
+      }
 
+      if (ownerAdminRec) {
+        await db.tx.update(COLLECTION_ADMIN_ACCOUNTS, [{
+          id: ownerAdminRec.id,
+          record: { lastLoginAt: now, lastLoginIp: extractClientIp(req), lastActivityAt: now, updatedAt: now },
+        }], { patch: true });
+      }
+      const ownerCtx = await resolveAdminContext({ userId: adminId, email, name: adminName });
       const cleanUser = sanitizeUserForClient({
         userId: adminId,
         email,
         name: adminName,
         role: 'admin',
         isAdmin: true,
+        isPrimaryOwner: true,
+        adminId: ownerCtx?.adminId || PRIMARY_OWNER_ADMIN_ID,
+        adminRoleId: 'primary_owner',
+        adminRoleName: 'Primary Owner Admin',
+        sessionVersion: ownerCtx?.sessionVersion || 1,
+        adminSessionIssuedAt: Date.now(),
+      });
+      await recordAdminLoginEvent({
+        adminId: cleanUser.adminId || PRIMARY_OWNER_ADMIN_ID,
+        email,
+        adminName,
+        roleName: 'Primary Owner Admin',
+        outcome: 'success',
+        req,
       });
       const token = signSessionToken(cleanUser);
       return jsonWithCookie(
@@ -2284,6 +2535,137 @@ export const handler = router({
           user: cleanUser,
           token,
           redirectTo: 'admin',
+          adminProfile: ownerCtx,
+          message: 'Signed in successfully.',
+        },
+        buildSessionCookie(token, req)
+      );
+    }
+
+    const appointedAdmin = await findAdminAccountByUserOrEmail(undefined, email);
+    if (appointedAdmin) {
+      if (appointedAdmin.status === 'suspended') {
+        await recordAdminLoginEvent({
+          adminId: appointedAdmin.id,
+          email,
+          adminName: appointedAdmin.fullName,
+          roleName: appointedAdmin.roleName,
+          outcome: 'blocked_suspended',
+          reason: 'Suspended administrator login attempt blocked',
+          req,
+        });
+        return fail('This administrator account has been suspended by the Primary Owner and cannot sign in.', 403);
+      }
+      if (appointedAdmin.status === 'removed') {
+        await recordAdminLoginEvent({
+          adminId: appointedAdmin.id,
+          email,
+          adminName: appointedAdmin.fullName,
+          roleName: appointedAdmin.roleName,
+          outcome: 'blocked_removed',
+          reason: 'Removed administrator login attempt blocked',
+          req,
+        });
+        return fail('This administrator account has been permanently removed.', 403);
+      }
+      if (appointedAdmin.status === 'invited') {
+        return fail('Your administrator invitation is still pending acceptance. Please open your invitation link to create your password.', 403);
+      }
+
+      const adminUserRec = await findUserByEmail(email);
+      if (!adminUserRec || !adminUserRec.passwordHash || !verifyPassword(password, String(adminUserRec.passwordHash))) {
+        await recordAdminLoginEvent({
+          adminId: appointedAdmin.id,
+          email,
+          adminName: appointedAdmin.fullName,
+          roleName: appointedAdmin.roleName,
+          outcome: 'failed',
+          reason: 'Invalid password',
+          req,
+        });
+        return fail('Invalid email or password.', 401);
+      }
+
+      if (appointedAdmin.twoFactorEnabled) {
+        const method = appointedAdmin.twoFactorMethod === 'totp' ? 'totp' : 'email_otp';
+        const challenge = await createAdmin2FAChallenge({ adminAccount: appointedAdmin, method });
+        if (method === 'email_otp' && challenge.codeForEmail) {
+          void sendEmail(
+            email,
+            'Your Yakaji Admin 2FA Verification Code',
+            emailShell(
+              'TWO-FACTOR AUTHENTICATION',
+              'Administrator Security Code',
+              `Verify sign-in for ${email}`,
+              `<p>Your 6-digit 2FA verification code is:</p><div style="margin:14px 0;padding:14px;text-align:center;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:10px;"><strong style="font-size:26px;letter-spacing:0.2em;color:#065f46;">${htmlSafe(challenge.codeForEmail)}</strong></div>`
+            ),
+            { role: 'admin', recipientName: appointedAdmin.fullName, trigger: 'admin_2fa' }
+          );
+        }
+        await recordAdminLoginEvent({
+          adminId: appointedAdmin.id,
+          email,
+          adminName: appointedAdmin.fullName,
+          roleName: appointedAdmin.roleName,
+          outcome: '2fa_challenge',
+          req,
+        });
+        return json({
+          requiresTwoFactor: true,
+          challengeId: challenge.challengeId,
+          method,
+          email,
+          message: method === 'totp'
+            ? 'Enter the 6-digit code from your authenticator app to complete sign-in.'
+            : 'A 6-digit verification code was sent to your administrator email.',
+        });
+      }
+
+      await db.tx.update('users', [{ id: adminUserRec.id, record: { lastLoginAt: now, updatedAt: now } }], { patch: true });
+      await db.tx.update(COLLECTION_ADMIN_ACCOUNTS, [{
+        id: appointedAdmin.id,
+        record: { lastLoginAt: now, lastLoginIp: extractClientIp(req), lastActivityAt: now, updatedAt: now },
+      }], { patch: true });
+      await ensureProfileRecord({
+        userId: appointedAdmin.userId,
+        email,
+        fullName: appointedAdmin.fullName,
+        phone: appointedAdmin.phone,
+      });
+
+      const adminCtx = await resolveAdminContext({ userId: appointedAdmin.userId, email });
+      if (!adminCtx || !adminCtx.isAdmin) {
+        return fail('Administrator access is currently inactive.', 403);
+      }
+
+      const cleanUser = sanitizeUserForClient({
+        userId: appointedAdmin.userId,
+        email,
+        name: appointedAdmin.fullName,
+        role: 'admin',
+        isAdmin: true,
+        isPrimaryOwner: false,
+        adminId: appointedAdmin.id,
+        adminRoleId: adminCtx.roleId,
+        adminRoleName: adminCtx.roleName,
+        sessionVersion: appointedAdmin.sessionVersion,
+        adminSessionIssuedAt: Date.now(),
+      });
+      await recordAdminLoginEvent({
+        adminId: appointedAdmin.id,
+        email,
+        adminName: appointedAdmin.fullName,
+        roleName: adminCtx.roleName,
+        outcome: 'success',
+        req,
+      });
+      const token = signSessionToken(cleanUser);
+      return jsonWithCookie(
+        {
+          user: cleanUser,
+          token,
+          redirectTo: 'admin',
+          adminProfile: adminCtx,
           message: 'Signed in successfully.',
         },
         buildSessionCookie(token, req)
@@ -2326,6 +2708,261 @@ export const handler = router({
         message: 'Signed in successfully.',
       },
       buildSessionCookie(token, req)
+    );
+  }],
+  'POST /api/auth/2fa/verify': [async ({ req, body }) => {
+    const b = (body && typeof body === 'object' ? body : {}) as { challengeId?: unknown; code?: unknown };
+    const challengeId = String(b.challengeId || '').trim();
+    const code = String(b.code || '').trim();
+    if (!challengeId || !code) {
+      return fail('Challenge ID and 6-digit verification code are required.');
+    }
+    const result = await verifyAdmin2FAChallenge(challengeId, code);
+    if (!result.ok) {
+      return fail(result.error, result.statusCode || 401);
+    }
+    const acc = result.adminAccount;
+    const now = new Date().toISOString();
+    const isOwner = isPrimaryOwnerIdentity(acc);
+    await db.tx.update(COLLECTION_ADMIN_ACCOUNTS, [{
+      id: acc.id,
+      record: { lastLoginAt: now, lastLoginIp: extractClientIp(req), lastActivityAt: now, updatedAt: now },
+    }], { patch: true });
+    const adminCtx = await resolveAdminContext({ userId: acc.userId, email: acc.email });
+    if (!adminCtx || !adminCtx.isAdmin) {
+      return fail('Administrator access is currently inactive.', 403);
+    }
+    const cleanUser = sanitizeUserForClient({
+      userId: acc.userId,
+      email: acc.email,
+      name: acc.fullName,
+      role: 'admin',
+      isAdmin: true,
+      isPrimaryOwner: isOwner,
+      adminId: acc.id,
+      adminRoleId: adminCtx.roleId,
+      adminRoleName: adminCtx.roleName,
+      sessionVersion: acc.sessionVersion,
+      adminSessionIssuedAt: Date.now(),
+    });
+    await recordAdminLoginEvent({
+      adminId: acc.id,
+      email: acc.email,
+      adminName: acc.fullName,
+      roleName: adminCtx.roleName,
+      outcome: 'success',
+      reason: '2FA verified',
+      req,
+    });
+    await recordAdminActivity({
+      actor: adminCtx,
+      actionPerformed: 'admin_2fa_login',
+      category: 'auth',
+      targetType: 'admin_account',
+      targetId: acc.id,
+      summary: `${acc.fullName} signed in with two-factor verification.`,
+      req,
+    });
+    const token = signSessionToken(cleanUser);
+    return jsonWithCookie(
+      {
+        user: cleanUser,
+        token,
+        redirectTo: 'admin',
+        adminProfile: adminCtx,
+        message: 'Two-factor verification succeeded.',
+      },
+      buildSessionCookie(token, req)
+    );
+  }],
+  'GET /api/admin-invites/verify': [async ({ query }) => {
+    const rawToken = String(query.token || '').trim();
+    if (!rawToken) return fail('Invitation token is required.', 400);
+    await ensureMultiAdminBootstrapped();
+    const tokenHash = hashInviteToken(rawToken);
+    const invites = await listCollection<AdminInvitationRecord>(COLLECTION_ADMIN_INVITATIONS);
+    const invite = invites.find((i) => i.tokenHash === tokenHash);
+    if (!invite) {
+      return fail('Invitation link not found or invalid.', 404);
+    }
+    if (invite.status === 'accepted') {
+      return fail('This administrator invitation has already been accepted. Please sign in normally.', 409);
+    }
+    if (invite.status === 'revoked') {
+      return fail('This administrator invitation was revoked by the Primary Owner.', 403);
+    }
+    if (Date.parse(invite.expiresAt) <= Date.now() || invite.status === 'expired') {
+      return fail('This administrator invitation has expired. Ask the Primary Owner to resend a fresh invitation.', 410);
+    }
+    return json({
+      valid: true,
+      invitation: {
+        id: invite.id,
+        fullName: invite.fullName,
+        email: invite.email,
+        username: invite.username,
+        roleName: invite.roleName,
+        expiresAt: invite.expiresAt,
+        invitedByName: invite.invitedByName,
+      },
+    });
+  }],
+  'POST /api/admin-invites/accept': [async ({ req, body }) => {
+    const b = (body && typeof body === 'object' ? body : {}) as {
+      token?: unknown;
+      password?: unknown;
+      confirmPassword?: unknown;
+    };
+    const rawToken = String(b.token || '').trim();
+    const password = String(b.password || '');
+    const confirmPassword = String(b.confirmPassword ?? password);
+    if (!rawToken) return fail('Invitation token is required.');
+    if (password.length < 8 || password.length > 128) {
+      return fail('Password must be between 8 and 128 characters.');
+    }
+    if (password !== confirmPassword) {
+      return fail('Passwords do not match.');
+    }
+    await ensureMultiAdminBootstrapped();
+    const tokenHash = hashInviteToken(rawToken);
+    const invites = await listCollection<AdminInvitationRecord>(COLLECTION_ADMIN_INVITATIONS);
+    const invite = invites.find((i) => i.tokenHash === tokenHash);
+    if (!invite) return fail('Invalid administrator invitation link.', 404);
+    if (invite.status === 'accepted') return fail('This invitation has already been used.', 409);
+    if (invite.status === 'revoked') return fail('This invitation was revoked by the Primary Owner.', 403);
+    if (Date.parse(invite.expiresAt) <= Date.now()) return fail('This invitation link has expired.', 410);
+
+    const [adminRec] = await db.get<AdminAccountRecord>(COLLECTION_ADMIN_ACCOUNTS, [invite.adminId], { consistent: true });
+    if (!adminRec || adminRec.status === 'removed' || adminRec.status === 'suspended') {
+      return fail('This administrator appointment is no longer valid.', 403);
+    }
+
+    const now = new Date().toISOString();
+    const passwordHash = hashPassword(password);
+    const email = invite.email.trim().toLowerCase();
+    const canon = canonicalEmailKey(email);
+    const [existingUser] = await db.get<Record<string, unknown>>('users', [adminRec.userId], { consistent: true });
+    const [existingEmailLock] = await db.get<Record<string, unknown>>('email_accounts', [canon], { consistent: true });
+
+    if (!existingEmailLock) {
+      await db.tx.add('email_accounts', [{ id: canon, userId: adminRec.userId, email, createdAt: now }]).catch(() => {});
+    }
+    if (existingUser) {
+      await db.tx.update('users', [{
+        id: adminRec.userId,
+        record: {
+          email,
+          fullName: adminRec.fullName,
+          phone: adminRec.phone,
+          role: 'admin',
+          passwordHash,
+          accountStatus: 'active',
+          lastLoginAt: now,
+          updatedAt: now,
+        },
+      }], { patch: true });
+    } else {
+      await db.tx.add('users', [{
+        id: adminRec.userId,
+        email,
+        canonicalEmail: canon,
+        fullName: adminRec.fullName,
+        phone: adminRec.phone,
+        role: 'admin',
+        passwordHash,
+        accountStatus: 'active',
+        createdAt: now,
+        updatedAt: now,
+        lastLoginAt: now,
+      }]);
+    }
+    await ensureProfileRecord({ userId: adminRec.userId, email, fullName: adminRec.fullName, phone: adminRec.phone });
+    await ensureWalletAccount(adminRec.userId);
+
+    const nextSessionVersion = (adminRec.sessionVersion || 1) + 1;
+    await db.tx.update(COLLECTION_ADMIN_ACCOUNTS, [{
+      id: adminRec.id,
+      record: {
+        status: 'active',
+        activatedAt: now,
+        lastLoginAt: now,
+        lastLoginIp: extractClientIp(req),
+        lastActivityAt: now,
+        sessionVersion: nextSessionVersion,
+        updatedAt: now,
+      },
+    }], { patch: true });
+
+    await db.tx.update(COLLECTION_ADMIN_INVITATIONS, [{
+      id: invite.id,
+      record: { status: 'accepted', acceptedAt: now, updatedAt: now },
+    }], { patch: true });
+
+    const role = await getRoleById(adminRec.roleId);
+    const effectivePerms = resolveEffectivePermissions(
+      role ? normalizePermissionMatrix(role.permissions, false) : createEmptyPermissionMatrix(false),
+      adminRec.customPermissions || null,
+      false
+    );
+    const [existingPref] = await db.get<AdminNotificationPrefRecord>(COLLECTION_ADMIN_NOTIFICATION_PREFS, [adminRec.id]);
+    if (!existingPref) {
+      await db.tx.add(COLLECTION_ADMIN_NOTIFICATION_PREFS, [{
+        id: adminRec.id,
+        adminId: adminRec.id,
+        email,
+        roleName: role?.name || adminRec.roleName,
+        enabledEvents: buildDefaultNotificationEventsForRole(effectivePerms, false),
+        updatedAt: now,
+        updatedBy: invite.invitedByEmail,
+      }]).catch(() => {});
+    }
+
+    const adminCtx = await resolveAdminContext({ userId: adminRec.userId, email });
+    const cleanUser = sanitizeUserForClient({
+      userId: adminRec.userId,
+      email,
+      name: adminRec.fullName,
+      role: 'admin',
+      isAdmin: true,
+      isPrimaryOwner: false,
+      adminId: adminRec.id,
+      adminRoleId: adminRec.roleId,
+      adminRoleName: role?.name || adminRec.roleName,
+      sessionVersion: nextSessionVersion,
+      adminSessionIssuedAt: Date.now(),
+    });
+    if (adminCtx) {
+      await recordAdminActivity({
+        actor: adminCtx,
+        actionPerformed: 'admin_invitation_accepted',
+        category: 'administrators',
+        targetType: 'admin_invitation',
+        targetId: invite.id,
+        summary: `${adminRec.fullName} (${email}) accepted their administrator invitation and activated their password.`,
+        updatedState: { roleId: adminRec.roleId, roleName: adminRec.roleName, status: 'active' },
+        req,
+      });
+    }
+    await recordAdminLoginEvent({
+      adminId: adminRec.id,
+      email,
+      adminName: adminRec.fullName,
+      roleName: role?.name || adminRec.roleName,
+      outcome: 'success',
+      reason: 'Invitation accepted',
+      req,
+    });
+    const token = signSessionToken(cleanUser);
+    return jsonWithCookie(
+      {
+        user: cleanUser,
+        token,
+        redirectTo: 'admin',
+        adminProfile: adminCtx,
+        message: 'Administrator account activated. Welcome to Yakaji Digital Hub!',
+      },
+      buildSessionCookie(token, req),
+      201
     );
   }],
   'POST /api/auth/admin-setup': [async ({ req, body }) => {
@@ -2410,7 +3047,7 @@ export const handler = router({
     }
 
     const genericUnavailableMsg = 'If an account exists for that email, a 6-digit verification code has been prepared.';
-    if (ADMIN_EMAILS.includes(email)) {
+    if (ADMIN_EMAILS.includes(email) || (await findAdminAccountByUserOrEmail(undefined, email))) {
       return json({ sent: true, emailed: false, message: genericUnavailableMsg });
     }
 
@@ -2496,8 +3133,8 @@ export const handler = router({
     if (newPassword !== confirmPassword) {
       return fail('New passwords do not match.');
     }
-    if (ADMIN_EMAILS.includes(email)) {
-      return fail('Password reset is not available through this form.', 403);
+    if (ADMIN_EMAILS.includes(email) || (await findAdminAccountByUserOrEmail(undefined, email))) {
+      return fail('Password reset is not available through this form for administrator accounts.', 403);
     }
 
     const userRec = await findUserByEmail(email);
@@ -2604,7 +3241,7 @@ export const handler = router({
       ]
     );
   }],
-  'GET /api/admin/security': [...admin, async () => {
+  'GET /api/admin/security': [requirePrimaryOwner('view Primary Owner security controls'), async () => {
     const status = await getAdminAuthStatus();
     const supabasePrimaryReady = await isSupabasePrimaryReady();
     return json({
@@ -2617,7 +3254,7 @@ export const handler = router({
       supabasePrimaryReady,
     });
   }],
-  'POST /api/admin/change-password': [...admin, async ({ body }) => {
+  'POST /api/admin/change-password': [requirePrimaryOwner('change the Primary Owner password'), async ({ body, adminContext, req }) => {
     const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
     const currentPassword = String(b.currentPassword || '');
     const newPassword = String(b.newPassword || '');
@@ -2647,9 +3284,21 @@ export const handler = router({
       record: { passwordHash: nextHash, updatedAt: new Date().toISOString() },
     }], { patch: true });
 
+    if (adminContext) {
+      await recordAdminActivity({
+        actor: adminContext,
+        actionPerformed: 'owner_password_updated',
+        category: 'security',
+        targetType: 'owner_account',
+        targetId: status.adminRecord.id,
+        summary: 'Primary Owner updated owner login password.',
+        req,
+      });
+    }
+
     return json({ updated: true, message: 'Owner admin password updated securely.' });
   }],
-  'GET /api/admin/backups': [...admin, async () => {
+  'GET /api/admin/backups': [requirePrimaryOwner('view database backups'), async () => {
     if (!process.env.SQL_HOST?.trim()) {
       return json({
         backups: [],
@@ -2673,9 +3322,20 @@ export const handler = router({
       },
     });
   }],
-  'POST /api/admin/backups/run': [...admin, async () => {
+  'POST /api/admin/backups/run': [requirePrimaryOwner('run a manual database backup'), async ({ adminContext, req }) => {
     try {
       const backup = await runDatabaseBackup('manual');
+      if (adminContext) {
+        await recordAdminActivity({
+          actor: adminContext,
+          actionPerformed: 'backup_created',
+          category: 'security',
+          targetType: 'backup',
+          targetId: backup.id,
+          summary: `Triggered manual database backup ${backup.id} (${backup.recordCount} records).`,
+          req,
+        });
+      }
       return json({
         backup,
         message: backup.verified
@@ -2687,7 +3347,7 @@ export const handler = router({
       return fail('Could not complete database backup. Please try again.', 500);
     }
   }],
-  'POST /api/admin/backups/:id/verify': [...admin, async ({ params }) => {
+  'POST /api/admin/backups/:id/verify': [requirePrimaryOwner('verify database backups'), async ({ params }) => {
     try {
       const backup = await verifyBackupIntegrity(params.id);
       return json({
@@ -2698,9 +3358,20 @@ export const handler = router({
       return fail(e instanceof Error ? e.message : 'Backup not found.', 404);
     }
   }],
-  'POST /api/admin/backups/:id/restore': [...admin, async ({ params }) => {
+  'POST /api/admin/backups/:id/restore': [requirePrimaryOwner('restore database backups'), async ({ params, adminContext, req }) => {
     try {
       const result = await restoreFromBackupSafe(params.id);
+      if (adminContext) {
+        await recordAdminActivity({
+          actor: adminContext,
+          actionPerformed: 'backup_restored',
+          category: 'security',
+          targetType: 'backup',
+          targetId: params.id,
+          summary: `Safe non-destructive backup restore from ${params.id} (${result.totalRestored} recovered).`,
+          req,
+        });
+      }
       return json({
         restored: true,
         ...result,
@@ -2710,7 +3381,7 @@ export const handler = router({
       return fail(e instanceof Error ? e.message : 'Could not restore backup.', 400);
     }
   }],
-  'GET /api/admin/backups/:id/download': [...admin, async ({ params }) => {
+  'GET /api/admin/backups/:id/download': [requirePrimaryOwner('download database backups'), async ({ params }) => {
     const payload = await getRedactedBackupDownload(params.id);
     if (!payload) return fail('Backup not found.', 404);
     return {
@@ -2722,11 +3393,11 @@ export const handler = router({
       body: payload,
     };
   }],
-  'GET /api/admin/supabase/status': [...admin, async () => {
+  'GET /api/admin/supabase/status': [requirePrimaryOwner('view database connection status'), async () => {
     const status = await getSupabaseConnectionStatus(true);
     return json({ supabase: status });
   }],
-  'POST /api/admin/supabase/sync': [...admin, async () => {
+  'POST /api/admin/supabase/sync': [requirePrimaryOwner('sync database records'), async () => {
     try {
       const result = await syncPostgresToSupabase();
       const status = await getSupabaseConnectionStatus(true);
@@ -2744,11 +3415,13 @@ export const handler = router({
     const b = body as { entity_type?: string; entity_id?: string; connection_id?: string };
     const entityType = String(b.entity_type || ''), entityId = String(b.entity_id || ''), connectionId = String(b.connection_id || '');
     if (!connectionId || !['support_conversation','support_admin_queue','user_notifications'].includes(entityType)) return fail('Invalid live support subscription.');
-    if (entityType === 'support_admin_queue' && !ADMIN_EMAILS.includes(String(user!.email || '').trim().toLowerCase())) return fail('Admin access required.', 403);
+    const adminCtx = await resolveAdminContext(user);
+    if (entityType === 'support_admin_queue' && (!adminCtx?.isAdmin || !hasPermission(adminCtx, 'support', 'view'))) return fail('Admin support permission required.', 403);
     if (entityType === 'user_notifications' && entityId !== user!.userId) return fail('Notification subscription access denied.', 403);
     if (entityType === 'support_conversation') {
       const [conversation] = await db.get<Record<string, unknown>>('support_conversations', [entityId]);
-      if (!conversation || conversation.customerId !== user!.userId && !ADMIN_EMAILS.includes(String(user!.email || '').trim().toLowerCase())) return fail('Conversation access denied.', 403);
+      const canSupport = Boolean(adminCtx?.isAdmin && hasPermission(adminCtx, 'support', 'view'));
+      if (!conversation || (conversation.customerId !== user!.userId && !canSupport)) return fail('Conversation access denied.', 403);
     }
     const id = 'sub_' + entityType + '_' + entityId.replace(/[^a-zA-Z0-9_-]/g, '_') + '_' + connectionId.replace(/[^a-zA-Z0-9_-]/g, '_');
     const record = { id, entity_type: entityType, entity_id: entityId, connection_id: connectionId, user_id: user!.userId, createdAt: new Date().toISOString() };
@@ -2943,9 +3616,10 @@ export const handler = router({
     const [signed] = await storage.url([path]);
     return json({ avatarPath: path, avatarUrl: signed.url });
   }],
-  'GET /api/admin/settings': [...admin, async () => json({ settings: await marketSettings() })],
-  'PUT /api/admin/settings': [...admin, async ({ body }) => {
+  'GET /api/admin/settings': [requireAdminPermission('settings', 'view'), async () => json({ settings: await marketSettings() })],
+  'PUT /api/admin/settings': [requireAdminPermission('settings', 'manage'), async ({ body, adminContext, req }) => {
     const b = body as Record<string, unknown>;
+    const previous = await marketSettings();
     const settings = {
       customerTransferFee: Math.max(0, Number(b.customerTransferFee ?? 100)),
       withdrawalFee: Math.max(0, Number(b.withdrawalFee ?? 100)),
@@ -2955,12 +3629,25 @@ export const handler = router({
     };
     const [ok] = await db.tx.update('settings', [{ id: 'marketplace', record: settings }], { patch: true });
     if (!ok) await db.tx.add('settings', [{ id: 'marketplace', ...settings }]);
+    if (adminContext) {
+      await recordAdminActivity({
+        actor: adminContext,
+        actionPerformed: 'marketplace_settings_updated',
+        category: 'settings',
+        targetType: 'settings',
+        targetId: 'marketplace',
+        summary: `Updated marketplace fees/commission settings (default commission ${settings.commissionPercent}%).`,
+        previousState: previous,
+        updatedState: settings,
+        req,
+      });
+    }
     return json({ settings });
   }],
-  'GET /api/admin/crypto-settings': [...admin, async () => {
+  'GET /api/admin/crypto-settings': [requireAdminPermission('settings', 'view'), async () => {
     return json({ crypto: await getCryptoSettings() });
   }],
-  'PUT /api/admin/crypto-settings': [...admin, async ({ body }) => {
+  'PUT /api/admin/crypto-settings': [requireAdminPermission('settings', 'manage'), async ({ body, adminContext, req }) => {
     const b = (body && typeof body === 'object' ? body : {}) as {
       enabled?: unknown;
       usdtNgnRate?: unknown;
@@ -3008,9 +3695,22 @@ export const handler = router({
       checkoutNote: typeof b.checkoutNote === 'string' ? b.checkoutNote : existingCrypto.checkoutNote,
       wallets: validatedWallets,
     });
+    if (adminContext) {
+      await recordAdminActivity({
+        actor: adminContext,
+        actionPerformed: 'crypto_settings_updated',
+        category: 'settings',
+        targetType: 'crypto_settings',
+        targetId: 'crypto',
+        summary: `Updated cryptocurrency checkout settings (enabled=${saved.enabled}, rate=${saved.usdtNgnRate}, wallets=${saved.wallets.length}).`,
+        previousState: { enabled: existingCrypto.enabled, usdtNgnRate: existingCrypto.usdtNgnRate, walletCount: existingCrypto.wallets.length },
+        updatedState: { enabled: saved.enabled, usdtNgnRate: saved.usdtNgnRate, walletCount: saved.wallets.length },
+        req,
+      });
+    }
     return json({ crypto: saved, message: 'Cryptocurrency payment settings and USDT exchange rate saved.' });
   }],
-  'POST /api/admin/crypto-settings/sync-google-rate': [...admin, async ({ body }) => {
+  'POST /api/admin/crypto-settings/sync-google-rate': [requireAdminPermission('settings', 'manage'), async ({ body }) => {
     const b = (body && typeof body === 'object' ? body : {}) as {
       enableAutoSync?: unknown;
       enabled?: unknown;
@@ -3368,8 +4068,9 @@ export const handler = router({
   'GET /api/support/messages': [requireAuth(), async ({ query, user }) => {
     const conversationId = String(query.conversationId || '');
     const [conversation] = await db.get<Record<string, unknown>>('support_conversations', [conversationId]);
-    const isAdmin = ADMIN_EMAILS.includes(String(user!.email || '').trim().toLowerCase());
-    if (!conversation || (conversation.customerId !== user!.userId && !isAdmin)) return fail('Conversation not found or access denied.', 404);
+    const adminCtx = await resolveAdminContext(user);
+    const isSupportAdmin = Boolean(adminCtx?.isAdmin && hasPermission(adminCtx, 'support', 'view'));
+    if (!conversation || (conversation.customerId !== user!.userId && !isSupportAdmin)) return fail('Conversation not found or access denied.', 404);
     const messages = (await listAll<Record<string, unknown>>('support_messages')).filter(message => message.conversationId === conversationId).sort((a,b) => String(a.createdAt).localeCompare(String(b.createdAt)));
     return json({ conversation, messages });
   }],
@@ -3427,11 +4128,11 @@ export const handler = router({
       return json({ sent: true, aiReplied: true, fallback: true, id, replyId: aiId, createdAt: aiAt, mode: 'ai' }, 201);
     }
   }],
-  'GET /api/admin/support/settings': [...admin, async () => {
+  'GET /api/admin/support/settings': [requireAdminPermission('support', 'view'), async () => {
     const [settings] = await db.get<Record<string, unknown>>('support_settings', ['marketplace']);
     return json({ settings: { online: settings?.online !== false, maxConcurrent: Number(settings?.maxConcurrent || 1), offlineMessage: String(settings?.offlineMessage || 'Live support is currently offline. Leave a message and our team will reply, or use WhatsApp or email.') } });
   }],
-  'PUT /api/admin/support/settings': [...admin, async ({ body }) => {
+  'PUT /api/admin/support/settings': [requireAdminPermission('support', 'manage'), async ({ body, adminContext, req }) => {
     const b = body as { online?: boolean; maxConcurrent?: number; offlineMessage?: string };
     const record = { online: b.online !== false, maxConcurrent: Math.max(1, Math.min(20, Math.floor(Number(b.maxConcurrent || 1)))), offlineMessage: String(b.offlineMessage || '').slice(0,300) };
     const [existing] = await db.get<Record<string, unknown>>('support_settings', ['marketplace'], { consistent: true });
@@ -3440,9 +4141,22 @@ export const handler = router({
       : await db.tx.add('support_settings', [{ id: 'marketplace', ...record }]);
     if (!ok) return fail('Could not update support availability.', 500);
     await notifySupportSubscribers('support_admin_queue', 'marketplace', { event: 'availability_changed', online: record.online });
+    if (adminContext) {
+      await recordAdminActivity({
+        actor: adminContext,
+        actionPerformed: 'support_settings_updated',
+        category: 'support',
+        targetType: 'support_settings',
+        targetId: 'marketplace',
+        summary: `Updated live support status (${record.online ? 'ONLINE' : 'OFFLINE'}, max ${record.maxConcurrent}).`,
+        previousState: existing,
+        updatedState: record,
+        req,
+      });
+    }
     return json({ settings: record });
   }],
-  'GET /api/admin/support/conversations': [...admin, async () => {
+  'GET /api/admin/support/conversations': [requireAdminPermission('support', 'view'), async () => {
     const conversations = await listAll<Record<string, unknown>>('support_conversations');
     const messages = await listAll<Record<string, unknown>>('support_messages');
     const latest = new Map<string, Record<string, unknown>>();
@@ -3451,7 +4165,7 @@ export const handler = router({
     const rows = conversations.map(row => ({ ...row, lastMessage: latest.get(String(row.id)) || null }));
     return json({ conversations: rows });
   }],
-  'PUT /api/admin/support/conversations/:id': [...admin, async ({ params, body }) => {
+  'PUT /api/admin/support/conversations/:id': [requireAdminPermission('support', 'edit', { allowAlternative: [{ category: 'support', action: 'manage' }] }), async ({ params, body, adminContext, req }) => {
     const b = body as { status?: string; mode?: string };
     const [conversation] = await db.get<Record<string, unknown>>('support_conversations', [params.id]);
     if (!conversation) return fail('Support conversation not found.', 404);
@@ -3465,9 +4179,22 @@ export const handler = router({
     await notifySupportSubscribers('support_conversation', params.id, { event: 'status_changed', status, mode });
     await notifySupportSubscribers('support_admin_queue', 'marketplace', { event: 'conversation_status_changed', conversationId: params.id });
     await notifyUser(String(conversation.customerId), mode === 'ai' ? 'AI support is active again' : status === 'on_hold' ? 'Support chat is on hold' : 'Human support is handling your chat', mode === 'ai' ? 'Yakaji Assistant will continue guiding you.' : status === 'on_hold' ? 'Your support conversation has been placed on hold.' : 'A human support agent is now handling your conversation.', 'support', '/?view=support&conversationId=' + encodeURIComponent(params.id));
+    if (adminContext) {
+      await recordAdminActivity({
+        actor: adminContext,
+        actionPerformed: 'support_conversation_updated',
+        category: 'support',
+        targetType: 'support_conversation',
+        targetId: params.id,
+        summary: `Updated support conversation ${params.id} to status=${status}, mode=${mode}.`,
+        previousState: { status: conversation.status, mode: conversation.mode },
+        updatedState: { status, mode },
+        req,
+      });
+    }
     return json({ updated: true, status, mode });
   }],
-  'POST /api/admin/support/reply': [...admin, async ({ body, user }) => {
+  'POST /api/admin/support/reply': [requireAdminPermission('support', 'create', { allowAlternative: [{ category: 'support', action: 'edit' }] }), async ({ body, user }) => {
     const b = body as { conversationId?: string; message?: string };
     const conversationId = String(b.conversationId || '').trim();
     const message = String(b.message || '').trim();
@@ -3932,7 +4659,7 @@ export const handler = router({
     await notifyAdmin('Affiliate Paystack fee paid', `${String(affiliate.fullName || user!.name || 'Applicant')} paid the affiliate fee and is ready for approval.`, 'affiliate', '/?view=admin&section=admin-affiliate-marketing', { section: 'admin-affiliate-marketing' });
     return json({ verified: true, affiliate: updated });
   }],
-  'POST /api/admin/affiliates/:id/confirm-transfer': [...admin, async ({ params, user }) => {
+  'POST /api/admin/affiliates/:id/confirm-transfer': [requireAdminPermission('affiliates', 'approve', { allowAlternative: [{ category: 'financial', action: 'approve' }] }), async ({ params, user, adminContext, req }) => {
     const [affiliate] = await db.get<Record<string, unknown>>('affiliates', [params.id], { consistent: true });
     if (!affiliate || affiliate.registrationPaymentMethod !== 'Bank transfer') return fail('Manual affiliate transfer application not found.', 404);
     if (affiliate.registrationPaymentStatus === 'paid') return json({ confirmed: true, alreadyConfirmed: true });
@@ -3940,6 +4667,17 @@ export const handler = router({
     const [ok] = await db.tx.update('affiliates', [{ id: params.id, record: { registrationPaymentStatus: 'paid', paidAt: new Date().toISOString(), paymentConfirmedBy: user!.userId }, if: { registrationPaymentStatus: 'pending_confirmation' } }], { patch: true });
     if (ok) {
       await notifyUser(params.id, 'Affiliate transfer confirmed', 'Your affiliate registration bank transfer has been confirmed. Your application is ready for final approval.', 'affiliate', '/?view=affiliate');
+      if (adminContext) {
+        await recordAdminActivity({
+          actor: adminContext,
+          actionPerformed: 'affiliate_transfer_confirmed',
+          category: 'affiliates',
+          targetType: 'affiliate',
+          targetId: params.id,
+          summary: `Confirmed affiliate registration bank transfer for ${String(affiliate.fullName || affiliate.email || params.id)}.`,
+          req,
+        });
+      }
     }
     return ok ? json({ confirmed: true }) : fail('Could not confirm the affiliate transfer.', 409);
   }],
@@ -4636,11 +5374,14 @@ export const handler = router({
     );
     return json({ id, status: 'pending', message: 'Refund request sent for owner review. It is not approved until reviewed.' }, 201);
   }],
-  'GET /api/admin/refunds': [...admin, async () => json({ requests: (await listAll<Record<string, unknown>>('refund_requests')).sort((a,b) => String(b.createdAt).localeCompare(String(a.createdAt))) })],
-  'PUT /api/admin/refunds/:id': [...admin, async ({ params, body, user }) => {
+  'GET /api/admin/refunds': [requireAdminPermission('financial', 'view', { allowAlternative: [{ category: 'orders', action: 'view' }] }), async () => json({ requests: (await listAll<Record<string, unknown>>('refund_requests')).sort((a,b) => String(b.createdAt).localeCompare(String(a.createdAt))) })],
+  'PUT /api/admin/refunds/:id': [requireAdminPermission('financial', 'approve', { allowAlternative: [{ category: 'financial', action: 'reject' }, { category: 'financial', action: 'manage' }] }), async ({ params, body, user, adminContext, req }) => {
     const b = body as Record<string, unknown>;
     const status = String(b.status || '');
     if (!['approved', 'rejected'].includes(status)) return fail('Choose approve or reject.');
+    if (adminContext && !hasPermission(adminContext, 'financial', status === 'approved' ? 'approve' : 'reject')) {
+      return fail(`Permission denied: ${status === 'approved' ? 'APPROVE' : 'REJECT'} financial permission is required.`, 403);
+    }
     const [request] = await db.get<Record<string, unknown>>('refund_requests', [params.id], { consistent: true });
     if (!request) return fail('Refund request not found.', 404);
     if (request.status !== 'pending') return fail('This refund request has already been reviewed.');
@@ -4668,10 +5409,23 @@ export const handler = router({
       '/?view=orders&orderId=' + encodeURIComponent(order.id),
       { orderId: order.id }
     );
+    if (adminContext) {
+      await recordAdminActivity({
+        actor: adminContext,
+        actionPerformed: `refund_${status}`,
+        category: 'financial',
+        targetType: 'refund_request',
+        targetId: params.id,
+        summary: `Refund ${params.id} for order #${String(order.orderNumber)} marked ${status}.`,
+        previousState: { status: request.status },
+        updatedState: { status, adminNote: b.adminNote || '' },
+        req,
+      });
+    }
     return json({ updated: true, status, message: status === 'approved' ? (order.paymentMethod === 'Wallet' ? 'Refund approved and returned to the customer wallet.' : 'Refund approved. Return funds through the original payment method and record the transfer.') : 'Refund request rejected.' });
   }],
-  'GET /api/admin/wallet-topups': [...admin, async () => json({ topups: (await listAll<Record<string, unknown>>('wallet_topups')).sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt))) })],
-  'PUT /api/admin/wallet-topups/:id/confirm': [...admin, async ({ params, user }) => {
+  'GET /api/admin/wallet-topups': [requireAdminPermission('deposits', 'view', { allowAlternative: [{ category: 'financial', action: 'view' }] }), async () => json({ topups: (await listAll<Record<string, unknown>>('wallet_topups')).sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt))) })],
+  'PUT /api/admin/wallet-topups/:id/confirm': [requireAdminPermission('deposits', 'approve', { allowAlternative: [{ category: 'financial', action: 'approve' }] }), async ({ params, user, adminContext, req }) => {
     const [topup] = await db.get<Record<string, unknown>>('wallet_topups', [params.id], { consistent: true });
     if (!topup) return fail('Wallet top-up not found.', 404);
     if (topup.status === 'completed') return json({ confirmed: true, alreadyConfirmed: true, message: 'This wallet top-up was already credited.' });
@@ -4727,6 +5481,17 @@ export const handler = router({
         'wallet',
         '/?view=wallet'
       );
+      if (adminContext) {
+        await recordAdminActivity({
+          actor: adminContext,
+          actionPerformed: 'wallet_topup_confirmed_paystack',
+          category: 'deposits',
+          targetType: 'wallet_topup',
+          targetId: params.id,
+          summary: `Verified Paystack deposit of ${money(Number(topup.amount || 0))} for ${String(topup.email || topup.userId)}.`,
+          req,
+        });
+      }
       return json({ confirmed: true, verifiedByPaystack: true, message: 'Paystack payment verified successfully. Customer wallet credited.' });
     }
     if (topup.paymentMethod !== 'Bank transfer') return fail('This payment method requires its own verification process. No wallet credit was applied.');
@@ -4752,9 +5517,20 @@ export const handler = router({
         { role: 'customer', recipientName: String(topup.userName || ''), trigger: 'wallet_topup_confirmed' }
       );
     }
+    if (adminContext) {
+      await recordAdminActivity({
+        actor: adminContext,
+        actionPerformed: 'wallet_topup_confirmed_bank',
+        category: 'deposits',
+        targetType: 'wallet_topup',
+        targetId: params.id,
+        summary: `Confirmed manual deposit of ${money(Number(topup.amount || 0))} for ${String(topup.email || topup.userId)}.`,
+        req,
+      });
+    }
     return json({ confirmed: true, message: 'Manual bank transfer confirmed and customer wallet credited.' });
   }],
-  'PUT /api/admin/wallet-topups/:id/reject': [...admin, async ({ params, user }) => {
+  'PUT /api/admin/wallet-topups/:id/reject': [requireAdminPermission('deposits', 'reject', { allowAlternative: [{ category: 'financial', action: 'reject' }] }), async ({ params, user, adminContext, req }) => {
     const [topup] = await db.get<Record<string, unknown>>('wallet_topups', [params.id], { consistent: true });
     if (!topup) return fail('Wallet top-up not found.', 404);
     if (topup.status === 'rejected') return json({ rejected: true, alreadyRejected: true });
@@ -4767,9 +5543,20 @@ export const handler = router({
       'wallet',
       '/?view=wallet'
     );
+    if (adminContext) {
+      await recordAdminActivity({
+        actor: adminContext,
+        actionPerformed: 'wallet_topup_rejected',
+        category: 'deposits',
+        targetType: 'wallet_topup',
+        targetId: params.id,
+        summary: `Rejected wallet top-up request ${params.id} (${money(Number(topup.amount || 0))}).`,
+        req,
+      });
+    }
     return json({ rejected: true, message: 'Pending wallet top-up request rejected. No wallet money was deducted or credited.' });
   }],
-  'POST /api/admin/customers/:id/wallet-credit': [...admin, async ({ params, body, user }) => {
+  'POST /api/admin/customers/:id/wallet-credit': [requireAdminPermission('wallet', 'manage', { allowAlternative: [{ category: 'wallet', action: 'create' }] }), async ({ params, body, user, adminContext, req }) => {
     const amount = Math.floor(Number((body as { amount?: number }).amount));
     if (!Number.isSafeInteger(amount) || amount < 1 || amount > 10000000) return fail('Enter a valid customer wallet credit from ₦1 to ₦10,000,000.');
     const [profile] = await db.get<Record<string, unknown>>('profiles', [params.id]);
@@ -4786,10 +5573,22 @@ export const handler = router({
         'wallet',
         '/?view=wallet'
       );
+      if (adminContext) {
+        await recordAdminActivity({
+          actor: adminContext,
+          actionPerformed: 'customer_wallet_credited',
+          category: 'wallet',
+          targetType: 'customer_wallet',
+          targetId: params.id,
+          summary: `Credited customer wallet (${String(profile.email || params.id)}) with ${money(amount)}.`,
+          updatedState: { amount, newBalance: result.balance },
+          req,
+        });
+      }
       return json({ credited: true, amount, balance: result.balance, alreadyApplied: result.alreadyApplied });
     } catch (e) { return fail(e instanceof Error ? e.message : 'Could not fund customer wallet.', 500); }
   }],
-  'POST /api/admin/vendors/:id/wallet-credit': [...admin, async ({ params, body, user }) => {
+  'POST /api/admin/vendors/:id/wallet-credit': [requireAdminPermission('wallet', 'manage', { allowAlternative: [{ category: 'wallet', action: 'create' }] }), async ({ params, body, user, adminContext, req }) => {
     const vendor = await getVendor(params.id);
     if (!vendor || vendor.status !== 'approved') return fail('Approved vendor account not found.', 404);
     const amount = Math.floor(Number((body as { amount?: number }).amount));
@@ -4804,19 +5603,34 @@ export const handler = router({
         '/?view=vendor&tab=payouts',
         { tab: 'payouts' }
       );
+      if (adminContext) {
+        await recordAdminActivity({
+          actor: adminContext,
+          actionPerformed: 'vendor_wallet_credited',
+          category: 'wallet',
+          targetType: 'vendor_wallet',
+          targetId: params.id,
+          summary: `Credited vendor wallet (${String(vendor.shopName || params.id)}) with ${money(amount)}.`,
+          updatedState: { amount, newBalance: result.balance },
+          req,
+        });
+      }
       return json({ credited: true, amount, balance: result.balance });
     } catch (e) { return fail(e instanceof Error ? e.message : 'Could not fund vendor wallet.', 500); }
   }],
-  'GET /api/admin/withdrawals': [...admin, async () => {
+  'GET /api/admin/withdrawals': [requireAdminPermission('withdrawals', 'view', { allowAlternative: [{ category: 'financial', action: 'view' }] }), async () => {
     const vendor = (await listAll<Record<string,unknown>>('withdrawals')).map(w => ({ ...w, withdrawalType: 'vendor' }));
     const customers = (await listAll<Record<string,unknown>>('customer_withdrawals')).map(w => ({ ...w, withdrawalType: 'customer' }));
     const combined: Array<Record<string, unknown>> = [...vendor, ...customers];
     return json({ withdrawals: combined.sort((a,b) => String(b.createdAt).localeCompare(String(a.createdAt))) });
   }],
-  'PUT /api/admin/withdrawals/:id': [...admin, async ({params,body,user}) => {
+  'PUT /api/admin/withdrawals/:id': [requireAdminPermission('withdrawals', 'approve', { allowAlternative: [{ category: 'withdrawals', action: 'reject' }, { category: 'withdrawals', action: 'manage' }] }), async ({params,body,user,adminContext,req}) => {
     const b = body as Record<string,unknown>;
     const status = String(b.status || '');
     if (!['approved','rejected','paid'].includes(status)) return fail('Invalid withdrawal status.');
+    if (adminContext && !hasPermission(adminContext, 'withdrawals', status === 'rejected' ? 'reject' : 'approve')) {
+      return fail(`Permission denied: ${status === 'rejected' ? 'REJECT' : 'APPROVE'} withdrawal permission required.`, 403);
+    }
     const [customerRequest] = await db.get<Record<string,unknown>>('customer_withdrawals', [params.id], { consistent: true });
     if (customerRequest) {
       const previous = String(customerRequest.status || 'pending');
@@ -4843,6 +5657,19 @@ export const handler = router({
         'wallet',
         '/?view=wallet'
       );
+      if (adminContext) {
+        await recordAdminActivity({
+          actor: adminContext,
+          actionPerformed: `customer_withdrawal_${status}`,
+          category: 'withdrawals',
+          targetType: 'customer_withdrawal',
+          targetId: params.id,
+          summary: `Customer withdrawal ${params.id} (${money(Number(customerRequest.amount || 0))}) updated from ${previous} to ${status}.`,
+          previousState: { status: previous },
+          updatedState: { status },
+          req,
+        });
+      }
       return json({ updated: true, withdrawalType: 'customer', status });
     }
     const [vendorRequest] = await db.get<Record<string,unknown>>('withdrawals', [params.id], { consistent: true });
@@ -4857,6 +5684,19 @@ export const handler = router({
         '/?view=vendor&tab=payouts',
         { tab: 'payouts' }
       );
+      if (adminContext) {
+        await recordAdminActivity({
+          actor: adminContext,
+          actionPerformed: `vendor_withdrawal_${status}`,
+          category: 'withdrawals',
+          targetType: 'vendor_withdrawal',
+          targetId: params.id,
+          summary: `Vendor withdrawal ${params.id} (${money(Number(vendorRequest.amount || 0))}) updated to ${status}.`,
+          previousState: { status: vendorRequest.status },
+          updatedState: { status },
+          req,
+        });
+      }
     }
     return ok ? json({ updated: true, withdrawalType: 'vendor', status }) : fail('Could not update withdrawal.', 500);
   }],
@@ -5068,10 +5908,17 @@ export const handler = router({
   'POST /api/media': [requireAuth(), async ({ user, body }) => {
     const vendor = await requireApprovedVendor({ user });
     const b = body as { fileName?: string; contentType?: string; base64?: string };
-    const isAdminUser = user!.email?.toLowerCase() === ADMIN_EMAILS[0];
-    if (!vendor && !isAdminUser) return fail('Only approved vendors and the marketplace owner can upload product media.', 403);
+    const adminCtx = await resolveAdminContext(user);
+    const isMediaAdmin = Boolean(
+      adminCtx?.isAdmin &&
+      (adminCtx.isPrimaryOwner ||
+        hasPermission(adminCtx, 'products', 'create') ||
+        hasPermission(adminCtx, 'products', 'edit') ||
+        hasPermission(adminCtx, 'marketing', 'create'))
+    );
+    if (!vendor && !isMediaAdmin) return fail('Only approved vendors and authorized administrators can upload product media.', 403);
     if (!b.base64 || !b.contentType || (!b.contentType.startsWith('image/') && !b.contentType.startsWith('video/'))) return fail('Choose a valid image or video file.');
-    if (!isAdminUser && vendor && b.contentType.startsWith('video/')) {
+    if (!isMediaAdmin && vendor && b.contentType.startsWith('video/')) {
       const entitlements = getVendorEntitlements({
         status: String(vendor.status || ''),
         isVerified: Boolean(vendor.isVerified),
@@ -5089,7 +5936,7 @@ export const handler = router({
     return json({ path, url: signed.url });
   }],
 
-  'GET /api/admin/users': [...admin, async () => {
+  'GET /api/admin/users': [requireAdminPermission('customers', 'view'), async () => {
     const [profiles, authUsers, orders, vendors, products, wallets, affiliates, resets] = await Promise.all([
       listAll<Record<string, unknown>>('profiles'),
       listAll<Record<string, unknown>>('users'),
@@ -5169,9 +6016,9 @@ export const handler = router({
     }).sort((a: Record<string, unknown>, b: Record<string, unknown>) => String(b.lastLoginAt || b.lastSeenAt || b.createdAt || '').localeCompare(String(a.lastLoginAt || a.lastSeenAt || a.createdAt || '')));
     return json({ users, totalUsers: users.length });
   }],
-  'POST /api/admin/users/:id/reset-password': [...admin, async ({ params, body }) => {
+  'POST /api/admin/users/:id/reset-password': [requireAdminPermission('customers', 'edit'), async ({ params, body, adminContext, req }) => {
     if (params.id === ADMIN_OWNER_ID) {
-      return fail('Use the Owner Admin Security section to manage the owner password.', 400);
+      return fail('Protected Primary Owner account cannot be modified.', 403);
     }
     const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
     const newPassword = String(b.newPassword || '');
@@ -5192,8 +6039,9 @@ export const handler = router({
     }
 
     const email = String(authRec?.email || profileRec?.email || '').trim().toLowerCase();
-    if (ADMIN_EMAILS.includes(email)) {
-      return fail('Use the Owner Admin Security section to manage the owner password.', 400);
+    const adminTarget = await findAdminAccountByUserOrEmail(params.id, email);
+    if (ADMIN_EMAILS.includes(email) || adminTarget) {
+      return fail('Administrator and Primary Owner passwords cannot be changed from the customer directory.', 403);
     }
 
     const now = new Date().toISOString();
@@ -5224,9 +6072,9 @@ export const handler = router({
       message: `Password updated securely for ${String(profileRec?.fullName || email || 'customer')}.`,
     });
   }],
-  'POST /api/admin/users/:id/reset-code': [...admin, async ({ params }) => {
+  'POST /api/admin/users/:id/reset-code': [requireAdminPermission('customers', 'edit'), async ({ params, adminContext, req }) => {
     if (params.id === ADMIN_OWNER_ID) {
-      return fail('Verification codes are only for customer accounts.', 400);
+      return fail('Protected Primary Owner account cannot receive customer reset codes.', 403);
     }
     const [[authRec], [profileRec]] = await Promise.all([
       db.get<Record<string, unknown>>('users', [params.id], { consistent: true }),
@@ -5240,8 +6088,9 @@ export const handler = router({
     if (!isValidEmail(email)) {
       return fail('This customer account does not have a valid email address.');
     }
-    if (ADMIN_EMAILS.includes(email)) {
-      return fail('Verification codes are only for customer accounts.', 400);
+    const adminTarget = await findAdminAccountByUserOrEmail(params.id, email);
+    if (ADMIN_EMAILS.includes(email) || adminTarget) {
+      return fail('Verification codes cannot be generated for Primary Owner or administrator accounts.', 403);
     }
 
     const now = new Date().toISOString();
@@ -5304,7 +6153,7 @@ export const handler = router({
         : `6-digit verification code generated for ${email}. Share it with the customer to complete their reset.`,
     });
   }],
-  'GET /api/admin/affiliates': [...admin, async () => {
+  'GET /api/admin/affiliates': [requireAdminPermission('affiliates', 'view'), async () => {
     const [affiliates, commissions, withdrawals] = await Promise.all([
       listAll<Record<string, unknown>>('affiliates'),
       listAll<Record<string, unknown>>('affiliate_commissions'),
@@ -5330,7 +6179,7 @@ export const handler = router({
       }
     });
   }],
-  'PUT /api/admin/affiliates/:id': [...admin, async ({ params, body, user }) => {
+  'PUT /api/admin/affiliates/:id': [requireAdminPermission('affiliates', 'edit', { allowAlternative: [{ category: 'affiliates', action: 'approve' }, { category: 'affiliates', action: 'manage' }] }), async ({ params, body, user, adminContext, req }) => {
     const b = body as { status?: string };
     if (!['approved','rejected','suspended','active'].includes(String(b.status))) return fail('Choose a valid affiliate status.');
     const [affiliate] = await db.get<Record<string, unknown>>('affiliates', [params.id]);
@@ -5346,6 +6195,19 @@ export const handler = router({
         'affiliate',
         '/?view=affiliate'
       );
+      if (adminContext) {
+        await recordAdminActivity({
+          actor: adminContext,
+          actionPerformed: `affiliate_${status}`,
+          category: 'affiliates',
+          targetType: 'affiliate',
+          targetId: params.id,
+          summary: `Affiliate ${String(affiliate.fullName || affiliate.email || params.id)} updated to ${status}.`,
+          previousState: { status: affiliate.status },
+          updatedState: { status },
+          req,
+        });
+      }
     }
     if (ok && affiliate.email) {
       void sendEmail(
@@ -5362,7 +6224,7 @@ export const handler = router({
     }
     return ok ? json({ updated: true, status }) : fail('Could not update affiliate status.', 500);
   }],
-  'PUT /api/admin/affiliate-withdrawals/:id': [...admin, async ({ params, body, user }) => {
+  'PUT /api/admin/affiliate-withdrawals/:id': [requireAdminPermission('withdrawals', 'approve', { allowAlternative: [{ category: 'commissions', action: 'approve' }, { category: 'affiliates', action: 'manage' }] }), async ({ params, body, user, adminContext, req }) => {
     const b = body as { status?: string };
     const status = String(b.status || '');
     if (!['approved','rejected','paid'].includes(status)) return fail('Choose approved, rejected or paid.');
@@ -5380,17 +6242,43 @@ export const handler = router({
         'affiliate',
         '/?view=affiliate'
       );
+      if (adminContext) {
+        await recordAdminActivity({
+          actor: adminContext,
+          actionPerformed: `affiliate_withdrawal_${status}`,
+          category: 'withdrawals',
+          targetType: 'affiliate_withdrawal',
+          targetId: params.id,
+          summary: `Affiliate withdrawal ${params.id} (${money(Number(withdrawal.amount || 0))}) updated to ${status}.`,
+          previousState: { status: previous },
+          updatedState: { status },
+          req,
+        });
+      }
     }
     return ok ? json({ updated: true, status }) : fail('Could not update affiliate withdrawal.', 500);
   }],
-  'GET /api/admin/vendors': [...admin, async () => json({ vendors: await listAll<Record<string, unknown>>('vendors') })],
-  'PUT /api/admin/vendors/:id': [...admin, async ({ params, body }) => {
+  'GET /api/admin/vendors': [requireAdminPermission('vendors', 'view'), async () => json({ vendors: await listAll<Record<string, unknown>>('vendors') })],
+  'PUT /api/admin/vendors/:id': [requireAdminPermission('vendors', 'edit', { allowAlternative: [{ category: 'vendors', action: 'approve' }, { category: 'vendors', action: 'manage' }] }), async ({ params, body, adminContext, req }) => {
     const b = body as { status?: string };
     if (!['pending', 'approved', 'rejected', 'suspended'].includes(String(b.status))) return fail('Invalid vendor status.');
     const [vendor] = await db.get<Record<string, unknown>>('vendors', [params.id]);
     const [ok] = await db.tx.update('vendors', [{ id: params.id, record: { status: b.status, reviewedAt: new Date().toISOString() } }], { patch: true });
     if (ok) {
       await notifyUser(params.id, 'Vendor application update', 'Your vendor application status is now: ' + String(b.status) + '. Tap to open Seller Centre.', 'vendor', '/?view=vendor');
+      if (adminContext) {
+        await recordAdminActivity({
+          actor: adminContext,
+          actionPerformed: `vendor_${String(b.status)}`,
+          category: 'vendors',
+          targetType: 'vendor',
+          targetId: params.id,
+          summary: `Vendor ${String(vendor?.shopName || params.id)} updated from ${String(vendor?.status || 'unknown')} to ${String(b.status)}.`,
+          previousState: { status: vendor?.status },
+          updatedState: { status: b.status },
+          req,
+        });
+      }
       if (vendor?.email) {
         void sendEmail(
           String(vendor.email),
@@ -5407,7 +6295,7 @@ export const handler = router({
     }
     return ok ? json({ updated: true }) : fail('Vendor not found.', 404);
   }],
-  'GET /api/admin/verifications': [...admin, async () => {
+  'GET /api/admin/verifications': [requireAdminPermission('vendors', 'view'), async () => {
     const [verifications, vendors] = await Promise.all([
       listAll<VendorVerificationRecord>('vendor_verifications'),
       listAll<Record<string, unknown>>('vendors'),
@@ -5433,7 +6321,7 @@ export const handler = router({
       .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
     return json({ verifications: enriched });
   }],
-  'GET /api/admin/vendors/:id/verification/document/:kind': [...admin, async ({ params, params: { id } }) => {
+  'GET /api/admin/vendors/:id/verification/document/:kind': [requireAdminPermission('vendors', 'view'), async ({ params, params: { id } }) => {
     const kind = params.kind === 'cac' ? 'cac' : params.kind === 'national_id' ? 'national_id' : '';
     if (!kind) return fail('Invalid document type.', 400);
     const [verification] = await db.get<VendorVerificationRecord>('vendor_verifications', [id], { consistent: true });
@@ -5452,7 +6340,7 @@ export const handler = router({
       body: asset.buffer,
     };
   }],
-  'POST /api/admin/verifications/:id/confirm-transfer': [...admin, async ({ params, user }) => {
+  'POST /api/admin/verifications/:id/confirm-transfer': [requireAdminPermission('vendors', 'approve', { allowAlternative: [{ category: 'financial', action: 'approve' }] }), async ({ params, user, adminContext, req }) => {
     const [verification] = await db.get<VendorVerificationRecord>('vendor_verifications', [params.id], { consistent: true });
     if (!verification || verification.paymentMethod !== 'Bank transfer') {
       return fail('Manual bank transfer verification payment not found.', 404);
@@ -5488,10 +6376,21 @@ export const handler = router({
       '/?view=vendor&tab=verification',
       { tab: 'verification' }
     );
+    if (adminContext) {
+      await recordAdminActivity({
+        actor: adminContext,
+        actionPerformed: 'vendor_verification_transfer_confirmed',
+        category: 'vendors',
+        targetType: 'vendor_verification',
+        targetId: params.id,
+        summary: `Confirmed manual transfer for shop verification ${params.id}.`,
+        req,
+      });
+    }
     const [updated] = await db.get<VendorVerificationRecord>('vendor_verifications', [params.id], { consistent: true });
     return json({ confirmed: true, verification: updated });
   }],
-  'PUT /api/admin/verifications/:id/review': [...admin, async ({ params, body, user }) => {
+  'PUT /api/admin/verifications/:id/review': [requireAdminPermission('vendors', 'approve', { allowAlternative: [{ category: 'vendors', action: 'reject' }, { category: 'vendors', action: 'manage' }] }), async ({ params, body, user, adminContext, req }) => {
     const b = (body && typeof body === 'object' ? body : {}) as {
       decision?: string;
       reason?: string;
@@ -5611,8 +6510,8 @@ export const handler = router({
     const [updated] = await db.get<VendorVerificationRecord>('vendor_verifications', [params.id], { consistent: true });
     return json({ updated: true, verification: updated });
   }],
-  'GET /api/admin/coupons': [...admin, async () => json({ coupons: await listAll<Record<string, unknown>>('coupons') })],
-  'POST /api/admin/coupons': [...admin, async ({ user, body }) => {
+  'GET /api/admin/coupons': [requireAdminPermission('marketing', 'view'), async () => json({ coupons: await listAll<Record<string, unknown>>('coupons') })],
+  'POST /api/admin/coupons': [requireAdminPermission('marketing', 'create'), async ({ user, body, adminContext, req }) => {
     const b = body as Record<string, unknown>;
     const code = String(b.code || '').trim().toUpperCase();
     const discountType = String(b.discountType || 'percentage');
@@ -5636,22 +6535,56 @@ export const handler = router({
       discountType, discountValue, productIds, minOrderAmount: Math.max(0, Number(b.minOrderAmount || 0)),
       maxDiscount: Math.max(0, Number(b.maxDiscount || 0)), usageLimit, usedCount: 0, startsAt, expiresAt,
       status: 'active', createdAt: new Date().toISOString() }]);
+    if (saved && adminContext) {
+      await recordAdminActivity({
+        actor: adminContext,
+        actionPerformed: 'coupon_created',
+        category: 'marketing',
+        targetType: 'coupon',
+        targetId: id,
+        summary: `Created marketplace coupon ${code}.`,
+        updatedState: { code, discountType, discountValue },
+        req,
+      });
+    }
     return saved ? json({ id, message: 'Marketplace coupon created.' }, 201) : fail('Could not create marketplace coupon.', 500);
   }],
-  'PUT /api/admin/coupons/:id': [...admin, async ({ params, body }) => {
+  'PUT /api/admin/coupons/:id': [requireAdminPermission('marketing', 'edit'), async ({ params, body, adminContext, req }) => {
     const [coupon] = await db.get<Record<string, unknown>>('coupons', [params.id]);
     if (!coupon) return fail('Coupon not found.', 404);
     const b = body as { status?: string };
     if (!['active', 'inactive'].includes(String(b.status))) return fail('Choose active or inactive status.');
     const [ok] = await db.tx.update('coupons', [{ id: params.id, record: { status: b.status, updatedAt: new Date().toISOString() } }], { patch: true });
+    if (ok && adminContext) {
+      await recordAdminActivity({
+        actor: adminContext,
+        actionPerformed: 'coupon_status_updated',
+        category: 'marketing',
+        targetType: 'coupon',
+        targetId: params.id,
+        summary: `Coupon ${String(coupon.code || params.id)} set to ${String(b.status)}.`,
+        req,
+      });
+    }
     return ok ? json({ updated: true }) : fail('Could not update coupon.', 500);
   }],
-  'DELETE /api/admin/coupons/:id': [...admin, async ({ params }) => {
+  'DELETE /api/admin/coupons/:id': [requireAdminPermission('marketing', 'delete'), async ({ params, adminContext, req }) => {
     const [ok] = await db.delete('coupons', [params.id]);
+    if (ok && adminContext) {
+      await recordAdminActivity({
+        actor: adminContext,
+        actionPerformed: 'coupon_deleted',
+        category: 'marketing',
+        targetType: 'coupon',
+        targetId: params.id,
+        summary: `Deleted coupon ${params.id}.`,
+        req,
+      });
+    }
     return ok ? json({ deleted: true }) : fail('Coupon not found.', 404);
   }],
-  'GET /api/admin/products': [...admin, async () => json({ products: await listProducts() })],
-  'POST /api/admin/products/affiliate-default': [...admin, async () => {
+  'GET /api/admin/products': [requireAdminPermission('products', 'view'), async () => json({ products: await listProducts() })],
+  'POST /api/admin/products/affiliate-default': [requireAdminPermission('commissions', 'manage', { allowAlternative: [{ category: 'products', action: 'manage' }, { category: 'products', action: 'view' }] }), async () => {
     const allProducts = await listAll<Record<string, unknown>>('products');
     const needsDefault = allProducts.filter(product => Number(product.affiliateCommissionPercent ?? 0) < 5);
     if (needsDefault.length) {
@@ -5661,7 +6594,7 @@ export const handler = router({
     }
     return json({ updatedCount: needsDefault.length, totalProducts: allProducts.length, defaultAffiliateCommissionPercent: 5 });
   }],
-  'POST /api/admin/products': [...admin, async ({ user, body }) => {
+  'POST /api/admin/products': [requireAdminPermission('products', 'create'), async ({ user, body, adminContext, req }) => {
     const b = body as Record<string, unknown>;
     if (!String(b.name || '').trim() || Number(b.price) <= 0) return fail('Enter a product name and valid price.');
     const standardPrice = Number(b.price);
@@ -5676,17 +6609,42 @@ export const handler = router({
       tag: String(b.tag || 'New'), affiliateCommissionPercent: Number(b.affiliateCommissionPercent ?? 0), ...(b.marketplaceCommissionPercent !== undefined ? { marketplaceCommissionPercent: Number(b.marketplaceCommissionPercent) } : {}), options: Array.isArray(b.options) ? b.options : [], images: Array.isArray(b.images) ? b.images : [],
       videos: Array.isArray(b.videos) ? b.videos : [], vendorId: user!.userId, vendorName: 'Yakaji Digital Hub',
       status: 'approved', createdAt: new Date().toISOString() }]);
+    if (saved && adminContext) {
+      await recordAdminActivity({
+        actor: adminContext,
+        actionPerformed: 'product_created',
+        category: 'products',
+        targetType: 'product',
+        targetId: id,
+        summary: `Published marketplace product "${String(b.name).trim()}" (${money(standardPrice)}).`,
+        updatedState: { name: b.name, category: b.category, price: standardPrice },
+        req,
+      });
+    }
     return saved ? json({ id }, 201) : fail('Could not save product.', 500);
   }],
-  'PUT /api/admin/products/:id/review': [...admin, async ({ params, body }) => {
+  'PUT /api/admin/products/:id/review': [requireAdminPermission('products', 'approve', { allowAlternative: [{ category: 'products', action: 'reject' }, { category: 'products', action: 'manage' }] }), async ({ params, body, adminContext, req }) => {
     const b = body as { status?: string };
     if (!['pending', 'approved', 'rejected'].includes(String(b.status))) return fail('Invalid product review status.');
     const [product] = await db.get<Record<string, unknown>>('products', [params.id]);
     const [ok] = await db.tx.update('products', [{ id: params.id, record: { status: b.status, reviewedAt: new Date().toISOString() } }], { patch: true });
     if (ok && product?.vendorId) await notifyUser(String(product.vendorId), 'Product review update', 'Your product "' + String(product.name || 'product') + '" was ' + String(b.status) + ' by marketplace admin.', 'vendor', '/?view=vendor&tab=products', { productId: params.id, tab: 'products' });
+    if (ok && adminContext) {
+      await recordAdminActivity({
+        actor: adminContext,
+        actionPerformed: `product_${String(b.status)}`,
+        category: 'products',
+        targetType: 'product',
+        targetId: params.id,
+        summary: `Product "${String(product?.name || params.id)}" reviewed as ${String(b.status)}.`,
+        previousState: { status: product?.status },
+        updatedState: { status: b.status },
+        req,
+      });
+    }
     return ok ? json({ updated: true }) : fail('Product not found.', 404);
   }],
-  'PUT /api/admin/products/:id': [...admin, async ({ params, body }) => {
+  'PUT /api/admin/products/:id': [requireAdminPermission('products', 'edit'), async ({ params, body, adminContext, req }) => {
     const b = body as Record<string, unknown>;
     const affiliateCommissionPercent = Number(b.affiliateCommissionPercent ?? 5);
     if (!Number.isInteger(affiliateCommissionPercent) || (affiliateCommissionPercent !== 0 && (affiliateCommissionPercent < 5 || affiliateCommissionPercent > 25))) return fail('Affiliate commission must be 0% or a whole percentage from 5% to 25%.');
@@ -5701,13 +6659,37 @@ export const handler = router({
       images: Array.isArray(b.images) ? b.images : [], videos: Array.isArray(b.videos) ? b.videos : [],
       status: 'approved', updatedAt: new Date().toISOString()
     } }], { patch: true });
+    if (ok && adminContext) {
+      await recordAdminActivity({
+        actor: adminContext,
+        actionPerformed: 'product_updated',
+        category: 'products',
+        targetType: 'product',
+        targetId: params.id,
+        summary: `Updated product "${String(b.name || params.id)}" (${money(Number(b.price))}).`,
+        req,
+      });
+    }
     return ok ? json({ updated: true }) : fail('Product not found.', 404);
   }],
-  'DELETE /api/admin/products/:id': [...admin, async ({ params }) => {
+  'DELETE /api/admin/products/:id': [requireAdminPermission('products', 'delete'), async ({ params, adminContext, req }) => {
+    const [existing] = await db.get<Record<string, unknown>>('products', [params.id]);
     const [ok] = await db.delete('products', [params.id]);
+    if (ok && adminContext) {
+      await recordAdminActivity({
+        actor: adminContext,
+        actionPerformed: 'product_deleted',
+        category: 'products',
+        targetType: 'product',
+        targetId: params.id,
+        summary: `Removed product "${String(existing?.name || params.id)}".`,
+        previousState: existing ? { name: existing.name, price: existing.price } : null,
+        req,
+      });
+    }
     return ok ? json({ deleted: true }) : fail('Product not found.', 404);
   }],
-  'GET /api/admin/orders': [...admin, async () => {
+  'GET /api/admin/orders': [requireAdminPermission('orders', 'view'), async () => {
     const [orders, vendors, products, profiles, authUsers, affiliates] = await Promise.all([
       listAll<OrderRecord>('orders'),
       listAll<Record<string, unknown>>('vendors'),
@@ -5726,7 +6708,7 @@ export const handler = router({
     });
     return json({ orders: enriched });
   }],
-  'GET /api/admin/analytics': [...admin, async () => {
+  'GET /api/admin/analytics': [requireAdminPermission('analytics', 'view', { allowAlternative: [{ category: 'dashboard', action: 'view' }] }), async ({ adminContext }) => {
     const orders = await listAll<OrderRecord>('orders');
     const vendors = await listAll<Record<string, unknown>>('vendors');
     const reports = periodReports(orders);
@@ -5818,10 +6800,11 @@ export const handler = router({
       pendingSales: orders.filter(order => order.paymentStatus !== 'completed' && !isRefunded(order)).reduce((sum, order) => sum + order.items.filter(item => vendorIds.has(String(item.vendorId))).reduce((n, item) => n + item.price * item.quantity, 0), 0),
       commissionByVendor, commissionByProduct, dailyCommissionTrend, monthlyCommissionTrend, commissionByDate
     };
-    return json({ reports, vendorSales, lifetime: salesSummary(orders), users: { total: profiles.length }, dailyTrend, monthlyTrend, orderStatuses, paymentMethods,
-      paidRevenue: orders.filter(order => order.paymentStatus === 'completed' && !isRefunded(order)).reduce((sum, order) => sum + Number(order.total || 0), 0), commissionAnalytics });
+    const rawAnalytics = { reports, vendorSales, lifetime: salesSummary(orders), users: { total: profiles.length }, dailyTrend, monthlyTrend, orderStatuses, paymentMethods,
+      paidRevenue: orders.filter(order => order.paymentStatus === 'completed' && !isRefunded(order)).reduce((sum, order) => sum + Number(order.total || 0), 0), commissionAnalytics };
+    return json(adminContext ? sanitizeAnalyticsForAdmin(rawAnalytics, adminContext) : rawAnalytics);
   }],
-  'PUT /api/admin/orders/:id/payment-review': [...admin, async ({ params, body, user }) => {
+  'PUT /api/admin/orders/:id/payment-review': [requireAdminPermission('financial', 'reject', { allowAlternative: [{ category: 'financial', action: 'manage' }] }), async ({ params, body, user, adminContext, req }) => {
     const b = body as { decision?: string; reason?: string };
     const decision = String(b.decision || '');
     const reason = String(b.reason || '').trim().slice(0, 300);
@@ -5867,7 +6850,7 @@ export const handler = router({
     }
     return json({ updated: true, paymentStatus: nextStatus, message: decision === 'rejected' ? 'Payment rejected. The order remains unpaid.' : 'Payment left pending. The order remains unpaid.' });
   }],
-  'PUT /api/admin/orders/:id/payment': [...admin, async ({ params, user, body }) => {
+  'PUT /api/admin/orders/:id/payment': [requireAdminPermission('financial', 'approve'), async ({ params, user, body, adminContext, req }) => {
     const [existing] = await db.get<OrderRecord>('orders', [params.id], { consistent: true });
     if (!existing) return fail('Order not found.', 404);
     if (existing.paymentStatus === 'completed') {
@@ -5998,7 +6981,7 @@ export const handler = router({
             : 'Manual bank transfer confirmed. Status changed from Pending Payment to Successfully Paid.'
     });
   }],
-  'GET /api/admin/email-status': [...admin, async () => {
+  'GET /api/admin/email-status': [requireAdminPermission('settings', 'view'), async () => {
     const names = await secrets.listSecretNames();
     const hasApiKey = names.includes('SENDGRID_API_KEY');
     const hasFromAddress = names.includes('EMAIL_FROM');
@@ -6020,7 +7003,7 @@ export const handler = router({
       logs
     });
   }],
-  'PUT /api/admin/email-settings': [...admin, async ({ body }) => {
+  'PUT /api/admin/email-settings': [requireAdminPermission('settings', 'manage'), async ({ body }) => {
     const normalized = {
       ...normalizeEmailActivitySettings(body),
       id: 'email_activities',
@@ -6038,7 +7021,7 @@ export const handler = router({
       message: 'SendGrid email activity triggers saved.',
     });
   }],
-  'POST /api/admin/email-test': [...admin, async ({ body }) => {
+  'POST /api/admin/email-test': [requireAdminPermission('settings', 'manage'), async ({ body }) => {
     const b = (body && typeof body === 'object' ? body : {}) as { recipient?: unknown };
     const recipient = String(b.recipient || ADMIN_EMAILS[0]).trim();
     if (!isValidEmail(recipient)) {
@@ -6065,7 +7048,7 @@ export const handler = router({
         : result.reason || 'Could not send test email via SendGrid.',
     });
   }],
-  'POST /api/admin/orders/:id/resend-emails': [...admin, async ({ params }) => {
+  'POST /api/admin/orders/:id/resend-emails': [requireAdminPermission('orders', 'manage', { allowAlternative: [{ category: 'orders', action: 'edit' }] }), async ({ params }) => {
     const [existing] = await db.get<OrderRecord>('orders', [params.id], { consistent: true });
     if (!existing) return fail('Order not found.', 404);
     if (existing.paymentStatus !== 'completed') {
@@ -6090,7 +7073,7 @@ export const handler = router({
           : 'Email delivery attempted.'
     });
   }],
-  'PUT /api/admin/orders/bulk-status': [...admin, async ({ body }) => {
+  'PUT /api/admin/orders/bulk-status': [requireAdminPermission('orders', 'edit'), async ({ body, adminContext, req }) => {
     const b = (body && typeof body === 'object' ? body : {}) as {
       orderIds?: unknown;
       status?: unknown;
@@ -6163,7 +7146,7 @@ export const handler = router({
           : `All ${unchangedCount} selected order${unchangedCount === 1 ? ' is' : 's are'} already set to ${nextStatus}.`,
     });
   }],
-  'PUT /api/admin/orders/:id': [...admin, async ({ params, body, user }) => {
+  'PUT /api/admin/orders/:id': [requireAdminPermission('orders', 'edit'), async ({ params, body, user, adminContext, req }) => {
     const b = (body && typeof body === 'object' ? body : {}) as {
       status?: string;
       courier?: string;
@@ -6173,6 +7156,10 @@ export const handler = router({
     };
     const [existing] = await db.get<OrderRecord>('orders', [params.id], { consistent: true });
     if (!existing) return fail('Order not found.', 404);
+
+    if (b.paymentStatus !== undefined && adminContext && !hasPermission(adminContext, 'financial', 'approve')) {
+      return fail('Permission denied: modifying order payment status requires financial approval permission.', 403);
+    }
 
     const hasStatusChange = b.status !== undefined && String(b.status) !== '';
     const nextStatus = hasStatusChange ? String(b.status) : String(existing.status);
@@ -6206,6 +7193,19 @@ export const handler = router({
 
     const [ok] = await db.tx.update('orders', [{ id: params.id, record: patchRecord }], { patch: true });
     if (!ok) return fail('Could not update order.', 500);
+    if (adminContext) {
+      await recordAdminActivity({
+        actor: adminContext,
+        actionPerformed: hasStatusChange ? 'order_status_updated' : 'order_updated',
+        category: 'orders',
+        targetType: 'order',
+        targetId: params.id,
+        summary: `Updated order #${String(existing.orderNumber)} (${hasStatusChange ? `${existing.status} -> ${nextStatus}` : 'details'}).`,
+        previousState: { status: existing.status, paymentStatus: existing.paymentStatus, courier: existing.courier },
+        updatedState: patchRecord,
+        req,
+      });
+    }
 
     const [updatedOrder] = await db.get<OrderRecord>('orders', [params.id], { consistent: true });
     const latestOrder = (updatedOrder || { ...existing, ...patchRecord }) as OrderRecord;
@@ -6422,13 +7422,13 @@ export const handler = router({
       message: 'Shop follower announcement cancelled and removed from the board.',
     });
   }],
-  'GET /api/admin/announcements': [...admin, async () => {
+  'GET /api/admin/announcements': [requireAdminPermission('marketing', 'view', { allowAlternative: [{ category: 'notifications', action: 'view' }] }), async () => {
     const announcements = (await listAll<Record<string, unknown>>('market_announcements'))
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
       .slice(0, 100);
     return json({ announcements });
   }],
-  'POST /api/admin/announcements': [...admin, async ({ body, user }) => {
+  'POST /api/admin/announcements': [requireAdminPermission('marketing', 'create', { allowAlternative: [{ category: 'notifications', action: 'create' }] }), async ({ body, user, adminContext, req }) => {
     const b = body as { title?: string; message?: string; audience?: string };
     const title = String(b.title || '').trim();
     const message = String(b.message || '').trim();
@@ -6471,13 +7471,24 @@ export const handler = router({
     await db.tx.update('market_announcements', [{
       id, record: { deliveredCount: delivered, deliveryAttemptedAt: new Date().toISOString() }
     }], { patch: true });
+    if (adminContext) {
+      await recordAdminActivity({
+        actor: adminContext,
+        actionPerformed: 'announcement_published',
+        category: 'marketing',
+        targetType: 'announcement',
+        targetId: id,
+        summary: `Published marketplace announcement "${title}" to ${audience} (${delivered} notified).`,
+        req,
+      });
+    }
     return json({
       sent: delivered,
       announcement: { id, title, message, audience, status: 'active', sentCount: targets.length, deliveredCount: delivered, createdAt },
       message: 'Announcement published to board and delivered to ' + delivered + ' of ' + targets.length + ' targeted account(s).'
     });
   }],
-  'POST /api/admin/announcements/:id/cancel': [...admin, async ({ params, user }) => {
+  'POST /api/admin/announcements/:id/cancel': [requireAdminPermission('marketing', 'delete', { allowAlternative: [{ category: 'notifications', action: 'manage' }] }), async ({ params, user, adminContext, req }) => {
     const announcementId = String(params.id || '').trim();
     if (!announcementId) return fail('Announcement ID is required.');
     const [existing] = await db.get<Record<string, unknown>>('market_announcements', [announcementId], { consistent: true });
@@ -6504,6 +7515,17 @@ export const handler = router({
     if (matchingNotificationIds.length) {
       await db.delete('user_notifications', matchingNotificationIds);
     }
+    if (adminContext) {
+      await recordAdminActivity({
+        actor: adminContext,
+        actionPerformed: 'announcement_cancelled',
+        category: 'marketing',
+        targetType: 'announcement',
+        targetId: announcementId,
+        summary: `Cancelled announcement ${announcementId}.`,
+        req,
+      });
+    }
     const [updated] = await db.get<Record<string, unknown>>('market_announcements', [announcementId], { consistent: true });
     return json({
       cancelled: true,
@@ -6512,7 +7534,7 @@ export const handler = router({
       message: 'Announcement cancelled and removed from the marketplace board.',
     });
   }],
-  'DELETE /api/admin/announcements/:id': [...admin, async ({ params, user }) => {
+  'DELETE /api/admin/announcements/:id': [requireAdminPermission('marketing', 'delete', { allowAlternative: [{ category: 'notifications', action: 'manage' }] }), async ({ params, user }) => {
     const announcementId = String(params.id || '').trim();
     if (!announcementId) return fail('Announcement ID is required.');
     const [existing] = await db.get<Record<string, unknown>>('market_announcements', [announcementId], { consistent: true });
@@ -7122,6 +8144,904 @@ export const handler = router({
       },
       201
     );
+  }],
+
+  // =========================================================================
+  // ENTERPRISE MULTI-ADMIN MANAGEMENT & OWNER CONTROL CENTER API ROUTES
+  // =========================================================================
+  'GET /api/admin/multi/me': [requireAdminPermission('dashboard', 'view'), async ({ adminContext }) => {
+    return json({ adminProfile: adminContext });
+  }],
+
+  'GET /api/admin/multi/overview': [requirePrimaryOwner('view the Owner Control Center'), async () => {
+    await ensureMultiAdminBootstrapped();
+    const [admins, roles, invitations, logs, loginEvents] = await Promise.all([
+      listCollection<AdminAccountRecord>(COLLECTION_ADMIN_ACCOUNTS),
+      getAllAdminRoles(),
+      listCollection<AdminInvitationRecord>(COLLECTION_ADMIN_INVITATIONS),
+      listCollection<AdminActivityLogRecord>(COLLECTION_ADMIN_ACTIVITY_LOGS, 500),
+      listCollection<AdminLoginEventRecord>(COLLECTION_ADMIN_LOGIN_EVENTS, 300),
+    ]);
+    const sortedLogs = logs.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const sortedLogins = loginEvents.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const pendingInvites = invitations.filter((i) => i.status === 'pending' && Date.parse(i.expiresAt) > Date.now());
+    const permissionChanges = sortedLogs.filter((l) =>
+      ['admin_permissions_updated', 'admin_role_created', 'admin_role_updated', 'admin_appointed', 'admin_suspended', 'admin_reactivated', 'admin_removed'].includes(l.actionPerformed)
+    );
+    const sensitiveLogs = sortedLogs.filter((l) =>
+      ['financial', 'withdrawals', 'deposits', 'wallet', 'commissions', 'administrators', 'settings', 'security'].includes(l.category)
+    );
+
+    return json({
+      metrics: {
+        totalAdministrators: admins.filter((a) => a.status !== 'removed').length,
+        activeAdministrators: admins.filter((a) => a.status === 'active').length,
+        suspendedAdministrators: admins.filter((a) => a.status === 'suspended').length,
+        pendingInvitations: pendingInvites.length,
+        totalRoles: roles.length,
+        customRoles: roles.filter((r) => !r.isSystem).length,
+      },
+      recentLogins: sortedLogins.slice(0, 12),
+      recentPermissionChanges: permissionChanges.slice(0, 12),
+      recentSensitiveActivities: sensitiveLogs.slice(0, 15),
+    });
+  }],
+
+  'GET /api/admin/multi/admins': [requirePrimaryOwner('view all marketplace administrators'), async () => {
+    await ensureMultiAdminBootstrapped();
+    const [accounts, roles] = await Promise.all([
+      listCollection<AdminAccountRecord>(COLLECTION_ADMIN_ACCOUNTS),
+      getAllAdminRoles(),
+    ]);
+    const roleMap = new Map(roles.map((r) => [r.id, r]));
+    const sanitized = accounts
+      .map((acc) => {
+        const isOwner = isPrimaryOwnerIdentity(acc);
+        const role = roleMap.get(acc.roleId);
+        const effectivePermissions = resolveEffectivePermissions(
+          role ? normalizePermissionMatrix(role.permissions, false) : createEmptyPermissionMatrix(false),
+          acc.customPermissions || null,
+          isOwner
+        );
+        const { twoFactorSecret: _omitSecret, ...safeRecord } = acc as AdminAccountRecord & { twoFactorSecret?: string };
+        return {
+          ...safeRecord,
+          isPrimaryOwner: isOwner,
+          roleName: isOwner ? 'Primary Owner Admin' : role?.name || acc.roleName,
+          effectivePermissions,
+        };
+      })
+      .sort((a, b) => {
+        if (a.isPrimaryOwner) return -1;
+        if (b.isPrimaryOwner) return 1;
+        return b.createdAt.localeCompare(a.createdAt);
+      });
+    return json({ administrators: sanitized });
+  }],
+
+  'POST /api/admin/multi/admins': [requirePrimaryOwner('appoint a new administrator'), async ({ body, adminContext, req }) => {
+    await ensureMultiAdminBootstrapped();
+    const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+    const check = validateNewAdminInput(b);
+    if (!check.valid) return fail(check.error);
+
+    const { fullName, email, phone, username, roleId, status, sendInvitation, password } = check.data;
+    const role = await getRoleById(roleId);
+    if (!role || role.isOwnerRole) {
+      return fail('Selected administrator role was not found or cannot be assigned.');
+    }
+
+    const existingAdmins = await listCollection<AdminAccountRecord>(COLLECTION_ADMIN_ACCOUNTS);
+    const activeConflict = existingAdmins.find(
+      (a) =>
+        a.status !== 'removed' &&
+        (a.email.trim().toLowerCase() === email || a.username.trim().toLowerCase() === username)
+    );
+    if (activeConflict) {
+      return fail('An administrator with that email address or username already exists.', 409);
+    }
+
+    const now = new Date().toISOString();
+    const adminId = `adm-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+    const existingUser = await findUserByEmail(email);
+    const userId = existingUser ? String(existingUser.id) : `usr-adm-${crypto.randomUUID().slice(0, 10)}`;
+
+    const customPermissions =
+      b.customPermissions && typeof b.customPermissions === 'object'
+        ? (b.customPermissions as AdminAccountRecord['customPermissions'])
+        : undefined;
+
+    const effectivePerms = resolveEffectivePermissions(
+      normalizePermissionMatrix(role.permissions, false),
+      customPermissions || null,
+      false
+    );
+
+    const newAdminRecord: AdminAccountRecord = {
+      id: adminId,
+      userId,
+      fullName,
+      email,
+      phone,
+      username,
+      roleId: role.id,
+      roleName: role.name,
+      isPrimaryOwner: false,
+      status: sendInvitation ? 'invited' : status,
+      ...(customPermissions ? { customPermissions } : {}),
+      effectivePermissions: effectivePerms,
+      twoFactorEnabled: Boolean(b.twoFactorEnabled),
+      twoFactorMethod: b.twoFactorEnabled ? 'email_otp' : 'none',
+      sessionVersion: 1,
+      invitedBy: adminContext!.email,
+      ...(sendInvitation ? { invitedAt: now } : { activatedAt: now }),
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    if (!sendInvitation && password) {
+      const canon = canonicalEmailKey(email);
+      const passwordHash = hashPassword(password);
+      const [locked] = await db.get<Record<string, unknown>>('email_accounts', [canon], { consistent: true });
+      if (!locked) {
+        await db.tx.add('email_accounts', [{ id: canon, userId, email, createdAt: now }]).catch(() => {});
+      }
+      if (existingUser) {
+        await db.tx.update('users', [{
+          id: userId,
+          record: { fullName, phone, role: 'admin', passwordHash, accountStatus: 'active', updatedAt: now },
+        }], { patch: true });
+      } else {
+        await db.tx.add('users', [{
+          id: userId,
+          email,
+          canonicalEmail: canon,
+          fullName,
+          phone,
+          role: 'admin',
+          passwordHash,
+          accountStatus: 'active',
+          createdAt: now,
+          updatedAt: now,
+        }]);
+      }
+      await ensureProfileRecord({ userId, email, fullName, phone });
+      await ensureWalletAccount(userId);
+      await db.tx.add(COLLECTION_ADMIN_NOTIFICATION_PREFS, [{
+        id: adminId,
+        adminId,
+        email,
+        roleName: role.name,
+        enabledEvents: buildDefaultNotificationEventsForRole(effectivePerms, false),
+        updatedAt: now,
+        updatedBy: adminContext!.email,
+      }]).catch(() => {});
+    }
+
+    await db.tx.add(COLLECTION_ADMIN_ACCOUNTS, [newAdminRecord]);
+
+    let inviteLink = '';
+    let invitationRecord: AdminInvitationRecord | null = null;
+    let emailed = false;
+
+    if (sendInvitation) {
+      const { rawToken, tokenHash } = generateInviteToken();
+      const inviteId = `inv-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+      const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 72).toISOString();
+      invitationRecord = {
+        id: inviteId,
+        adminId,
+        fullName,
+        email,
+        phone,
+        username,
+        roleId: role.id,
+        roleName: role.name,
+        ...(customPermissions ? { customPermissions } : {}),
+        tokenHash,
+        status: 'pending',
+        expiresAt,
+        invitedByUserId: adminContext!.userId,
+        invitedByEmail: adminContext!.email,
+        invitedByName: adminContext!.name,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await db.tx.add(COLLECTION_ADMIN_INVITATIONS, [invitationRecord]);
+
+      const origin = resolveCallbackOrigin(req);
+      inviteLink = `${origin}/admin-invite?token=${encodeURIComponent(rawToken)}`;
+      const mailRes = await sendEmail(
+        email,
+        `Administrator Invitation — Yakaji Digital Hub (${role.name})`,
+        emailShell(
+          'ADMINISTRATOR INVITATION · YAKAJI DIGITAL HUB',
+          `You have been invited as ${role.name}`,
+          `Invited by ${adminContext!.name}`,
+          `<p>Hello <b>${htmlSafe(fullName)}</b>,</p>
+           <p>You have been appointed as <b>${htmlSafe(role.name)}</b> (@${htmlSafe(username)}) on <b>Yakaji Digital Hub</b>.</p>
+           <p>Click the secure button below to accept your invitation and create your own password (valid for 72 hours):</p>
+           <p style="margin:18px 0;"><a href="${htmlSafe(inviteLink)}" style="display:inline-block;padding:12px 20px;background:#066341;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:700;">Accept Invitation &amp; Set Password</a></p>
+           <p style="font-size:12px;color:#64748b;">Or open this link in your browser:<br/>${htmlSafe(inviteLink)}</p>`
+        ),
+        { role: 'admin', recipientName: fullName, trigger: 'admin_invitation' }
+      );
+      emailed = mailRes.sent;
+    }
+
+    await recordAdminActivity({
+      actor: adminContext!,
+      actionPerformed: 'admin_appointed',
+      category: 'administrators',
+      targetType: 'admin_account',
+      targetId: adminId,
+      summary: `${sendInvitation ? 'Invited' : 'Created'} administrator ${fullName} (${email}) with role "${role.name}".`,
+      updatedState: { fullName, email, username, roleId: role.id, roleName: role.name, status: newAdminRecord.status },
+      req,
+    });
+
+    return json({
+      administrator: newAdminRecord,
+      invitation: invitationRecord ? { ...invitationRecord, tokenHash: undefined } : null,
+      inviteLink: inviteLink || undefined,
+      emailed,
+      message: sendInvitation
+        ? emailed
+          ? `Invitation emailed to ${email}. Share the backup link below if needed.`
+          : `Administrator created and invite link prepared for ${email}. Copy the secure link below.`
+        : `Administrator ${fullName} created and activated.`,
+    }, 201);
+  }],
+
+  'PUT /api/admin/multi/admins/:id': [requirePrimaryOwner('edit an administrator'), async ({ params, body, adminContext, req }) => {
+    await ensureMultiAdminBootstrapped();
+    const [target] = await db.get<AdminAccountRecord>(COLLECTION_ADMIN_ACCOUNTS, [params.id], { consistent: true });
+    if (!target) return fail('Administrator not found.', 404);
+
+    const guard = assertCanManageAdminTarget(adminContext!, target, 'change_permissions');
+    if (!guard.ok) return fail(guard.error, guard.statusCode);
+
+    const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+    if (b.transferOwnership === true || b.roleId === 'primary_owner' || b.isPrimaryOwner === true) {
+      return fail('Primary Ownership is permanent and cannot be transferred or assigned to another administrator.', 403);
+    }
+
+    const nextRoleId = b.roleId ? String(b.roleId).trim() : target.roleId;
+    const role = await getRoleById(nextRoleId);
+    if (!role || role.isOwnerRole) {
+      return fail('Selected administrator role is invalid.');
+    }
+
+    const nextFullName = b.fullName !== undefined ? String(b.fullName).trim().slice(0, 100) : target.fullName;
+    const nextPhone = b.phone !== undefined ? String(b.phone).trim().slice(0, 30) : target.phone;
+    const nextUsername = b.username !== undefined
+      ? String(b.username).trim().toLowerCase().replace(/^@+/, '')
+      : target.username;
+    if (!nextFullName || nextFullName.length < 2) return fail('Full name must be at least 2 characters.');
+    if (!/^[a-z0-9._-]{3,32}$/.test(nextUsername)) return fail('Username must be 3–32 valid characters.');
+
+    const nextCustom = b.customPermissions !== undefined
+      ? (b.customPermissions as AdminAccountRecord['customPermissions'])
+      : target.customPermissions;
+
+    const effectivePermissions = resolveEffectivePermissions(
+      normalizePermissionMatrix(role.permissions, false),
+      nextCustom || null,
+      false
+    );
+
+    const now = new Date().toISOString();
+    const nextSessionVersion = (target.sessionVersion || 1) + 1;
+    const patch: Partial<AdminAccountRecord> = {
+      fullName: nextFullName,
+      phone: nextPhone,
+      username: nextUsername,
+      roleId: role.id,
+      roleName: role.name,
+      customPermissions: nextCustom,
+      effectivePermissions,
+      ...(typeof b.twoFactorEnabled === 'boolean'
+        ? { twoFactorEnabled: b.twoFactorEnabled, twoFactorMethod: b.twoFactorEnabled ? 'email_otp' : 'none' }
+        : {}),
+      sessionVersion: nextSessionVersion,
+      updatedAt: now,
+    };
+
+    await db.tx.update(COLLECTION_ADMIN_ACCOUNTS, [{ id: params.id, record: patch }], { patch: true });
+    await recordAdminActivity({
+      actor: adminContext!,
+      actionPerformed: 'admin_permissions_updated',
+      category: 'administrators',
+      targetType: 'admin_account',
+      targetId: params.id,
+      summary: `Updated administrator ${nextFullName} (${target.email}) role "${role.name}" and permissions.`,
+      previousState: { roleId: target.roleId, roleName: target.roleName, customPermissions: target.customPermissions },
+      updatedState: { roleId: role.id, roleName: role.name, customPermissions: nextCustom },
+      req,
+    });
+
+    const [updated] = await db.get<AdminAccountRecord>(COLLECTION_ADMIN_ACCOUNTS, [params.id], { consistent: true });
+    return json({ administrator: updated, message: `Updated ${nextFullName}'s role and permissions.` });
+  }],
+
+  'POST /api/admin/multi/admins/:id/suspend': [requirePrimaryOwner('suspend an administrator'), async ({ params, body, adminContext, req }) => {
+    await ensureMultiAdminBootstrapped();
+    const [target] = await db.get<AdminAccountRecord>(COLLECTION_ADMIN_ACCOUNTS, [params.id], { consistent: true });
+    if (!target) return fail('Administrator not found.', 404);
+
+    const guard = assertCanManageAdminTarget(adminContext!, target, 'suspend');
+    if (!guard.ok) return fail(guard.error, guard.statusCode);
+    if (target.status === 'removed') return fail('Removed administrators cannot be suspended.');
+
+    const reason = String((body as { reason?: unknown })?.reason || '').trim().slice(0, 240);
+    const now = new Date().toISOString();
+    const nextVersion = (target.sessionVersion || 1) + 1;
+    await db.tx.update(COLLECTION_ADMIN_ACCOUNTS, [{
+      id: params.id,
+      record: {
+        status: 'suspended',
+        suspendedAt: now,
+        suspendedReason: reason || 'Suspended by Primary Owner',
+        sessionVersion: nextVersion,
+        updatedAt: now,
+      },
+    }], { patch: true });
+
+    await recordAdminActivity({
+      actor: adminContext!,
+      actionPerformed: 'admin_suspended',
+      category: 'administrators',
+      targetType: 'admin_account',
+      targetId: params.id,
+      summary: `Suspended administrator ${target.fullName} (${target.email}). Active sessions immediately revoked.`,
+      previousState: { status: target.status },
+      updatedState: { status: 'suspended', reason },
+      req,
+    });
+
+    return json({ suspended: true, message: `${target.fullName} has been suspended and all active sessions revoked.` });
+  }],
+
+  'POST /api/admin/multi/admins/:id/reactivate': [requirePrimaryOwner('reactivate an administrator'), async ({ params, adminContext, req }) => {
+    await ensureMultiAdminBootstrapped();
+    const [target] = await db.get<AdminAccountRecord>(COLLECTION_ADMIN_ACCOUNTS, [params.id], { consistent: true });
+    if (!target) return fail('Administrator not found.', 404);
+
+    const guard = assertCanManageAdminTarget(adminContext!, target, 'reactivate');
+    if (!guard.ok) return fail(guard.error, guard.statusCode);
+    if (target.status === 'removed') return fail('Permanently removed administrators cannot be reactivated. Invite them again instead.');
+
+    const now = new Date().toISOString();
+    const nextVersion = (target.sessionVersion || 1) + 1;
+    await db.tx.update(COLLECTION_ADMIN_ACCOUNTS, [{
+      id: params.id,
+      record: {
+        status: 'active',
+        suspendedAt: '',
+        suspendedReason: '',
+        sessionVersion: nextVersion,
+        updatedAt: now,
+      },
+    }], { patch: true });
+
+    await recordAdminActivity({
+      actor: adminContext!,
+      actionPerformed: 'admin_reactivated',
+      category: 'administrators',
+      targetType: 'admin_account',
+      targetId: params.id,
+      summary: `Reactivated administrator ${target.fullName} (${target.email}).`,
+      previousState: { status: target.status },
+      updatedState: { status: 'active' },
+      req,
+    });
+
+    return json({ reactivated: true, message: `${target.fullName} has been reactivated.` });
+  }],
+
+  'DELETE /api/admin/multi/admins/:id': [requirePrimaryOwner('remove an administrator'), async ({ params, adminContext, req }) => {
+    await ensureMultiAdminBootstrapped();
+    const [target] = await db.get<AdminAccountRecord>(COLLECTION_ADMIN_ACCOUNTS, [params.id], { consistent: true });
+    if (!target) return fail('Administrator not found.', 404);
+
+    const guard = assertCanManageAdminTarget(adminContext!, target, 'remove');
+    if (!guard.ok) return fail(guard.error, guard.statusCode);
+
+    const now = new Date().toISOString();
+    const nextVersion = (target.sessionVersion || 1) + 1;
+    await db.tx.update(COLLECTION_ADMIN_ACCOUNTS, [{
+      id: params.id,
+      record: {
+        status: 'removed',
+        removedAt: now,
+        sessionVersion: nextVersion,
+        updatedAt: now,
+      },
+    }], { patch: true });
+
+    // Strip admin role on underlying user record while keeping non-admin wallet/orders intact
+    await db.tx.update('users', [{
+      id: target.userId,
+      record: { role: 'customer', updatedAt: now },
+    }], { patch: true }).catch(() => {});
+
+    // Revoke any pending invitations for this admin
+    const invites = await listCollection<AdminInvitationRecord>(COLLECTION_ADMIN_INVITATIONS);
+    for (const inv of invites.filter((i) => i.adminId === params.id && i.status === 'pending')) {
+      await db.tx.update(COLLECTION_ADMIN_INVITATIONS, [{
+        id: inv.id,
+        record: { status: 'revoked', revokedAt: now, updatedAt: now },
+      }], { patch: true }).catch(() => {});
+    }
+
+    await recordAdminActivity({
+      actor: adminContext!,
+      actionPerformed: 'admin_removed',
+      category: 'administrators',
+      targetType: 'admin_account',
+      targetId: params.id,
+      summary: `Permanently removed administrator ${target.fullName} (${target.email}). Access and active sessions revoked immediately.`,
+      previousState: { status: target.status, roleName: target.roleName },
+      updatedState: { status: 'removed' },
+      req,
+    });
+
+    return json({ removed: true, message: `${target.fullName} has been removed and their access is revoked.` });
+  }],
+
+  'GET /api/admin/multi/roles': [requirePrimaryOwner('view administrator roles'), async () => {
+    const roles = await getAllAdminRoles();
+    return json({ roles });
+  }],
+
+  'POST /api/admin/multi/roles': [requirePrimaryOwner('create a custom administrator role'), async ({ body, adminContext, req }) => {
+    await ensureMultiAdminBootstrapped();
+    const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+    const checked = validateCustomRoleInput(b);
+    if (!checked.valid) return fail(checked.error);
+
+    const existing = await getAllAdminRoles();
+    if (existing.some((r) => r.slug === checked.data.slug || r.name.toLowerCase() === checked.data.name.toLowerCase())) {
+      return fail('An administrator role with that name already exists.', 409);
+    }
+
+    const now = new Date().toISOString();
+    const roleId = `role-${checked.data.slug}-${Date.now().toString(36)}`;
+    const newRole: AdminRoleRecord = {
+      id: roleId,
+      name: checked.data.name,
+      slug: checked.data.slug,
+      description: checked.data.description,
+      isSystem: false,
+      isOwnerRole: false,
+      permissions: checked.data.permissions,
+      createdAt: now,
+      updatedAt: now,
+      createdBy: adminContext!.email,
+    };
+
+    await db.tx.add(COLLECTION_ADMIN_ROLES, [newRole]);
+    await recordAdminActivity({
+      actor: adminContext!,
+      actionPerformed: 'admin_role_created',
+      category: 'administrators',
+      targetType: 'admin_role',
+      targetId: roleId,
+      summary: `Created custom administrator role "${newRole.name}".`,
+      updatedState: { name: newRole.name, permissions: newRole.permissions },
+      req,
+    });
+
+    return json({ role: newRole, message: `Custom role "${newRole.name}" created.` }, 201);
+  }],
+
+  'PUT /api/admin/multi/roles/:id': [requirePrimaryOwner('update administrator role permissions'), async ({ params, body, adminContext, req }) => {
+    await ensureMultiAdminBootstrapped();
+    const existing = await getRoleById(params.id);
+    if (!existing) return fail('Administrator role not found.', 404);
+    if (existing.isOwnerRole || existing.id === 'primary_owner') {
+      return fail('The Primary Owner Admin role is permanent and cannot be modified.', 403);
+    }
+
+    const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+    const name = b.name !== undefined ? String(b.name).trim() : existing.name;
+    const description = b.description !== undefined ? String(b.description).trim().slice(0, 300) : existing.description;
+    if (name.length < 3 || name.length > 80) return fail('Role name must be 3–80 characters.');
+
+    const nextPerms = b.permissions !== undefined
+      ? resolveEffectivePermissions(normalizePermissionMatrix(b.permissions, false), null, false)
+      : existing.permissions;
+
+    const now = new Date().toISOString();
+    await db.tx.update(COLLECTION_ADMIN_ROLES, [{
+      id: params.id,
+      record: { name, description, permissions: nextPerms, updatedAt: now },
+    }], { patch: true });
+
+    await recordAdminActivity({
+      actor: adminContext!,
+      actionPerformed: 'admin_role_updated',
+      category: 'administrators',
+      targetType: 'admin_role',
+      targetId: params.id,
+      summary: `Updated permissions for role "${name}".`,
+      previousState: { name: existing.name, permissions: existing.permissions },
+      updatedState: { name, permissions: nextPerms },
+      req,
+    });
+
+    const updated = await getRoleById(params.id);
+    return json({ role: updated, message: `Role "${name}" permissions saved.` });
+  }],
+
+  'DELETE /api/admin/multi/roles/:id': [requirePrimaryOwner('delete a custom administrator role'), async ({ params, adminContext, req }) => {
+    await ensureMultiAdminBootstrapped();
+    const existing = await getRoleById(params.id);
+    if (!existing) return fail('Administrator role not found.', 404);
+    if (existing.isSystem || existing.isOwnerRole) {
+      return fail('Built-in system roles and the Primary Owner role cannot be deleted.', 403);
+    }
+    const admins = await listCollection<AdminAccountRecord>(COLLECTION_ADMIN_ACCOUNTS);
+    if (admins.some((a) => a.status !== 'removed' && a.roleId === params.id)) {
+      return fail('Reassign existing administrators on this role before deleting it.', 409);
+    }
+    await db.delete(COLLECTION_ADMIN_ROLES, [params.id]);
+    await recordAdminActivity({
+      actor: adminContext!,
+      actionPerformed: 'admin_role_deleted',
+      category: 'administrators',
+      targetType: 'admin_role',
+      targetId: params.id,
+      summary: `Deleted custom administrator role "${existing.name}".`,
+      previousState: { name: existing.name },
+      req,
+    });
+    return json({ deleted: true, message: `Deleted role "${existing.name}".` });
+  }],
+
+  'GET /api/admin/multi/invitations': [requirePrimaryOwner('view administrator invitations'), async () => {
+    await ensureMultiAdminBootstrapped();
+    const invites = await listCollection<AdminInvitationRecord>(COLLECTION_ADMIN_INVITATIONS);
+    const nowMs = Date.now();
+    const sanitized = invites
+      .map((inv) => {
+        const { tokenHash: _omit, ...rest } = inv;
+        const effectiveStatus = inv.status === 'pending' && Date.parse(inv.expiresAt) <= nowMs ? 'expired' : inv.status;
+        return { ...rest, status: effectiveStatus };
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return json({ invitations: sanitized });
+  }],
+
+  'POST /api/admin/multi/invitations/:id/resend': [requirePrimaryOwner('resend an administrator invitation'), async ({ params, adminContext, req }) => {
+    const [inv] = await db.get<AdminInvitationRecord>(COLLECTION_ADMIN_INVITATIONS, [params.id], { consistent: true });
+    if (!inv) return fail('Invitation not found.', 404);
+    if (inv.status === 'accepted') return fail('This invitation was already accepted.', 409);
+    if (inv.status === 'revoked') return fail('This invitation was revoked.', 409);
+
+    const { rawToken, tokenHash } = generateInviteToken();
+    const now = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 72).toISOString();
+    await db.tx.update(COLLECTION_ADMIN_INVITATIONS, [{
+      id: params.id,
+      record: { tokenHash, status: 'pending', expiresAt, updatedAt: now },
+    }], { patch: true });
+
+    const inviteLink = `${resolveCallbackOrigin(req)}/admin-invite?token=${encodeURIComponent(rawToken)}`;
+    const mailRes = await sendEmail(
+      inv.email,
+      `Administrator Invitation Reminder — Yakaji Digital Hub`,
+      emailShell(
+        'ADMINISTRATOR INVITATION · YAKAJI DIGITAL HUB',
+        `Reminder: Accept your ${inv.roleName} invitation`,
+        `Sent by ${adminContext!.name}`,
+        `<p>Hello <b>${htmlSafe(inv.fullName)}</b>,</p>
+         <p>Here is your fresh link to accept your <b>${htmlSafe(inv.roleName)}</b> invitation and set your password (valid for 72 hours):</p>
+         <p style="margin:18px 0;"><a href="${htmlSafe(inviteLink)}" style="display:inline-block;padding:12px 20px;background:#066341;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:700;">Accept Invitation &amp; Set Password</a></p>`
+      ),
+      { role: 'admin', recipientName: inv.fullName, trigger: 'admin_invitation_resend' }
+    );
+
+    await recordAdminActivity({
+      actor: adminContext!,
+      actionPerformed: 'admin_invitation_resent',
+      category: 'administrators',
+      targetType: 'admin_invitation',
+      targetId: params.id,
+      summary: `Resent administrator invitation to ${inv.email}.`,
+      req,
+    });
+
+    return json({ resent: true, emailed: mailRes.sent, inviteLink, expiresAt });
+  }],
+
+  'POST /api/admin/multi/invitations/:id/revoke': [requirePrimaryOwner('revoke an administrator invitation'), async ({ params, adminContext, req }) => {
+    const [inv] = await db.get<AdminInvitationRecord>(COLLECTION_ADMIN_INVITATIONS, [params.id], { consistent: true });
+    if (!inv) return fail('Invitation not found.', 404);
+    if (inv.status === 'accepted') return fail('Accepted invitations cannot be revoked. Suspend or remove the administrator instead.', 409);
+
+    const now = new Date().toISOString();
+    await db.tx.update(COLLECTION_ADMIN_INVITATIONS, [{
+      id: params.id,
+      record: { status: 'revoked', revokedAt: now, updatedAt: now },
+    }], { patch: true });
+
+    await db.tx.update(COLLECTION_ADMIN_ACCOUNTS, [{
+      id: inv.adminId,
+      record: { status: 'removed', removedAt: now, updatedAt: now },
+    }], { patch: true }).catch(() => {});
+
+    await recordAdminActivity({
+      actor: adminContext!,
+      actionPerformed: 'admin_invitation_revoked',
+      category: 'administrators',
+      targetType: 'admin_invitation',
+      targetId: params.id,
+      summary: `Revoked administrator invitation for ${inv.email}.`,
+      req,
+    });
+
+    return json({ revoked: true, message: `Invitation for ${inv.email} revoked.` });
+  }],
+
+  'GET /api/admin/multi/activity-logs': [requirePrimaryOwner('monitor all administrator activity logs'), async ({ query }) => {
+    await ensureMultiAdminBootstrapped();
+    const allLogs = await listCollection<AdminActivityLogRecord>(COLLECTION_ADMIN_ACTIVITY_LOGS, 1000);
+    const adminFilter = String(query.adminId || '').trim();
+    const categoryFilter = String(query.category || '').trim();
+    const search = String(query.search || '').trim().toLowerCase();
+
+    const filtered = allLogs
+      .filter((log) => {
+        if (adminFilter && log.adminId !== adminFilter) return false;
+        if (categoryFilter && log.category !== categoryFilter) return false;
+        if (search) {
+          const hay = `${log.adminName} ${log.adminEmail} ${log.roleName} ${log.actionPerformed} ${log.summary} ${log.targetId}`.toLowerCase();
+          if (!hay.includes(search)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    return json({ logs: filtered.slice(0, 400), total: filtered.length });
+  }],
+
+  // Immutable audit trail protection: nobody may edit or delete activity logs
+  'DELETE /api/admin/multi/activity-logs/:id': [requireAdminPermission('dashboard', 'view'), async () => {
+    return fail('Administrator activity logs are strictly immutable and cannot be deleted by anyone.', 403);
+  }],
+  'PUT /api/admin/multi/activity-logs/:id': [requireAdminPermission('dashboard', 'view'), async () => {
+    return fail('Administrator activity logs are strictly immutable and cannot be modified by anyone.', 403);
+  }],
+
+  'GET /api/admin/multi/login-events': [requirePrimaryOwner('inspect administrator login activity'), async () => {
+    const events = await listCollection<AdminLoginEventRecord>(COLLECTION_ADMIN_LOGIN_EVENTS, 400);
+    events.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return json({ events: events.slice(0, 200) });
+  }],
+
+  'GET /api/admin/multi/notification-prefs': [requirePrimaryOwner('configure administrator notification routing'), async () => {
+    await ensureMultiAdminBootstrapped();
+    const [admins, prefs] = await Promise.all([
+      getAllActiveResolvedAdmins(),
+      listCollection<AdminNotificationPrefRecord>(COLLECTION_ADMIN_NOTIFICATION_PREFS),
+    ]);
+    const prefMap = new Map(prefs.map((p) => [p.adminId || p.id, p]));
+    const rows = admins.map((adm) => {
+      const existing = prefMap.get(adm.adminId);
+      return {
+        adminId: adm.adminId,
+        name: adm.name,
+        email: adm.email,
+        roleName: adm.roleName,
+        isPrimaryOwner: adm.isPrimaryOwner,
+        enabledEvents: existing?.enabledEvents || buildDefaultNotificationEventsForRole(adm.permissions, adm.isPrimaryOwner),
+        permissions: adm.permissions,
+      };
+    });
+    return json({ preferences: rows, eventMeta: ADMIN_NOTIFICATION_EVENT_META });
+  }],
+
+  'PUT /api/admin/multi/notification-prefs/:adminId': [requirePrimaryOwner('update administrator notification preferences'), async ({ params, body, adminContext, req }) => {
+    await ensureMultiAdminBootstrapped();
+    const [target] = await db.get<AdminAccountRecord>(COLLECTION_ADMIN_ACCOUNTS, [params.adminId], { consistent: true });
+    if (!target || target.status === 'removed') return fail('Administrator not found.', 404);
+
+    const rawEvents = ((body as { enabledEvents?: Record<string, unknown> })?.enabledEvents || {}) as Record<string, unknown>;
+    const normalizedEvents = {} as Record<AdminNotificationEventType, boolean>;
+    for (const meta of ADMIN_NOTIFICATION_EVENT_META) {
+      normalizedEvents[meta.key] = Boolean(rawEvents[meta.key]);
+    }
+    const now = new Date().toISOString();
+    const record: AdminNotificationPrefRecord = {
+      id: params.adminId,
+      adminId: params.adminId,
+      email: target.email,
+      roleName: target.roleName,
+      enabledEvents: normalizedEvents,
+      updatedAt: now,
+      updatedBy: adminContext!.email,
+    };
+    const [existing] = await db.get<AdminNotificationPrefRecord>(COLLECTION_ADMIN_NOTIFICATION_PREFS, [params.adminId], { consistent: true });
+    if (existing) {
+      await db.tx.update(COLLECTION_ADMIN_NOTIFICATION_PREFS, [{ id: params.adminId, record }], { patch: false });
+    } else {
+      await db.tx.add(COLLECTION_ADMIN_NOTIFICATION_PREFS, [record]);
+    }
+    await recordAdminActivity({
+      actor: adminContext!,
+      actionPerformed: 'admin_notification_prefs_updated',
+      category: 'notifications',
+      targetType: 'admin_account',
+      targetId: params.adminId,
+      summary: `Updated notification routing for ${target.fullName} (${target.email}).`,
+      updatedState: normalizedEvents,
+      req,
+    });
+    return json({ saved: true, preference: record });
+  }],
+
+  'GET /api/admin/multi/my-notifications': [requireAdminPermission('dashboard', 'view'), async ({ adminContext }) => {
+    const all = await listCollection<Record<string, unknown>>('user_notifications', 500);
+    const items = all
+      .filter((n) => n.userId === adminContext!.userId)
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+      .slice(0, 60);
+    return json({
+      notifications: items,
+      unreadCount: items.filter((n) => n.read !== true).length,
+    });
+  }],
+
+  'POST /api/admin/multi/2fa/setup': [requireAdminPermission('dashboard', 'view'), async ({ body, adminContext }) => {
+    const method = String((body as { method?: unknown })?.method || 'totp') === 'email_otp' ? 'email_otp' : 'totp';
+    const secret = method === 'totp' ? generateTotpSecret() : '';
+    const otpauthUri = method === 'totp' ? buildTotpOtpAuthUri(adminContext!.email, secret) : '';
+    if (method === 'totp') {
+      await db.tx.update(COLLECTION_ADMIN_ACCOUNTS, [{
+        id: adminContext!.adminId,
+        record: { pendingTwoFactorSecret: secret, updatedAt: new Date().toISOString() },
+      }], { patch: true });
+    }
+    return json({ method, secret: secret || undefined, otpauthUri: otpauthUri || undefined });
+  }],
+
+  'POST /api/admin/multi/2fa/enable': [requireAdminPermission('dashboard', 'view'), async ({ body, adminContext, req }) => {
+    const b = (body && typeof body === 'object' ? body : {}) as { method?: unknown; code?: unknown };
+    const method = String(b.method || 'email_otp') === 'totp' ? 'totp' : 'email_otp';
+    const [acc] = await db.get<AdminAccountRecord & { pendingTwoFactorSecret?: string }>(
+      COLLECTION_ADMIN_ACCOUNTS,
+      [adminContext!.adminId],
+      { consistent: true }
+    );
+    if (!acc) return fail('Administrator record not found.', 404);
+
+    if (method === 'totp') {
+      const pendingSecret = String(acc.pendingTwoFactorSecret || '');
+      if (!pendingSecret) return fail('Start TOTP setup before confirming a code.');
+      if (!verifyTotpCode(pendingSecret, String(b.code || ''))) {
+        return fail('Invalid 6-digit authenticator code. Check your clock and try again.', 400);
+      }
+      await db.tx.update(COLLECTION_ADMIN_ACCOUNTS, [{
+        id: acc.id,
+        record: {
+          twoFactorEnabled: true,
+          twoFactorMethod: 'totp',
+          twoFactorSecret: pendingSecret,
+          pendingTwoFactorSecret: '',
+          updatedAt: new Date().toISOString(),
+        },
+      }], { patch: true });
+    } else {
+      await db.tx.update(COLLECTION_ADMIN_ACCOUNTS, [{
+        id: acc.id,
+        record: {
+          twoFactorEnabled: true,
+          twoFactorMethod: 'email_otp',
+          updatedAt: new Date().toISOString(),
+        },
+      }], { patch: true });
+    }
+
+    await recordAdminActivity({
+      actor: adminContext!,
+      actionPerformed: 'admin_2fa_enabled',
+      category: 'security',
+      targetType: 'admin_account',
+      targetId: acc.id,
+      summary: `${adminContext!.name} enabled two-factor authentication (${method}).`,
+      req,
+    });
+    return json({ twoFactorEnabled: true, method });
+  }],
+
+  'POST /api/admin/multi/2fa/disable': [requireAdminPermission('dashboard', 'view'), async ({ body, adminContext, req }) => {
+    const targetAdminId = String((body as { adminId?: unknown })?.adminId || adminContext!.adminId);
+    const [target] = await db.get<AdminAccountRecord>(COLLECTION_ADMIN_ACCOUNTS, [targetAdminId], { consistent: true });
+    if (!target) return fail('Administrator not found.', 404);
+
+    if (targetAdminId !== adminContext!.adminId) {
+      const guard = assertCanManageAdminTarget(adminContext!, target, 'change_security');
+      if (!guard.ok) return fail(guard.error, guard.statusCode);
+    }
+
+    await db.tx.update(COLLECTION_ADMIN_ACCOUNTS, [{
+      id: target.id,
+      record: {
+        twoFactorEnabled: false,
+        twoFactorMethod: 'none',
+        twoFactorSecret: '',
+        pendingTwoFactorSecret: '',
+        updatedAt: new Date().toISOString(),
+      },
+    }], { patch: true });
+
+    await recordAdminActivity({
+      actor: adminContext!,
+      actionPerformed: 'admin_2fa_disabled',
+      category: 'security',
+      targetType: 'admin_account',
+      targetId: target.id,
+      summary: `${adminContext!.name} disabled two-factor authentication for ${target.fullName}.`,
+      req,
+    });
+    return json({ twoFactorEnabled: false });
+  }],
+
+  'POST /api/admin/multi/change-my-password': [requireAdminPermission('dashboard', 'view'), async ({ body, adminContext, req }) => {
+    if (adminContext!.isPrimaryOwner) {
+      return fail('Primary Owner password is managed in the Owner Security panel.', 400);
+    }
+    const b = (body && typeof body === 'object' ? body : {}) as {
+      currentPassword?: unknown;
+      newPassword?: unknown;
+      confirmPassword?: unknown;
+    };
+    const currentPassword = String(b.currentPassword || '');
+    const newPassword = String(b.newPassword || '');
+    const confirmPassword = String(b.confirmPassword ?? '');
+    if (!currentPassword || newPassword.length < 8 || newPassword.length > 128) {
+      return fail('Enter your current password and a new password (8–128 characters).');
+    }
+    if (newPassword !== confirmPassword) return fail('New passwords do not match.');
+
+    const [userRec] = await db.get<Record<string, unknown>>('users', [adminContext!.userId], { consistent: true });
+    if (!userRec?.passwordHash || !verifyPassword(currentPassword, String(userRec.passwordHash))) {
+      return fail('Current password is incorrect.', 401);
+    }
+
+    const now = new Date().toISOString();
+    const [acc] = await db.get<AdminAccountRecord>(COLLECTION_ADMIN_ACCOUNTS, [adminContext!.adminId], { consistent: true });
+    const nextVersion = (acc?.sessionVersion || 1) + 1;
+    await db.tx.update('users', [{ id: adminContext!.userId, record: { passwordHash: hashPassword(newPassword), updatedAt: now } }], { patch: true });
+    if (acc) {
+      await db.tx.update(COLLECTION_ADMIN_ACCOUNTS, [{ id: acc.id, record: { sessionVersion: nextVersion, updatedAt: now } }], { patch: true });
+    }
+    await recordAdminActivity({
+      actor: adminContext!,
+      actionPerformed: 'admin_self_password_changed',
+      category: 'security',
+      targetType: 'admin_account',
+      targetId: adminContext!.adminId,
+      summary: `${adminContext!.name} changed their administrator password.`,
+      req,
+    });
+
+    const refreshed = sanitizeUserForClient({
+      userId: adminContext!.userId,
+      email: adminContext!.email,
+      name: adminContext!.name,
+      role: 'admin',
+      isAdmin: true,
+      isPrimaryOwner: false,
+      adminId: adminContext!.adminId,
+      adminRoleId: adminContext!.roleId,
+      adminRoleName: adminContext!.roleName,
+      sessionVersion: nextVersion,
+      adminSessionIssuedAt: Date.now(),
+    });
+    const token = signSessionToken(refreshed);
+    return jsonWithCookie({ updated: true, user: refreshed, token, message: 'Your password has been updated.' }, buildSessionCookie(token, req));
   }],
 
 });
