@@ -14,5 +14,29 @@ export default defineConfig({
     sourcemap:
       process.env.APPDEPLOY_VITE_SOURCEMAP === 'hidden' ? 'hidden' : false,
     target: ['chrome87', 'edge88', 'firefox78', 'safari14'],
+    chunkSizeWarningLimit: 900,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('/scheduler/')) {
+            return 'react-vendor';
+          }
+          if (id.includes('/recharts/') || id.includes('/d3-')) {
+            return 'charts-vendor';
+          }
+          if (id.includes('/@supabase/')) {
+            return 'supabase-vendor';
+          }
+          if (id.includes('/firebase/') || id.includes('/@firebase/')) {
+            return 'firebase-vendor';
+          }
+          if (id.includes('/lucide-react/')) {
+            return 'icons-vendor';
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });

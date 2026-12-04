@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { auth, api, exchangeSupabaseSession, multiAdminApi, notifications, propertyApi, ws } from './lib/appdeploy-client';
+import { auth, api, exchangeSupabaseSession, multiAdminApi, notifications, propertyApi, verifyPasswordResetToken, ws } from './lib/appdeploy-client';
 import { supabase } from './lib/supabase';
 import { AuthPage, type RecoveryTokens } from './components/AuthPage';
 import { AdminInviteAcceptView } from './components/AdminInviteAcceptView';
@@ -367,6 +367,7 @@ function App() {
   const [propertyBusyId, setPropertyBusyId] = useState('');
   const [openCreatePropertyOnMount, setOpenCreatePropertyOnMount] = useState(false);
   const [recoveryTokens, setRecoveryTokens] = useState<RecoveryTokens | null>(null);
+  const [recoveryResolving, setRecoveryResolving] = useState(false);
   const [authRouteError, setAuthRouteError] = useState('');
   const [authRouteNotice, setAuthRouteNotice] = useState('');
   const [adminSupportCollapsed, setAdminSupportCollapsed] = useState(false);
@@ -1430,8 +1431,10 @@ function App() {
     void refreshInbox();
     if (activeChatId) void loadChatMessages(activeChatId);
     const timer = window.setInterval(() => {
-      void refreshInbox();
-      if (activeChatId) void loadChatMessages(activeChatId);
+      if (document.visibilityState === 'visible') {
+        void refreshInbox();
+        if (activeChatId) void loadChatMessages(activeChatId);
+      }
     }, 4000);
     return () => { active = false; window.clearInterval(timer); };
   }, [chatOpen, activeChatId]);
@@ -1645,6 +1648,66 @@ function App() {
       setAuthRouteError(parsed.errorDescription.replace(/\+/g, ' '));
       setPage('login');
       window.history.replaceState({}, '', '/login');
+    } else if (parsed.recoveryToken) {
+      setRecoveryResolving(true);
+      setAuthRouteError('');
+      setAuthRouteNotice('');
+      setPage('reset-password');
+      void verifyPasswordResetToken(parsed.recoveryToken)
+        .then((res) => {
+          if (!active) return;
+          window.history.replaceState({}, '', '/reset-password');
+          if (!res.valid) {
+            setRecoveryTokens(null);
+            setAuthRouteError('This password reset link has expired or is invalid. Please request a new reset email.');
+            return;
+          }
+          setRecoveryTokens({
+            recoveryToken: parsed.recoveryToken,
+            email: res.email || parsed.email || undefined,
+          });
+        })
+        .catch((err) => {
+          if (!active) return;
+          window.history.replaceState({}, '', '/reset-password');
+          setRecoveryTokens(null);
+          setAuthRouteError(errorText(err));
+        })
+        .finally(() => {
+          if (active) setRecoveryResolving(false);
+        });
+    } else if (parsed.tokenHash && parsed.isRecovery && supabase) {
+      setRecoveryResolving(true);
+      setAuthRouteError('');
+      setAuthRouteNotice('');
+      setPage('reset-password');
+      void supabase.auth
+        .verifyOtp({
+          token_hash: parsed.tokenHash,
+          type: 'recovery',
+        })
+        .then(({ data, error: otpErr }) => {
+          if (!active) return;
+          window.history.replaceState({}, '', '/reset-password');
+          if (otpErr || !data.session?.access_token) {
+            setRecoveryTokens(null);
+            setAuthRouteError(otpErr?.message || 'This password reset link has expired or is invalid.');
+            return;
+          }
+          setRecoveryTokens({
+            accessToken: data.session.access_token,
+            refreshToken: data.session.refresh_token || '',
+          });
+        })
+        .catch((err) => {
+          if (!active) return;
+          window.history.replaceState({}, '', '/reset-password');
+          setRecoveryTokens(null);
+          setAuthRouteError(errorText(err));
+        })
+        .finally(() => {
+          if (active) setRecoveryResolving(false);
+        });
     } else if (parsed.isRecovery && parsed.hasSessionPayload) {
       setRecoveryTokens({
         accessToken: parsed.accessToken,
@@ -1659,12 +1722,12 @@ function App() {
         window.location.pathname === '/login' || window.location.pathname === '/signup'
           ? '/'
           : window.location.pathname || '/';
-      window.history.replaceState({}, '', cleanPath);
       void exchangeSupabaseSession(parsed.accessToken, {
         ...(parsed.refreshToken ? { refreshToken: parsed.refreshToken } : {}),
       })
         .then((signedUser) => {
           if (!active) return;
+          window.history.replaceState({}, '', cleanPath);
           return completeAuthenticatedUser(
             signedUser,
             'Email confirmed! Welcome to Yakaji Digital Hub.'
@@ -1672,29 +1735,37 @@ function App() {
         })
         .catch((err) => {
           if (!active) return;
+          window.history.replaceState({}, '', '/login');
           setAuthRouteError(errorText(err));
           setPage('login');
-          pushCleanPath('/login');
         });
     } else if (parsed.code && supabase) {
-      const isResetPath = window.location.pathname.replace(/\/+$/, '') === '/reset-password';
-      window.history.replaceState({}, '', isResetPath ? '/reset-password' : '/login');
+      const isResetPath = window.location.pathname.replace(/\/+$/, '') === '/reset-password' || parsed.isRecovery;
+      if (isResetPath) {
+        setRecoveryResolving(true);
+        setAuthRouteError('');
+        setAuthRouteNotice('');
+        setPage('reset-password');
+      }
       void supabase.auth
         .exchangeCodeForSession(parsed.code)
         .then(({ data, error: exchangeErr }) => {
           if (!active) return;
+          window.history.replaceState({}, '', isResetPath ? '/reset-password' : '/login');
           if (exchangeErr) {
             setAuthRouteError(exchangeErr.message || 'Verification link expired or invalid.');
-            setPage('login');
+            if (!isResetPath) setPage('login');
             return;
           }
-          if (isResetPath || parsed.isRecovery) {
+          if (isResetPath) {
             if (data.session?.access_token) {
               setRecoveryTokens({
                 accessToken: data.session.access_token,
                 refreshToken: data.session.refresh_token || '',
               });
               setPage('reset-password');
+            } else {
+              setAuthRouteError('Reset session expired or invalid. Please request a new reset link.');
             }
             return;
           }
@@ -1712,8 +1783,12 @@ function App() {
         })
         .catch((err) => {
           if (!active) return;
+          window.history.replaceState({}, '', isResetPath ? '/reset-password' : '/login');
           setAuthRouteError(errorText(err));
-          setPage('login');
+          if (!isResetPath) setPage('login');
+        })
+        .finally(() => {
+          if (active && isResetPath) setRecoveryResolving(false);
         });
     }
 
@@ -3723,6 +3798,7 @@ function App() {
               : 'login'
         }
         recoveryTokens={recoveryTokens}
+        recoveryResolving={recoveryResolving}
         initialError={authRouteError}
         initialNotice={authRouteNotice}
         onAuthenticated={completeAuthenticatedUser}

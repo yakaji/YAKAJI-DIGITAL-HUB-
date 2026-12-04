@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  computePoolMax,
   formatDbErrorMessage,
   handleIdlePoolError,
   isTransientDbError,
   withDbRetry,
 } from './index.ts';
+import { hashPasswordAsync, verifyPasswordAsync } from '../../server/auth-utils.ts';
 
 test('isTransientDbError recognizes idle connection termination and PG transient codes', () => {
   assert.equal(
@@ -89,4 +91,20 @@ test('withDbRetry fails fast on non-transient errors without retrying', async ()
     /duplicate key/
   );
   assert.equal(attempts, 1);
+});
+
+test('computePoolMax scales smoothly with CPU cores and honors valid env overrides', () => {
+  assert.equal(computePoolMax(1, undefined), 10);
+  assert.equal(computePoolMax(2, undefined), 10);
+  assert.equal(computePoolMax(4, undefined), 20);
+  assert.equal(computePoolMax(8, undefined), 25);
+  assert.equal(computePoolMax(2, '16'), 16);
+  assert.equal(computePoolMax(2, '999'), 10);
+});
+
+test('hashPasswordAsync and verifyPasswordAsync verify passwords off the main thread', async () => {
+  const hash = await hashPasswordAsync('HighCpuPass#2026');
+  assert.ok(hash.startsWith('scrypt:'));
+  assert.equal(await verifyPasswordAsync('HighCpuPass#2026', hash), true);
+  assert.equal(await verifyPasswordAsync('WrongPassword!1', hash), false);
 });

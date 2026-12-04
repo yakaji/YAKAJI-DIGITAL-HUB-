@@ -442,6 +442,42 @@ export async function verifySupabaseUserToken(
   }
 }
 
+export async function syncSupabaseUserPassword(input: {
+  supabaseUserId?: string;
+  email?: string;
+  newPassword: string;
+}): Promise<boolean> {
+  const client = getSupabaseAdminClient();
+  if (!client || !input.newPassword) return false;
+  let targetId = String(input.supabaseUserId || '').trim();
+  const targetEmail = String(input.email || '').trim().toLowerCase();
+  try {
+    if (!targetId && targetEmail) {
+      let page = 1;
+      while (page <= 10) {
+        const { data, error } = await client.auth.admin.listUsers({ page, perPage: 200 });
+        if (error || !data?.users?.length) break;
+        const found = data.users.find(
+          (u) => String(u.email || '').trim().toLowerCase() === targetEmail
+        );
+        if (found?.id) {
+          targetId = found.id;
+          break;
+        }
+        if (data.users.length < 200) break;
+        page += 1;
+      }
+    }
+    if (!targetId) return false;
+    const { error } = await client.auth.admin.updateUserById(targetId, {
+      password: input.newPassword,
+    });
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
 export type SupabaseRestResult<T> =
   | { ok: true; data: T }
   | {

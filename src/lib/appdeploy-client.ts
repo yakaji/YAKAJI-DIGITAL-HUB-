@@ -1,9 +1,16 @@
-import { supabase } from './supabase';
+import { signInWithPopup, signOut as firebaseSignOut } from 'firebase/auth';
+import { firebaseAuth, googleAuthProvider } from './firebase';
+import { supabase, supabasePublicConfig } from './supabase';
 import {
   classifyBackendLoginError,
+  isLoopbackOrigin,
   isObfuscatedExistingSupabaseUser,
   isValidEmailAddress,
+  mapFirebaseGoogleAuthError,
   mapSupabaseAuthError,
+  normalizeHttpOrigin,
+  resolvePasswordResetRedirectUrl,
+  sanitizeGooglePictureUrl,
   shouldAttemptBackendLoginFallback,
   validatePasswordUpdateInput,
   validateSignInInput,
@@ -199,6 +206,68 @@ export async function exchangeSupabaseSession(
   return nextUser;
 }
 
+export async function signInWithGooglePopup(): Promise<{
+  user: AuthUser;
+  isNewAccount: boolean;
+  message?: string;
+}> {
+  try {
+    const credential = await signInWithPopup(firebaseAuth, googleAuthProvider);
+    const idToken = await credential.user.getIdToken();
+    const res = await request<AuthResponse>('POST', '/api/auth/firebase-session', {
+      idToken,
+      ...(credential.user.displayName ? { fullName: credential.user.displayName } : {}),
+      ...(sanitizeGooglePictureUrl(credential.user.photoURL)
+        ? { picture: sanitizeGooglePictureUrl(credential.user.photoURL) }
+        : {}),
+    });
+
+    if (res.data?.requiresTwoFactor && res.data?.challengeId) {
+      const challenge: TwoFactorChallenge = {
+        challengeId: String(res.data.challengeId),
+        method: res.data.method === 'totp' ? 'totp' : 'email_otp',
+        email: String(res.data.email || credential.user.email || ''),
+        message: res.data.message,
+      };
+      throw new SupabaseAuthActionError(
+        res.data?.message || 'Enter your 6-digit security verification code.',
+        {
+          code: 'TWO_FACTOR_REQUIRED',
+          twoFactorChallenge: challenge,
+        }
+      );
+    }
+
+    const loggedIn = res.data?.user;
+    if (!loggedIn?.userId) {
+      throw new SupabaseAuthActionError('Google sign-in did not return a valid marketplace session.');
+    }
+
+    const nextUser: AuthUser = {
+      ...loggedIn,
+      ...(res.data?.adminProfile ? { adminProfile: res.data.adminProfile } : {}),
+      ...(res.data?.redirectTo ? { redirectTo: res.data.redirectTo } : {}),
+    };
+    setSessionState(nextUser, res.data?.token || null);
+    return {
+      user: nextUser,
+      isNewAccount: Boolean(res.data?.isNewAccount),
+      message: res.data?.message,
+    };
+  } catch (err: any) {
+    if (err instanceof SupabaseAuthActionError) {
+      throw err;
+    }
+    if (err?.response?.status) {
+      const serverMsg = err?.response?.data?.error || err?.response?.data?.message || err?.message;
+      throw new SupabaseAuthActionError(serverMsg || 'Could not complete Google sign-in.');
+    }
+    const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+    const mapped = mapFirebaseGoogleAuthError(err, hostname);
+    throw new SupabaseAuthActionError(mapped.message);
+  }
+}
+
 export async function signUpWithSupabaseEmail(input: {
   fullName: string;
   email: string;
@@ -233,8 +302,7 @@ export async function signUpWithSupabaseEmail(input: {
     return { status: 'signed_in', user: nextUser };
   }
 
-  const emailRedirectTo =
-    typeof window !== 'undefined' ? `${window.location.origin}/login` : undefined;
+  const emailRedirectTo = await resolveClientRedirectUrl('/login');
 
   const { data, error } = await supabase.auth.signUp({
     email,
@@ -429,6 +497,29 @@ export async function completeAdminSetup(input: {
   return nextUser;
 }
 
+async function fetchPublicOriginFallback(): Promise<string> {
+  try {
+    const res = await request<{ origin?: string }>('GET', '/api/auth/public-origin');
+    const origin = normalizeHttpOrigin(res.data?.origin);
+    return origin && !isLoopbackOrigin(origin) ? origin : '';
+  } catch {
+    return '';
+  }
+}
+
+async function resolveClientRedirectUrl(pathname: '/login' | '/reset-password'): Promise<string | undefined> {
+  const windowOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+  let publicOriginFallback = '';
+  if (!windowOrigin || isLoopbackOrigin(windowOrigin)) {
+    publicOriginFallback = await fetchPublicOriginFallback();
+  }
+  return resolvePasswordResetRedirectUrl({
+    windowOrigin,
+    publicOriginFallback,
+    pathname,
+  });
+}
+
 export async function resendSupabaseConfirmation(email: string): Promise<{ message: string }> {
   const normalized = String(email || '').trim().toLowerCase();
   if (!isValidEmailAddress(normalized)) {
@@ -439,8 +530,7 @@ export async function resendSupabaseConfirmation(email: string): Promise<{ messa
   if (!supabase) {
     throw new SupabaseAuthActionError('Supabase Auth is not configured.');
   }
-  const emailRedirectTo =
-    typeof window !== 'undefined' ? `${window.location.origin}/login` : undefined;
+  const emailRedirectTo = await resolveClientRedirectUrl('/login');
   const { error } = await supabase.auth.resend({
     type: 'signup',
     email: normalized,
@@ -455,23 +545,56 @@ export async function resendSupabaseConfirmation(email: string): Promise<{ messa
   };
 }
 
-export async function sendSupabasePasswordReset(email: string): Promise<{ message: string }> {
+export async function sendSupabasePasswordReset(email: string): Promise<{
+  message: string;
+  delivery: 'app_email' | 'supabase' | 'none';
+  canEnterCode: boolean;
+}> {
   const normalized = String(email || '').trim().toLowerCase();
   if (!isValidEmailAddress(normalized)) {
     throw new SupabaseAuthActionError('Please enter a valid email address.', {
       code: 'VALIDATION_ERROR',
     });
   }
-  if (!supabase) {
-    const res = await request<{ message?: string }>('POST', '/api/auth/forgot-password', {
-      email: normalized,
-    });
+
+  const redirectTo = await resolveClientRedirectUrl('/reset-password');
+  const redirectOrigin = redirectTo ? normalizeHttpOrigin(redirectTo) : undefined;
+
+  let backendRes: { sent?: boolean; emailed?: boolean; message?: string } | null = null;
+  try {
+    const res = await request<{ sent?: boolean; emailed?: boolean; message?: string }>(
+      'POST',
+      '/api/auth/forgot-password',
+      {
+        email: normalized,
+        ...(redirectOrigin ? { redirectOrigin } : {}),
+      }
+    );
+    backendRes = res.data || null;
+  } catch {
+    backendRes = null;
+  }
+
+  if (backendRes?.emailed) {
     return {
-      message: res.data?.message || 'If an account exists, reset instructions have been prepared.',
+      message:
+        backendRes.message ||
+        `A password reset link and 6-digit verification code were sent to ${normalized}.`,
+      delivery: 'app_email',
+      canEnterCode: true,
     };
   }
-  const redirectTo =
-    typeof window !== 'undefined' ? `${window.location.origin}/reset-password` : undefined;
+
+  if (!supabase) {
+    return {
+      message:
+        backendRes?.message ||
+        'If an account exists for that email, a password reset link has been prepared.',
+      delivery: 'none',
+      canEnterCode: true,
+    };
+  }
+
   const { error } = await supabase.auth.resetPasswordForEmail(
     normalized,
     redirectTo ? { redirectTo } : undefined
@@ -482,6 +605,23 @@ export async function sendSupabasePasswordReset(email: string): Promise<{ messag
   }
   return {
     message: `If an account exists for ${normalized}, we sent a password reset link. Open the link in your email to choose a new password.`,
+    delivery: 'supabase',
+    canEnterCode: false,
+  };
+}
+
+export async function verifyPasswordResetToken(token: string): Promise<{ valid: boolean; email: string }> {
+  const clean = String(token || '').trim();
+  if (!clean) {
+    throw new SupabaseAuthActionError('Invalid or missing password reset link.');
+  }
+  const res = await request<{ valid?: boolean; email?: string }>(
+    'GET',
+    `/api/auth/reset-token/verify?token=${encodeURIComponent(clean)}`
+  );
+  return {
+    valid: Boolean(res.data?.valid),
+    email: String(res.data?.email || ''),
   };
 }
 
@@ -490,6 +630,9 @@ export async function updateSupabasePassword(input: {
   confirmPassword: string;
   accessToken?: string;
   refreshToken?: string;
+  recoveryToken?: string;
+  email?: string;
+  code?: string;
 }): Promise<AuthUser | null> {
   const checked = validatePasswordUpdateInput({
     password: input.password,
@@ -498,33 +641,104 @@ export async function updateSupabasePassword(input: {
   if (!checked.valid) {
     throw new SupabaseAuthActionError(checked.error, { code: 'VALIDATION_ERROR' });
   }
+
+  if (input.recoveryToken || (input.email && input.code)) {
+    const res = await request<AuthResponse & { requiresLoginWith2FA?: boolean }>(
+      'POST',
+      '/api/auth/reset-password',
+      {
+        ...(input.recoveryToken ? { recoveryToken: input.recoveryToken } : {}),
+        ...(input.email ? { email: input.email } : {}),
+        ...(input.code ? { code: input.code } : {}),
+        newPassword: input.password,
+        confirmPassword: input.confirmPassword,
+      }
+    );
+    if (res.data?.requiresLoginWith2FA || !res.data?.user?.userId) {
+      return null;
+    }
+    const nextUser: AuthUser = {
+      ...res.data.user,
+      ...(res.data?.adminProfile ? { adminProfile: res.data.adminProfile } : {}),
+      ...(res.data?.redirectTo ? { redirectTo: res.data.redirectTo } : {}),
+    };
+    setSessionState(nextUser, res.data?.token || null);
+    return nextUser;
+  }
+
   if (!supabase) {
     throw new SupabaseAuthActionError('Supabase Auth is not configured.');
   }
 
-  if (input.accessToken) {
+  let activeToken = input.accessToken || '';
+  let activeRefresh = input.refreshToken || '';
+  let updatedViaRestFallback = false;
+
+  if (input.accessToken && input.refreshToken) {
     const { error: sessionErr } = await supabase.auth.setSession({
       access_token: input.accessToken,
-      refresh_token: input.refreshToken || input.accessToken,
+      refresh_token: input.refreshToken,
     });
     if (sessionErr) {
       throw new SupabaseAuthActionError(
         'This password reset link has expired or is invalid. Please request a new reset email.'
       );
     }
+  } else if (input.accessToken) {
+    const { error: sessionErr } = await supabase.auth.setSession({
+      access_token: input.accessToken,
+      refresh_token: input.accessToken,
+    });
+    if (sessionErr) {
+      // Fallback to direct Supabase Auth REST password update using verified recovery access token
+      const apiKey = supabasePublicConfig.publishableKey;
+      const res = await fetch(`${supabasePublicConfig.url}/auth/v1/user`, {
+        method: 'PUT',
+        headers: {
+          apikey: apiKey,
+          Authorization: `Bearer ${input.accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ password: input.password }),
+      });
+      if (!res.ok) {
+        const errPayload = (await res.json().catch(() => ({}))) as { msg?: string; message?: string };
+        throw new SupabaseAuthActionError(
+          errPayload.msg ||
+            errPayload.message ||
+            'This password reset link has expired or is invalid. Please request a new reset email.'
+        );
+      }
+      updatedViaRestFallback = true;
+    }
   }
 
-  const { data, error } = await supabase.auth.updateUser({ password: input.password });
-  if (error) {
-    const mapped = mapSupabaseAuthError(error);
-    throw new SupabaseAuthActionError(mapped.message, mapped);
+  if (!updatedViaRestFallback) {
+    const { data, error } = await supabase.auth.updateUser({ password: input.password });
+    if (error) {
+      const mapped = mapSupabaseAuthError(error);
+      throw new SupabaseAuthActionError(mapped.message, mapped);
+    }
+    const { data: sessionData } = await supabase.auth.getSession();
+    activeToken = sessionData.session?.access_token || activeToken;
+    activeRefresh = sessionData.session?.refresh_token || activeRefresh;
+    if (!data.user && !activeToken) {
+      return null;
+    }
   }
 
-  const { data: sessionData } = await supabase.auth.getSession();
-  const activeToken = sessionData.session?.access_token || input.accessToken;
-  const activeRefresh = sessionData.session?.refresh_token || input.refreshToken;
-  if (activeToken && data.user) {
-    return exchangeSupabaseSession(activeToken, { refreshToken: activeRefresh });
+  if (activeToken) {
+    try {
+      await request('POST', '/api/auth/supabase-password-sync', {
+        accessToken: activeToken,
+        newPassword: input.password,
+      });
+    } catch {
+      // Non-fatal: Supabase Auth already holds the new password
+    }
+    return exchangeSupabaseSession(activeToken, {
+      ...(activeRefresh ? { refreshToken: activeRefresh } : {}),
+    });
   }
   return null;
 }
@@ -582,6 +796,23 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
         <div style="display:grid;gap:8px;">
           <button type="button" id="yakaji-verify-resend" style="min-height:42px;border:1px solid #066341;border-radius:9px;background:#fff;color:#066341;font-size:13px;font-weight:700;cursor:pointer;">Resend confirmation email</button>
           <button type="button" id="yakaji-verify-login" style="min-height:42px;border:0;border-radius:9px;background:#066341;color:#fff;font-size:13px;font-weight:700;cursor:pointer;">I confirmed my email — Sign In</button>
+        </div>
+      </div>
+
+      <div id="yakaji-google-wrap" style="display:grid;gap:10px;margin-bottom:12px;">
+        <button type="button" id="yakaji-google-btn" style="min-height:44px;width:100%;display:inline-flex;align-items:center;justify-content:center;gap:10px;border:1px solid #d5e2da;border-radius:10px;background:#fff;color:#17251f;font-size:13px;font-weight:700;cursor:pointer;">
+          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+            <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"/>
+            <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"/>
+            <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"/>
+            <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"/>
+          </svg>
+          <span id="yakaji-google-label">Continue with Google</span>
+        </button>
+        <div style="display:flex;align-items:center;gap:10px;color:#718078;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;">
+          <span style="flex:1;height:1px;background:#e4ece7;"></span>
+          <span>or continue with email</span>
+          <span style="flex:1;height:1px;background:#e4ece7;"></span>
         </div>
       </div>
 
@@ -653,6 +884,9 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
     const verifyTextEl = card.querySelector('#yakaji-verify-text') as HTMLElement;
     const verifyResendBtn = card.querySelector('#yakaji-verify-resend') as HTMLButtonElement;
     const verifyLoginBtn = card.querySelector('#yakaji-verify-login') as HTMLButtonElement;
+    const googleWrap = card.querySelector('#yakaji-google-wrap') as HTMLElement;
+    const googleBtn = card.querySelector('#yakaji-google-btn') as HTMLButtonElement;
+    const googleLabel = card.querySelector('#yakaji-google-label') as HTMLElement;
     const authFormEl = card.querySelector('#yakaji-auth-form') as HTMLFormElement;
     const fieldName = card.querySelector('#yakaji-field-name') as HTMLElement;
     const nameInput = card.querySelector('#yakaji-auth-name') as HTMLInputElement;
@@ -705,6 +939,7 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
 
       verifyPanel.hidden = !isVerify;
       verifyPanel.style.display = isVerify ? 'grid' : 'none';
+      googleWrap.style.display = isLogin || isRegister ? 'grid' : 'none';
       authFormEl.style.display = isVerify ? 'none' : 'grid';
 
       fieldName.style.display = isRegister ? 'grid' : 'none';
@@ -859,6 +1094,37 @@ function openSignInModal(opts?: { initialMode?: 'login' | 'register' }): Promise
     card.querySelector('#yakaji-auth-close')?.addEventListener('click', cancel);
     overlay.addEventListener('click', (ev) => {
       if (ev.target === overlay) cancel();
+    });
+
+    googleBtn.addEventListener('click', async () => {
+      if (busy) return;
+      busy = true;
+      googleBtn.disabled = true;
+      submitBtn.disabled = true;
+      googleLabel.textContent = 'Connecting to Google...';
+      showError('');
+      showInfo('');
+      try {
+        const result = await signInWithGooglePopup();
+        overlay.remove();
+        resolve(result.user);
+      } catch (err: any) {
+        if (err instanceof SupabaseAuthActionError && err.code === 'TWO_FACTOR_REQUIRED' && err.twoFactorChallenge) {
+          activeChallenge = err.twoFactorChallenge;
+          mode = 'admin-2fa';
+          twoFaInput.value = '';
+          syncUi(true);
+          showInfo(err.message);
+          twoFaInput.focus();
+        } else {
+          showError(err?.message || 'Google sign-in could not be completed.');
+        }
+      } finally {
+        busy = false;
+        googleBtn.disabled = false;
+        submitBtn.disabled = false;
+        if (googleLabel.isConnected) googleLabel.textContent = 'Continue with Google';
+      }
     });
 
     authFormEl.addEventListener('submit', async (ev) => {
@@ -1050,6 +1316,7 @@ export const auth = {
       await Promise.allSettled([
         request('POST', '/api/auth/logout', {}),
         supabase ? supabase.auth.signOut() : Promise.resolve(),
+        firebaseSignOut(firebaseAuth),
       ]);
     } catch {
       // ignore network error on signout

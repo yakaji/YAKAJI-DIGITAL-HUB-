@@ -2,15 +2,25 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   classifyBackendLoginError,
+  isLoopbackOrigin,
   isObfuscatedExistingSupabaseUser,
   isValidEmailAddress,
+  mapFirebaseGoogleAuthError,
   mapSupabaseAuthError,
+  normalizeHttpOrigin,
   parseAuthUrlCallback,
+  resolvePasswordResetRedirectUrl,
+  sanitizeGooglePictureUrl,
   shouldAttemptBackendLoginFallback,
   validatePasswordUpdateInput,
   validateSignInInput,
   validateSignUpInput,
 } from './supabaseAuth';
+import {
+  generateRecoveryToken,
+  hashRecoveryToken,
+  verifyRecoveryTokenHash,
+} from '../../server/auth-utils';
 
 test('validateSignUpInput validates name, email, password length, and password match', () => {
   const badName = validateSignUpInput({
@@ -84,7 +94,7 @@ test('isObfuscatedExistingSupabaseUser detects empty identities array from Supab
   assert.equal(isObfuscatedExistingSupabaseUser(null), false);
 });
 
-test('parseAuthUrlCallback extracts recovery and signup tokens from URL hash and query', () => {
+test('parseAuthUrlCallback extracts recovery, recoveryToken, token_hash, and signup tokens', () => {
   const recovery = parseAuthUrlCallback(
     '',
     '#access_token=tok_abc&refresh_token=ref_123&type=recovery'
@@ -93,6 +103,21 @@ test('parseAuthUrlCallback extracts recovery and signup tokens from URL hash and
   assert.equal(recovery.isRecovery, true);
   assert.equal(recovery.accessToken, 'tok_abc');
   assert.equal(recovery.refreshToken, 'ref_123');
+
+  const tokenHashCb = parseAuthUrlCallback(
+    '?token_hash=pkce_hash_999&type=recovery',
+    ''
+  );
+  assert.equal(tokenHashCb.isRecovery, true);
+  assert.equal(tokenHashCb.tokenHash, 'pkce_hash_999');
+
+  const directTokenCb = parseAuthUrlCallback(
+    '?recoveryToken=rec_tok_abc123&email=Buyer%40Yakaji.com',
+    ''
+  );
+  assert.equal(directTokenCb.isRecovery, true);
+  assert.equal(directTokenCb.recoveryToken, 'rec_tok_abc123');
+  assert.equal(directTokenCb.email, 'buyer@yakaji.com');
 
   const signup = parseAuthUrlCallback(
     '?code=pkce_code_1',
@@ -106,6 +131,48 @@ test('parseAuthUrlCallback extracts recovery and signup tokens from URL hash and
   const errCb = parseAuthUrlCallback('?error_description=Link+expired', '');
   assert.equal(errCb.hasSessionPayload, false);
   assert.equal(errCb.errorDescription, 'Link expired');
+});
+
+test('resolvePasswordResetRedirectUrl avoids localhost:3000 when a public HTTPS origin is available', () => {
+  assert.equal(isLoopbackOrigin('http://localhost:3000'), true);
+  assert.equal(isLoopbackOrigin('http://127.0.0.1:3000'), true);
+  assert.equal(isLoopbackOrigin('https://yakajihub.netlify.app'), false);
+  assert.equal(normalizeHttpOrigin('https://yakajihub.netlify.app/reset-password'), 'https://yakajihub.netlify.app');
+  assert.equal(normalizeHttpOrigin('javascript:alert(1)'), '');
+
+  assert.equal(
+    resolvePasswordResetRedirectUrl({
+      windowOrigin: 'https://yakajihub.netlify.app',
+      publicOriginFallback: 'https://ais-pre-example.run.app',
+    }),
+    'https://yakajihub.netlify.app/reset-password'
+  );
+
+  assert.equal(
+    resolvePasswordResetRedirectUrl({
+      windowOrigin: 'http://localhost:3000',
+      publicOriginFallback: 'https://ais-pre-example.run.app',
+    }),
+    'https://ais-pre-example.run.app/reset-password'
+  );
+
+  assert.equal(
+    resolvePasswordResetRedirectUrl({
+      windowOrigin: 'http://localhost:3000',
+      publicOriginFallback: 'http://127.0.0.1:3000',
+    }),
+    'http://localhost:3000/reset-password'
+  );
+});
+
+test('recovery token generation and timing-safe hash verification match only valid token', () => {
+  const token = generateRecoveryToken();
+  assert.ok(token.length >= 32);
+  const hash = hashRecoveryToken(token);
+  assert.equal(hash.length, 64);
+  assert.equal(verifyRecoveryTokenHash(token, hash), true);
+  assert.equal(verifyRecoveryTokenHash(`${token}x`, hash), false);
+  assert.equal(verifyRecoveryTokenHash('', hash), false);
 });
 
 test('shouldAttemptBackendLoginFallback and classifyBackendLoginError preserve setup and server errors', () => {
@@ -131,3 +198,38 @@ test('shouldAttemptBackendLoginFallback and classifyBackendLoginError preserve s
   assert.equal(server500.code, 'SERVER_ERROR');
   assert.equal(server500.message, 'Database unavailable');
 });
+
+test('sanitizeGooglePictureUrl accepts valid HTTPS URLs and rejects unsafe schemes', () => {
+  assert.equal(
+    sanitizeGooglePictureUrl('https://lh3.googleusercontent.com/a/ACg8ocK123=s96-c'),
+    'https://lh3.googleusercontent.com/a/ACg8ocK123=s96-c'
+  );
+  assert.equal(sanitizeGooglePictureUrl('http://example.com/pic.png'), undefined);
+  assert.equal(sanitizeGooglePictureUrl('javascript:alert(1)'), undefined);
+  assert.equal(sanitizeGooglePictureUrl('data:image/png;base64,abc'), undefined);
+  assert.equal(sanitizeGooglePictureUrl(''), undefined);
+});
+
+test('mapFirebaseGoogleAuthError translates popup, domain, network, and provider errors cleanly', () => {
+  const closed = mapFirebaseGoogleAuthError({ code: 'auth/popup-closed-by-user' });
+  assert.equal(closed.code, 'POPUP_CLOSED');
+  assert.equal(closed.isCancellation, true);
+  assert.match(closed.message, /cancelled/i);
+
+  const blocked = mapFirebaseGoogleAuthError({ code: 'auth/popup-blocked' });
+  assert.equal(blocked.code, 'POPUP_BLOCKED');
+  assert.equal(blocked.isCancellation, false);
+  assert.match(blocked.message, /blocked/i);
+
+  const domain = mapFirebaseGoogleAuthError(
+    { code: 'auth/unauthorized-domain', message: 'Firebase: Error (auth/unauthorized-domain).' },
+    'yakajihub.netlify.app'
+  );
+  assert.equal(domain.code, 'UNAUTHORIZED_DOMAIN');
+  assert.match(domain.message, /yakajihub\.netlify\.app/);
+  assert.match(domain.message, /Authorized domains/i);
+
+  const network = mapFirebaseGoogleAuthError({ code: 'auth/network-request-failed' });
+  assert.equal(network.code, 'NETWORK_ERROR');
+});
+

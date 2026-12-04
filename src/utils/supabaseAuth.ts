@@ -193,11 +193,70 @@ export function isObfuscatedExistingSupabaseUser(user: {
   return Boolean(user && Array.isArray(user.identities) && user.identities.length === 0);
 }
 
+export function isLoopbackOrigin(origin: string): boolean {
+  const value = String(origin || '').trim().toLowerCase();
+  if (!value) return true;
+  try {
+    const parsed = new URL(value);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host === '[::1]'
+    );
+  } catch {
+    return true;
+  }
+}
+
+export function normalizeHttpOrigin(origin: string | undefined | null): string {
+  const raw = String(origin || '').trim().replace(/\/+$/, '');
+  if (!raw) return '';
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
+export function resolvePasswordResetRedirectUrl(input: {
+  windowOrigin?: string;
+  publicOriginFallback?: string;
+  pathname?: string;
+}): string | undefined {
+  const path = String(input.pathname || '/reset-password').startsWith('/')
+    ? String(input.pathname || '/reset-password')
+    : `/${String(input.pathname || 'reset-password')}`;
+  const winOrigin = normalizeHttpOrigin(input.windowOrigin);
+  const pubOrigin = normalizeHttpOrigin(input.publicOriginFallback);
+
+  if (winOrigin && !isLoopbackOrigin(winOrigin)) {
+    return `${winOrigin}${path}`;
+  }
+  if (pubOrigin && !isLoopbackOrigin(pubOrigin)) {
+    return `${pubOrigin}${path}`;
+  }
+  if (winOrigin) {
+    return `${winOrigin}${path}`;
+  }
+  if (pubOrigin) {
+    return `${pubOrigin}${path}`;
+  }
+  return undefined;
+}
+
 export type ParsedAuthCallback = {
   accessToken: string;
   refreshToken: string;
   type: string;
   code: string;
+  tokenHash: string;
+  recoveryToken: string;
+  email: string;
   errorDescription: string;
   isRecovery: boolean;
   hasSessionPayload: boolean;
@@ -216,6 +275,9 @@ export function parseAuthUrlCallback(
   const refreshToken = (hashParams.get('refresh_token') || '').trim();
   const type = (hashParams.get('type') || searchParams.get('type') || '').trim().toLowerCase();
   const code = (searchParams.get('code') || '').trim();
+  const tokenHash = (searchParams.get('token_hash') || hashParams.get('token_hash') || '').trim();
+  const recoveryToken = (searchParams.get('recoveryToken') || searchParams.get('recovery_token') || '').trim();
+  const email = (searchParams.get('email') || '').trim().toLowerCase();
   const errorDescription = (
     hashParams.get('error_description') ||
     searchParams.get('error_description') ||
@@ -229,8 +291,11 @@ export function parseAuthUrlCallback(
     refreshToken,
     type,
     code,
+    tokenHash,
+    recoveryToken,
+    email,
     errorDescription,
-    isRecovery: type === 'recovery',
+    isRecovery: type === 'recovery' || Boolean(recoveryToken),
     hasSessionPayload: Boolean(accessToken),
   };
 }
@@ -279,3 +344,113 @@ export function classifyBackendLoginError(err: {
       'Unable to reach the authentication service right now. Please try again in a moment.',
   };
 }
+
+export type MappedFirebaseGoogleError = {
+  code:
+    | 'POPUP_CLOSED'
+    | 'POPUP_CANCELLED'
+    | 'POPUP_BLOCKED'
+    | 'UNAUTHORIZED_DOMAIN'
+    | 'DIFFERENT_CREDENTIAL'
+    | 'NETWORK_ERROR'
+    | 'USER_DISABLED'
+    | 'PROVIDER_DISABLED'
+    | 'GENERIC';
+  message: string;
+  isCancellation: boolean;
+};
+
+export function sanitizeGooglePictureUrl(rawUrl: unknown): string | undefined {
+  const value = String(rawUrl || '').trim();
+  if (!value || value.length > 1000) return undefined;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'https:') return undefined;
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+export function mapFirebaseGoogleAuthError(
+  rawError: unknown,
+  currentHostname?: string
+): MappedFirebaseGoogleError {
+  const errObj = rawError && typeof rawError === 'object' ? (rawError as { code?: unknown; message?: unknown }) : {};
+  const errCode = String(errObj.code || '').trim().toLowerCase();
+  const rawMessage =
+    typeof rawError === 'string'
+      ? rawError
+      : String(errObj.message || '').trim();
+  const combined = `${errCode} ${rawMessage}`.toLowerCase();
+  const host = String(currentHostname || '').trim();
+
+  if (errCode === 'auth/popup-closed-by-user' || combined.includes('popup-closed-by-user')) {
+    return {
+      code: 'POPUP_CLOSED',
+      message: 'Google sign-in was cancelled. Click "Continue with Google" to try again.',
+      isCancellation: true,
+    };
+  }
+  if (errCode === 'auth/cancelled-popup-request' || combined.includes('cancelled-popup-request')) {
+    return {
+      code: 'POPUP_CANCELLED',
+      message: 'A Google sign-in window is already open. Please finish signing in or try again.',
+      isCancellation: true,
+    };
+  }
+  if (errCode === 'auth/popup-blocked' || combined.includes('popup-blocked')) {
+    return {
+      code: 'POPUP_BLOCKED',
+      message: 'Your browser blocked the Google sign-in popup. Please allow popups for this site and try again.',
+      isCancellation: false,
+    };
+  }
+  if (errCode === 'auth/unauthorized-domain' || combined.includes('unauthorized-domain')) {
+    return {
+      code: 'UNAUTHORIZED_DOMAIN',
+      message: host
+        ? `Google sign-in is not yet authorized for ${host}. Add "${host}" in Firebase Authentication > Settings > Authorized domains.`
+        : 'This domain is not yet authorized for Google sign-in. Add it in Firebase Authentication > Settings > Authorized domains.',
+      isCancellation: false,
+    };
+  }
+  if (
+    errCode === 'auth/account-exists-with-different-credential' ||
+    combined.includes('account-exists-with-different-credential')
+  ) {
+    return {
+      code: 'DIFFERENT_CREDENTIAL',
+      message: 'An account with this email already exists with another sign-in method. Please sign in with your email and password.',
+      isCancellation: false,
+    };
+  }
+  if (errCode === 'auth/network-request-failed' || combined.includes('network-request-failed')) {
+    return {
+      code: 'NETWORK_ERROR',
+      message: 'Network error connecting to Google. Check your connection and try again.',
+      isCancellation: false,
+    };
+  }
+  if (errCode === 'auth/user-disabled' || combined.includes('user-disabled')) {
+    return {
+      code: 'USER_DISABLED',
+      message: 'This Google account has been disabled.',
+      isCancellation: false,
+    };
+  }
+  if (errCode === 'auth/operation-not-allowed' || combined.includes('operation-not-allowed')) {
+    return {
+      code: 'PROVIDER_DISABLED',
+      message: 'Google sign-in is not enabled yet. Enable Google under Firebase Authentication > Sign-in method.',
+      isCancellation: false,
+    };
+  }
+
+  return {
+    code: 'GENERIC',
+    message: rawMessage || 'Google sign-in could not be completed. Please try again.',
+    isCancellation: false,
+  };
+}
+

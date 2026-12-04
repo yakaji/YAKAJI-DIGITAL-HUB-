@@ -18,6 +18,7 @@ import {
   completeAdminSetup,
   resendSupabaseConfirmation,
   sendSupabasePasswordReset,
+  signInWithGooglePopup,
   signInWithSupabaseEmail,
   signUpWithSupabaseEmail,
   SupabaseAuthActionError,
@@ -29,13 +30,16 @@ import {
 import { type AuthFlowMode } from '../utils/supabaseAuth';
 
 export type RecoveryTokens = {
-  accessToken: string;
-  refreshToken: string;
+  accessToken?: string;
+  refreshToken?: string;
+  recoveryToken?: string;
+  email?: string;
 };
 
 type AuthPageProps = {
   initialMode: 'login' | 'signup' | 'update-password';
   recoveryTokens?: RecoveryTokens | null;
+  recoveryResolving?: boolean;
   initialError?: string;
   initialNotice?: string;
   onAuthenticated: (user: AuthUser, noticeMessage?: string) => Promise<void> | void;
@@ -46,6 +50,7 @@ type AuthPageProps = {
 export function AuthPage({
   initialMode,
   recoveryTokens,
+  recoveryResolving = false,
   initialError,
   initialNotice,
   onAuthenticated,
@@ -62,11 +67,14 @@ export function AuthPage({
   const [showPassword, setShowPassword] = useState(false);
 
   const [busy, setBusy] = useState(false);
+  const [googleBusy, setGoogleBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState(initialError || '');
   const [infoMsg, setInfoMsg] = useState(initialNotice || '');
   const [offerSignIn, setOfferSignIn] = useState(false);
   const [offerResendEmail, setOfferResendEmail] = useState('');
   const [pendingVerifyEmail, setPendingVerifyEmail] = useState('');
+  const [canEnterResetCode, setCanEnterResetCode] = useState(false);
+  const [resetCode, setResetCode] = useState('');
   const [resendCooldown, setResendCooldown] = useState(0);
   const [twoFactorChallenge, setTwoFactorChallenge] = useState<TwoFactorChallenge | null>(null);
   const [twoFactorCode, setTwoFactorCode] = useState('');
@@ -118,9 +126,40 @@ export function AuthPage({
     }
   }
 
+  async function handleGoogleSignIn() {
+    if (busy || googleBusy) return;
+    setErrorMsg('');
+    setInfoMsg('');
+    setOfferSignIn(false);
+    setOfferResendEmail('');
+    setGoogleBusy(true);
+    try {
+      const outcome = await signInWithGooglePopup();
+      const displayName = outcome.user.name || outcome.user.email || 'Customer';
+      await onAuthenticated(
+        outcome.user,
+        outcome.isNewAccount
+          ? `Welcome, ${displayName}! Your account has been created with Google.`
+          : `Welcome back, ${displayName}!`
+      );
+    } catch (err: any) {
+      if (err instanceof SupabaseAuthActionError && err.code === 'TWO_FACTOR_REQUIRED' && err.twoFactorChallenge) {
+        setTwoFactorChallenge(err.twoFactorChallenge);
+        setTwoFactorCode('');
+        setMode('admin-2fa');
+        setErrorMsg('');
+        setInfoMsg(err.message);
+        return;
+      }
+      setErrorMsg(err?.message || 'Google sign-in could not be completed. Please try again.');
+    } finally {
+      setGoogleBusy(false);
+    }
+  }
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (busy) return;
+    if (busy || googleBusy) return;
     setErrorMsg('');
     setInfoMsg('');
     setOfferSignIn(false);
@@ -163,8 +202,35 @@ export function AuthPage({
       if (mode === 'forgot') {
         const res = await sendSupabasePasswordReset(email);
         setPendingVerifyEmail(email.trim().toLowerCase());
+        setCanEnterResetCode(Boolean(res.canEnterCode));
+        setResetCode('');
+        setPassword('');
+        setConfirmPassword('');
         setMode('forgot-sent');
         setInfoMsg(res.message);
+        return;
+      }
+
+      if (mode === 'forgot-sent' && canEnterResetCode) {
+        const updatedUser = await updateSupabasePassword({
+          email: pendingVerifyEmail || email,
+          code: resetCode,
+          password,
+          confirmPassword,
+        });
+        if (updatedUser) {
+          await onAuthenticated(
+            updatedUser,
+            'Your password has been updated and you are now signed in.'
+          );
+        } else {
+          setMode('login');
+          setPassword('');
+          setConfirmPassword('');
+          setResetCode('');
+          setInfoMsg('Your password has been updated. Please sign in with your new password.');
+          onNavigateMode('login');
+        }
         return;
       }
 
@@ -204,6 +270,7 @@ export function AuthPage({
           confirmPassword,
           accessToken: recoveryTokens?.accessToken,
           refreshToken: recoveryTokens?.refreshToken,
+          recoveryToken: recoveryTokens?.recoveryToken,
         });
         if (updatedUser) {
           await onAuthenticated(
@@ -249,7 +316,9 @@ export function AuthPage({
   }
 
   const showModeTabs = mode === 'login' || mode === 'signup';
-  const isRecoveryMissingSession = mode === 'update-password' && !recoveryTokens?.accessToken;
+  const hasActiveRecovery = Boolean(recoveryTokens?.accessToken || recoveryTokens?.recoveryToken);
+  const isRecoveryLoading = mode === 'update-password' && recoveryResolving && !hasActiveRecovery;
+  const isRecoveryMissingSession = mode === 'update-password' && !recoveryResolving && !hasActiveRecovery;
 
   const heading =
     mode === 'signup'
@@ -345,7 +414,7 @@ export function AuthPage({
 
         <div className="auth-card">
           <div className="auth-card-head">
-            <span className="eyebrow">EMAIL AUTHENTICATION</span>
+            <span className="eyebrow">ACCOUNT ACCESS</span>
             <h2>{heading}</h2>
             <p>{subtitle}</p>
           </div>
@@ -370,6 +439,40 @@ export function AuthPage({
               >
                 Create Account
               </button>
+            </div>
+          )}
+
+          {showModeTabs && (
+            <div className="auth-google-section">
+              <button
+                type="button"
+                className="auth-google-btn"
+                disabled={busy || googleBusy}
+                onClick={() => void handleGoogleSignIn()}
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    fill="#4285F4"
+                    d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                  />
+                  <path
+                    fill="#34A853"
+                    d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+                  />
+                  <path
+                    fill="#FBBC05"
+                    d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+                  />
+                  <path
+                    fill="#EA4335"
+                    d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+                  />
+                </svg>
+                <span>{googleBusy ? 'Connecting to Google...' : 'Continue with Google'}</span>
+              </button>
+              <div className="auth-divider" aria-hidden="true">
+                <span>or continue with email</span>
+              </div>
             </div>
           )}
 
@@ -447,7 +550,7 @@ export function AuthPage({
             </div>
           )}
 
-          {mode === 'forgot-sent' && (
+          {mode === 'forgot-sent' && !canEnterResetCode && (
             <div className="auth-status-panel">
               <div className="auth-status-icon">
                 <KeyRound size={24} />
@@ -477,6 +580,99 @@ export function AuthPage({
                   Back to Sign In
                 </button>
               </div>
+            </div>
+          )}
+
+          {mode === 'forgot-sent' && canEnterResetCode && (
+            <form className="auth-form" onSubmit={(e) => void handleSubmit(e)}>
+              <div className="auth-field">
+                <label htmlFor="auth-reset-code">6-digit verification code *</label>
+                <div className="auth-input-wrap">
+                  <KeyRound size={16} className="auth-input-icon" />
+                  <input
+                    id="auth-reset-code"
+                    type="text"
+                    inputMode="numeric"
+                    pattern="\d{6}"
+                    maxLength={6}
+                    required
+                    autoComplete="one-time-code"
+                    placeholder="000000"
+                    value={resetCode}
+                    onChange={(e) => setResetCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  />
+                </div>
+              </div>
+              <div className="auth-field">
+                <label htmlFor="auth-password">New password (min 8 characters) *</label>
+                <div className="auth-input-wrap">
+                  <Lock size={16} className="auth-input-icon" />
+                  <input
+                    id="auth-password"
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    autoComplete="new-password"
+                    placeholder="At least 8 characters"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="auth-pw-toggle"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    onClick={() => setShowPassword((prev) => !prev)}
+                  >
+                    {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                    <span>{showPassword ? 'Hide' : 'Show'}</span>
+                  </button>
+                </div>
+              </div>
+              <div className="auth-field">
+                <label htmlFor="auth-confirm-password">Confirm password *</label>
+                <input
+                  id="auth-confirm-password"
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  autoComplete="new-password"
+                  placeholder="Re-enter your password"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                />
+              </div>
+              <button type="submit" className="primary-btn full-btn auth-submit-btn" disabled={busy}>
+                {busy ? 'Updating password...' : 'Save New Password'}
+              </button>
+              <div className="auth-card-footer">
+                <button
+                  type="button"
+                  className="auth-inline-link"
+                  onClick={() => {
+                    setMode('forgot');
+                    setCanEnterResetCode(false);
+                    setErrorMsg('');
+                    setInfoMsg('');
+                  }}
+                >
+                  Use a different email
+                </button>
+                <button
+                  type="button"
+                  className="auth-inline-link"
+                  onClick={() => switchTab('login')}
+                >
+                  Back to Sign In
+                </button>
+              </div>
+            </form>
+          )}
+
+          {isRecoveryLoading && (
+            <div className="auth-status-panel">
+              <div className="auth-status-icon">
+                <Lock size={24} />
+              </div>
+              <h3>Verifying password reset link...</h3>
+              <p>Please wait a moment while we prepare your password reset form.</p>
             </div>
           )}
 
@@ -513,8 +709,22 @@ export function AuthPage({
             </div>
           )}
 
-          {mode !== 'verify-email' && mode !== 'forgot-sent' && !isRecoveryMissingSession && (
+          {mode !== 'verify-email' && mode !== 'forgot-sent' && !isRecoveryLoading && !isRecoveryMissingSession && (
             <form className="auth-form" onSubmit={(e) => void handleSubmit(e)}>
+              {mode === 'update-password' && recoveryTokens?.email && (
+                <div className="auth-field">
+                  <label htmlFor="auth-recovery-email">Account email</label>
+                  <div className="auth-input-wrap">
+                    <Mail size={16} className="auth-input-icon" />
+                    <input
+                      id="auth-recovery-email"
+                      type="email"
+                      readOnly
+                      value={recoveryTokens.email}
+                    />
+                  </div>
+                </div>
+              )}
               {mode === 'signup' && (
                 <div className="auth-field">
                   <label htmlFor="auth-full-name">Full name *</label>
@@ -664,7 +874,7 @@ export function AuthPage({
                 </div>
               )}
 
-              <button type="submit" className="primary-btn full-btn auth-submit-btn" disabled={busy}>
+              <button type="submit" className="primary-btn full-btn auth-submit-btn" disabled={busy || googleBusy}>
                 {busy
                   ? mode === 'signup'
                     ? 'Creating account...'

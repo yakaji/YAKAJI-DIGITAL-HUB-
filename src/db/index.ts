@@ -1,9 +1,22 @@
+import os from 'node:os';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import * as schema from './schema.ts';
 
 declare global {
   var _postgresPool: Pool | undefined;
+}
+
+export function computePoolMax(
+  cpuCount = os.availableParallelism?.() ?? os.cpus().length ?? 2,
+  envOverride = process.env.PG_POOL_MAX
+): number {
+  const parsedEnv = Number(envOverride);
+  if (Number.isFinite(parsedEnv) && parsedEnv >= 2 && parsedEnv <= 100) {
+    return Math.floor(parsedEnv);
+  }
+  const safeCpus = Number.isFinite(cpuCount) && cpuCount >= 1 ? cpuCount : 2;
+  return Math.min(25, Math.max(10, Math.round(safeCpus * 5)));
 }
 
 export const createPool = () => {
@@ -13,10 +26,11 @@ export const createPool = () => {
       user: process.env.SQL_USER,
       password: process.env.SQL_PASSWORD,
       database: process.env.SQL_DB_NAME,
-      max: 10,
+      max: computePoolMax(),
       idleTimeoutMillis: 15000,
       allowExitOnIdle: true,
       connectionTimeoutMillis: 15000,
+      statement_timeout: 30000,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10000,
     });

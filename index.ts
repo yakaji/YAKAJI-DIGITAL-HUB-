@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import os from 'node:os';
 import { router, json, error, db, storage, getStoredMedia, secrets, notifications, requireAuth, increment, ws, ai, getSupabaseConnectionStatus, syncPostgresToSupabase, type AuthUser, type RouteContext } from './server/appdeploy-sdk';
 import {
   refreshSupabaseAccessToken,
@@ -11,6 +12,7 @@ import {
   sbListProperties,
   sbListUserPropertyLikes,
   sbRemovePropertyLike,
+  syncSupabaseUserPassword,
   verifySupabaseUserToken,
   type SupabaseRestResult,
 } from './server/supabase-store';
@@ -21,13 +23,18 @@ import {
   buildSessionCookie,
   clearNamedHttpOnlyCookie,
   clearSessionCookie,
-  hashPassword,
+  generateRecoveryToken,
+  hashPasswordAsync,
+  hashRecoveryToken,
   hasPersistentSessionSecret,
   readCookieValue,
   signSessionToken,
-  verifyPassword,
+  verifyPasswordAsync,
   verifyPlainSecret,
+  verifyRecoveryTokenHash,
 } from './server/auth-utils';
+import { verifyFirebaseBearerToken } from './src/middleware/auth';
+import { isLoopbackOrigin, normalizeHttpOrigin, sanitizeGooglePictureUrl } from './src/utils/supabaseAuth';
 import {
   canUserManageProperty,
   normalizeSupabasePropertyRow,
@@ -151,19 +158,42 @@ const fail = (message: string, status = 400) => error(message, status);
 const safeId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 
 function resolveCallbackOrigin(req?: RouteContext['req']): string {
-  const fallback = 'https://yakaji-digital-hub-q2nkcp.v2.appdeploy.ai';
-  if (!req) return fallback;
-  const originHeader = String(req.headers.origin || '').trim();
-  if (/^https?:\/\/[a-zA-Z0-9.-]+(:\d+)?$/.test(originHeader)) {
+  const envPublicOrigin = [
+    process.env.URL,
+    process.env.DEPLOY_PRIME_URL,
+    process.env.APP_URL,
+  ]
+    .map((candidate) => normalizeHttpOrigin(candidate))
+    .find((origin) => Boolean(origin && !isLoopbackOrigin(origin)));
+
+  if (!req) {
+    return envPublicOrigin || normalizeHttpOrigin(process.env.APP_URL) || 'http://localhost:3000';
+  }
+
+  const originHeader = normalizeHttpOrigin(String(req.headers.origin || ''));
+  if (originHeader && !isLoopbackOrigin(originHeader)) {
     return originHeader;
   }
+
   const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
   const host = forwardedHost || String(req.headers.host || '').trim();
   if (host && /^[a-zA-Z0-9.-]+(:\d+)?$/.test(host)) {
     const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'http' || host.startsWith('localhost') || host.startsWith('127.0.0.1') ? 'http' : 'https';
-    return `${proto}://${host}`;
+    const hostOrigin = normalizeHttpOrigin(`${proto}://${host}`);
+    if (hostOrigin && !isLoopbackOrigin(hostOrigin)) {
+      return hostOrigin;
+    }
+    if (envPublicOrigin) {
+      return envPublicOrigin;
+    }
+    if (hostOrigin) {
+      return hostOrigin;
+    }
   }
-  return fallback;
+
+  if (envPublicOrigin) return envPublicOrigin;
+  if (originHeader) return originHeader;
+  return normalizeHttpOrigin(process.env.APP_URL) || 'http://localhost:3000';
 }
 
 function jsonWithCookie(body: unknown, cookieValue: string, statusCode = 200) {
@@ -1874,6 +1904,14 @@ async function runSupabaseWithRefresh<T>(
 }
 
 export const handler = router({
+  'GET /api/health': [async () => {
+    return json({
+      ok: true,
+      status: 'healthy',
+      uptimeSeconds: Math.round(process.uptime()),
+      cpuCount: os.availableParallelism?.() ?? os.cpus().length ?? 1,
+    });
+  }],
   'GET /api/auth/status': [async () => {
     return json({ ok: true });
   }],
@@ -2262,6 +2300,422 @@ export const handler = router({
       201
     );
   }],
+  'POST /api/auth/firebase-session': [async ({ req, body }) => {
+    const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+    const idToken = String(b.idToken || '').trim();
+    if (!idToken || idToken.length < 16 || idToken.length > 16384) {
+      return fail('Missing or invalid Google authentication token.', 401);
+    }
+
+    const decoded = await verifyFirebaseBearerToken(idToken);
+    if (!decoded) {
+      return fail('Invalid or expired Google session. Please sign in again.', 401);
+    }
+
+    const email = String(decoded.email || '').trim().toLowerCase();
+    if (!email || decoded.email_verified !== true) {
+      return fail('Please use a Google account with a verified email address.', 403);
+    }
+
+    const firebaseUid = String(decoded.uid || '').trim();
+    const googleName = String(b.fullName || decoded.name || '').trim().slice(0, 100);
+    const picture = sanitizeGooglePictureUrl(decoded.picture) || sanitizeGooglePictureUrl(b.picture);
+    const now = new Date().toISOString();
+
+    if (ADMIN_EMAILS.includes(email)) {
+      const byId = (await db.get<Record<string, unknown>>('users', [ADMIN_OWNER_ID], { consistent: true }))[0];
+      const existingAdmin = byId || (await findUserByEmail(email));
+      const adminId = String(existingAdmin?.id || ADMIN_OWNER_ID);
+      const adminName = String(existingAdmin?.fullName || googleName || 'Yakaji Hub Owner');
+
+      if (!existingAdmin) {
+        await db.tx.add('users', [{
+          id: adminId,
+          email,
+          canonicalEmail: canonicalEmailKey(email),
+          fullName: adminName,
+          role: 'admin',
+          firebaseUid,
+          ...(picture ? { picture } : {}),
+          authProvider: 'google',
+          accountStatus: 'active',
+          createdAt: now,
+          updatedAt: now,
+          lastLoginAt: now,
+        }]);
+      } else {
+        await db.tx.update('users', [{
+          id: adminId,
+          record: {
+            role: 'admin',
+            firebaseUid,
+            ...(picture && !existingAdmin.picture ? { picture } : {}),
+            lastLoginAt: now,
+            updatedAt: now,
+          },
+        }], { patch: true });
+      }
+      await ensureProfileRecord({ userId: adminId, email, fullName: adminName });
+      await ensureWalletAccount(adminId);
+      await ensureMultiAdminBootstrapped();
+
+      const [ownerAdminRec] = await db.get<AdminAccountRecord>(COLLECTION_ADMIN_ACCOUNTS, [PRIMARY_OWNER_ADMIN_ID], { consistent: true });
+      if (ownerAdminRec?.twoFactorEnabled) {
+        const method = ownerAdminRec.twoFactorMethod === 'totp' ? 'totp' : 'email_otp';
+        const challenge = await createAdmin2FAChallenge({ adminAccount: ownerAdminRec, method });
+        if (method === 'email_otp' && challenge.codeForEmail) {
+          void sendEmail(
+            email,
+            'Your Yakaji Admin 2FA Verification Code',
+            emailShell(
+              'TWO-FACTOR AUTHENTICATION',
+              'Primary Owner Security Code',
+              `Verify sign-in for ${email}`,
+              `<p>Your 6-digit 2FA verification code is:</p><div style="margin:14px 0;padding:14px;text-align:center;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:10px;"><strong style="font-size:26px;letter-spacing:0.2em;color:#065f46;">${htmlSafe(challenge.codeForEmail)}</strong></div>`
+            ),
+            { role: 'admin', recipientName: adminName, trigger: 'admin_2fa' }
+          );
+        }
+        await recordAdminLoginEvent({
+          adminId: ownerAdminRec.id,
+          email,
+          adminName,
+          roleName: 'Primary Owner Admin',
+          outcome: '2fa_challenge',
+          req,
+        });
+        return json({
+          requiresTwoFactor: true,
+          challengeId: challenge.challengeId,
+          method,
+          email,
+          message: method === 'totp'
+            ? 'Enter the 6-digit code from your authenticator app to complete sign-in.'
+            : 'A 6-digit verification code was sent to your owner email.',
+        });
+      }
+
+      if (ownerAdminRec) {
+        await db.tx.update(COLLECTION_ADMIN_ACCOUNTS, [{
+          id: ownerAdminRec.id,
+          record: { lastLoginAt: now, lastLoginIp: extractClientIp(req), lastActivityAt: now, updatedAt: now },
+        }], { patch: true });
+      }
+
+      const ownerCtx = await resolveAdminContext({ userId: adminId, email, name: adminName });
+      const cleanUser = sanitizeUserForClient({
+        userId: adminId,
+        email,
+        name: adminName,
+        role: 'admin',
+        isAdmin: true,
+        isPrimaryOwner: true,
+        adminId: ownerCtx?.adminId || PRIMARY_OWNER_ADMIN_ID,
+        adminRoleId: 'primary_owner',
+        adminRoleName: 'Primary Owner Admin',
+        sessionVersion: ownerCtx?.sessionVersion || 1,
+        adminSessionIssuedAt: Date.now(),
+        ...(picture ? { picture } : {}),
+      });
+      await recordAdminLoginEvent({
+        adminId: cleanUser.adminId || PRIMARY_OWNER_ADMIN_ID,
+        email,
+        adminName,
+        roleName: 'Primary Owner Admin',
+        outcome: 'success',
+        req,
+      });
+      const token = signSessionToken(cleanUser);
+      return jsonWithCookie(
+        {
+          user: cleanUser,
+          token,
+          redirectTo: 'admin',
+          adminProfile: ownerCtx,
+          message: 'Signed in with Google successfully.',
+        },
+        buildSessionCookie(token, req)
+      );
+    }
+
+    const appointedAdmin = await findAdminAccountByUserOrEmail(undefined, email);
+    if (appointedAdmin) {
+      if (appointedAdmin.status === 'suspended') {
+        await recordAdminLoginEvent({
+          adminId: appointedAdmin.id,
+          email,
+          adminName: appointedAdmin.fullName,
+          roleName: appointedAdmin.roleName,
+          outcome: 'blocked_suspended',
+          reason: 'Suspended admin attempted Google login',
+          req,
+        });
+        return fail('This administrator account has been suspended by the Primary Owner.', 403);
+      }
+      if (appointedAdmin.status === 'removed') {
+        await recordAdminLoginEvent({
+          adminId: appointedAdmin.id,
+          email,
+          adminName: appointedAdmin.fullName,
+          roleName: appointedAdmin.roleName,
+          outcome: 'blocked_removed',
+          reason: 'Removed admin attempted Google login',
+          req,
+        });
+        return fail('This administrator account has been permanently removed.', 403);
+      }
+      if (appointedAdmin.status === 'invited') {
+        return fail('Your administrator invitation has not been accepted yet. Use your invitation link to activate your account.', 403);
+      }
+
+      if (appointedAdmin.twoFactorEnabled) {
+        const method = appointedAdmin.twoFactorMethod === 'totp' ? 'totp' : 'email_otp';
+        const challenge = await createAdmin2FAChallenge({ adminAccount: appointedAdmin, method });
+        if (method === 'email_otp' && challenge.codeForEmail) {
+          void sendEmail(
+            email,
+            'Your Yakaji Admin 2FA Verification Code',
+            emailShell(
+              'TWO-FACTOR AUTHENTICATION',
+              'Administrator Security Code',
+              `Verify sign-in for ${email}`,
+              `<p>Your 6-digit 2FA verification code is:</p><div style="margin:14px 0;padding:14px;text-align:center;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:10px;"><strong style="font-size:26px;letter-spacing:0.2em;color:#065f46;">${htmlSafe(challenge.codeForEmail)}</strong></div>`
+            ),
+            { role: 'admin', recipientName: appointedAdmin.fullName, trigger: 'admin_2fa' }
+          );
+        }
+        await recordAdminLoginEvent({
+          adminId: appointedAdmin.id,
+          email,
+          adminName: appointedAdmin.fullName,
+          roleName: appointedAdmin.roleName,
+          outcome: '2fa_challenge',
+          req,
+        });
+        return json({
+          requiresTwoFactor: true,
+          challengeId: challenge.challengeId,
+          method,
+          email,
+          message: method === 'totp'
+            ? 'Enter the 6-digit code from your authenticator app to complete sign-in.'
+            : 'A 6-digit verification code was sent to your administrator email.',
+        });
+      }
+
+      await db.tx.update(COLLECTION_ADMIN_ACCOUNTS, [{
+        id: appointedAdmin.id,
+        record: { lastLoginAt: now, lastLoginIp: extractClientIp(req), lastActivityAt: now, updatedAt: now },
+      }], { patch: true });
+
+      const adminCtx = await resolveAdminContext({ userId: appointedAdmin.userId, email });
+      if (!adminCtx || !adminCtx.isAdmin) {
+        return fail('Administrator access is currently inactive.', 403);
+      }
+      const cleanUser = sanitizeUserForClient({
+        userId: appointedAdmin.userId,
+        email,
+        name: appointedAdmin.fullName,
+        role: 'admin',
+        isAdmin: true,
+        isPrimaryOwner: false,
+        adminId: appointedAdmin.id,
+        adminRoleId: adminCtx.roleId,
+        adminRoleName: adminCtx.roleName,
+        sessionVersion: appointedAdmin.sessionVersion,
+        adminSessionIssuedAt: Date.now(),
+        ...(picture ? { picture } : {}),
+      });
+      await recordAdminLoginEvent({
+        adminId: appointedAdmin.id,
+        email,
+        adminName: appointedAdmin.fullName,
+        roleName: adminCtx.roleName,
+        outcome: 'success',
+        req,
+      });
+      const token = signSessionToken(cleanUser);
+      return jsonWithCookie(
+        {
+          user: cleanUser,
+          token,
+          redirectTo: 'admin',
+          adminProfile: adminCtx,
+          message: 'Signed in with Google successfully.',
+        },
+        buildSessionCookie(token, req)
+      );
+    }
+
+    const canonicalKey = canonicalEmailKey(email);
+    const allUsers = await listAll<Record<string, unknown>>('users');
+    let userRec =
+      allUsers.find((u) => firebaseUid && String(u.firebaseUid || '') === firebaseUid) ||
+      (await findUserByEmail(email));
+
+    if (!userRec) {
+      const [locked] = await db.get<Record<string, unknown>>('email_accounts', [canonicalKey], { consistent: true });
+      if (locked?.userId) {
+        const [lockedUser] = await db.get<Record<string, unknown>>('users', [String(locked.userId)], { consistent: true });
+        userRec = lockedUser;
+      }
+    }
+
+    if (userRec) {
+      const fullName = String(userRec.fullName || googleName || email.split('@')[0] || 'Customer');
+      const existingPicture = sanitizeGooglePictureUrl(userRec.picture);
+      const resolvedPicture = existingPicture || picture;
+      await db.tx.update('users', [{
+        id: userRec.id,
+        record: {
+          firebaseUid,
+          authProvider: userRec.authProvider || 'google',
+          ...(resolvedPicture && !userRec.picture ? { picture: resolvedPicture } : {}),
+          lastLoginAt: now,
+          updatedAt: now,
+        },
+      }], { patch: true });
+
+      const [vendorRec] = await db.get<Record<string, unknown>>('vendors', [userRec.id]);
+      const role = vendorRec?.status === 'approved' ? 'vendor' : String(userRec.role || 'customer');
+      await ensureProfileRecord({
+        userId: userRec.id,
+        email,
+        fullName,
+      });
+      await ensureWalletAccount(userRec.id);
+
+      const cleanUser = sanitizeUserForClient({
+        userId: userRec.id,
+        email,
+        name: fullName,
+        role,
+        isAdmin: false,
+        ...(resolvedPicture ? { picture: resolvedPicture } : {}),
+      });
+      const token = signSessionToken(cleanUser);
+      return jsonWithCookie(
+        {
+          user: cleanUser,
+          token,
+          redirectTo: 'home',
+          message: 'Signed in with Google successfully.',
+        },
+        buildSessionCookie(token, req)
+      );
+    }
+
+    const resolvedName = (googleName || email.split('@')[0] || 'Customer').slice(0, 100);
+    const userId = 'usr-' + crypto.randomUUID().slice(0, 14);
+
+    try {
+      await db.transact([
+        db.tx.add('email_accounts', [{
+          id: canonicalKey,
+          userId,
+          email,
+          createdAt: now,
+        }]),
+        db.tx.add('users', [{
+          id: userId,
+          email,
+          canonicalEmail: canonicalKey,
+          fullName: resolvedName,
+          phone: '',
+          role: 'customer',
+          firebaseUid,
+          ...(picture ? { picture } : {}),
+          authProvider: 'google',
+          accountStatus: 'active',
+          createdAt: now,
+          updatedAt: now,
+          lastLoginAt: now,
+        }]),
+        db.tx.add('profiles', [{
+          id: userId,
+          email,
+          fullName: resolvedName,
+          phone: '',
+          whatsapp: '',
+          address: '',
+          city: '',
+          state: '',
+          country: 'Nigeria',
+          ...(picture ? { avatarUrl: picture } : {}),
+          createdAt: now,
+          updatedAt: now,
+          lastSeenAt: now,
+        }]),
+        db.tx.add('wallet_accounts', [{
+          id: userId,
+          balance: 0,
+          updatedAt: now,
+        }]),
+      ]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('email_accounts:')) {
+        const retryUser = await findUserByEmail(email);
+        if (retryUser) {
+          const cleanRetry = sanitizeUserForClient({
+            userId: retryUser.id,
+            email,
+            name: String(retryUser.fullName || resolvedName),
+            role: String(retryUser.role || 'customer'),
+            isAdmin: false,
+            ...(picture ? { picture } : {}),
+          });
+          const token = signSessionToken(cleanRetry);
+          return jsonWithCookie(
+            { user: cleanRetry, token, redirectTo: 'home', message: 'Signed in with Google successfully.' },
+            buildSessionCookie(token, req)
+          );
+        }
+      }
+      console.error('Firebase Google session account creation failed:', err);
+      return fail('Could not provision your marketplace account. Please try again.', 500);
+    }
+
+    const cleanUser = sanitizeUserForClient({
+      userId,
+      email,
+      name: resolvedName,
+      role: 'customer',
+      isAdmin: false,
+      ...(picture ? { picture } : {}),
+    });
+    const token = signSessionToken(cleanUser);
+    await notifyUser(
+      userId,
+      'Welcome to Yakaji Digital Hub',
+      `Your customer account (${email}) is ready. Explore verified products, track orders, manage your wallet, and chat live with shops.`,
+      'profile',
+      '/?view=profile'
+    );
+    void sendEmail(
+      email,
+      'Welcome to Yakaji Digital Hub',
+      emailShell(
+        'ACCOUNT CREATED · YAKAJI DIGITAL HUB',
+        `Welcome, ${resolvedName}`,
+        'Your marketplace account is ready',
+        `<p>Hello <b>${htmlSafe(resolvedName)}</b>,</p>
+         <p>Your account on <b>Yakaji Digital Hub</b> has been created with Google Sign-In. You can now shop with Wallet, Paystack, Manual Bank Transfer, or USDT Crypto, track orders in real time, and manage your profile.</p>`
+      ),
+      { role: 'customer', recipientName: resolvedName, trigger: 'account_welcome' }
+    );
+    return jsonWithCookie(
+      {
+        user: cleanUser,
+        token,
+        redirectTo: 'home',
+        isNewAccount: true,
+        message: 'Your account has been created and signed in with Google.',
+      },
+      buildSessionCookie(token, req),
+      201
+    );
+  }],
   'POST /api/auth/check-email': [async ({ body }) => {
     const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
     const email = String(b.email || '').trim().toLowerCase();
@@ -2316,7 +2770,7 @@ export const handler = router({
     const userId = 'usr-' + crypto.randomUUID().slice(0, 14);
     const now = new Date().toISOString();
     const canonicalKey = canonicalEmailKey(email);
-    const passwordHash = hashPassword(password);
+    const passwordHash = await hashPasswordAsync(password);
 
     try {
       await db.transact([
@@ -2439,7 +2893,7 @@ export const handler = router({
       const envPassword = await secrets.readSecret('ADMIN_PASSWORD');
       const verified = envPassword
         ? verifyPlainSecret(password, envPassword)
-        : verifyPassword(password, String(status.adminRecord?.passwordHash || ''));
+        : await verifyPasswordAsync(password, String(status.adminRecord?.passwordHash || ''));
 
       if (!verified) {
         return fail('Invalid email or password.', 401);
@@ -2573,7 +3027,7 @@ export const handler = router({
       }
 
       const adminUserRec = await findUserByEmail(email);
-      if (!adminUserRec || !adminUserRec.passwordHash || !verifyPassword(password, String(adminUserRec.passwordHash))) {
+      if (!adminUserRec || !adminUserRec.passwordHash || !(await verifyPasswordAsync(password, String(adminUserRec.passwordHash)))) {
         await recordAdminLoginEvent({
           adminId: appointedAdmin.id,
           email,
@@ -2673,7 +3127,7 @@ export const handler = router({
     }
 
     const userRec = await findUserByEmail(email);
-    if (!userRec || !userRec.passwordHash || !verifyPassword(password, String(userRec.passwordHash))) {
+    if (!userRec || !userRec.passwordHash || !(await verifyPasswordAsync(password, String(userRec.passwordHash)))) {
       return fail('Invalid email or password.', 401);
     }
 
@@ -2838,7 +3292,7 @@ export const handler = router({
     }
 
     const now = new Date().toISOString();
-    const passwordHash = hashPassword(password);
+    const passwordHash = await hashPasswordAsync(password);
     const email = invite.email.trim().toLowerCase();
     const canon = canonicalEmailKey(email);
     const [existingUser] = await db.get<Record<string, unknown>>('users', [adminRec.userId], { consistent: true });
@@ -2987,7 +3441,7 @@ export const handler = router({
     }
 
     const now = new Date().toISOString();
-    const passwordHash = hashPassword(password);
+    const passwordHash = await hashPasswordAsync(password);
     const adminId = String(status.adminRecord?.id || ADMIN_OWNER_ID);
     const adminName = String(status.adminRecord?.fullName || 'Yakaji Hub Owner');
 
@@ -3039,26 +3493,47 @@ export const handler = router({
       201
     );
   }],
-  'POST /api/auth/forgot-password': [async ({ body }) => {
+  'GET /api/auth/public-origin': [async ({ req }) => {
+    return json({ origin: resolveCallbackOrigin(req) });
+  }],
+  'POST /api/auth/forgot-password': [async ({ req, body }) => {
     const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
     const email = String(b.email || '').trim().toLowerCase();
     if (!isValidEmail(email)) {
       return fail('Please enter a valid email address.');
     }
 
-    const genericUnavailableMsg = 'If an account exists for that email, a 6-digit verification code has been prepared.';
-    if (ADMIN_EMAILS.includes(email) || (await findAdminAccountByUserOrEmail(undefined, email))) {
+    const requestedOrigin = normalizeHttpOrigin(String(b.redirectOrigin || ''));
+    const serverOrigin = resolveCallbackOrigin(req);
+    const resetOrigin =
+      requestedOrigin && !isLoopbackOrigin(requestedOrigin) ? requestedOrigin : serverOrigin;
+
+    const genericUnavailableMsg = 'If an account exists for that email, a password reset link has been prepared.';
+
+    let userRec = await findUserByEmail(email);
+    const isPrimaryOwnerEmail = ADMIN_EMAILS.includes(email);
+    const appointedAdmin = await findAdminAccountByUserOrEmail(undefined, email);
+
+    if (!userRec && isPrimaryOwnerEmail) {
+      const [ownerById] = await db.get<Record<string, unknown>>('users', [ADMIN_OWNER_ID], { consistent: true });
+      userRec = ownerById;
+    }
+    if (!userRec && appointedAdmin) {
+      const [adminUser] = await db.get<Record<string, unknown>>('users', [appointedAdmin.userId], { consistent: true });
+      userRec = adminUser;
+    }
+    if (appointedAdmin && (appointedAdmin.status === 'suspended' || appointedAdmin.status === 'removed')) {
       return json({ sent: true, emailed: false, message: genericUnavailableMsg });
     }
-
-    const userRec = await findUserByEmail(email);
     if (!userRec) {
       return json({ sent: true, emailed: false, message: genericUnavailableMsg });
     }
 
     const code = generateSixDigitCode();
+    const rawRecoveryToken = generateRecoveryToken();
+    const tokenHash = hashRecoveryToken(rawRecoveryToken);
     const now = new Date().toISOString();
-    const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+    const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
     const resetRecord = {
       id: userRec.id,
       userId: userRec.id,
@@ -3069,6 +3544,15 @@ export const handler = router({
       usedAt: null,
       createdAt: now,
     };
+    const linkRecord = {
+      id: tokenHash,
+      userId: userRec.id,
+      email,
+      tokenHash,
+      expiresAt,
+      usedAt: null,
+      createdAt: now,
+    };
 
     const [existingReset] = await db.get<Record<string, unknown>>('password_resets', [userRec.id], { consistent: true });
     if (existingReset) {
@@ -3076,100 +3560,182 @@ export const handler = router({
     } else {
       await db.tx.add('password_resets', [resetRecord]);
     }
+    await db.tx.add('password_reset_links', [linkRecord]);
 
-    const customerName = String(userRec.fullName || 'Customer');
+    const customerName = String(userRec.fullName || appointedAdmin?.fullName || (isPrimaryOwnerEmail ? 'Yakaji Hub Owner' : 'Customer'));
+    const resetUrl = `${resetOrigin}/reset-password?recoveryToken=${encodeURIComponent(rawRecoveryToken)}`;
     const html = emailShell(
       'ACCOUNT SECURITY · PASSWORD RESET',
-      'Your 6-digit verification code',
+      'Reset your password',
       `Requested for ${email}`,
       `<p style="margin:0 0 12px;font-size:14px;">Hello ${htmlSafe(customerName)},</p>
-       <p style="margin:0 0 14px;font-size:14px;">Use the verification code below to set a new password on <b>Yakaji Digital Hub</b>. This code expires in <b>15 minutes</b>.</p>
-       <div style="margin:16px 0;padding:16px;text-align:center;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:12px;">
-         <span style="font-size:28px;font-weight:800;letter-spacing:0.22em;color:#065f46;">${htmlSafe(code)}</span>
+       <p style="margin:0 0 16px;font-size:14px;">Click the button below to go directly to <b>Yakaji Digital Hub</b> and choose a new password. This link expires in <b>30 minutes</b>.</p>
+       <div style="margin:18px 0;text-align:center;">
+         <a href="${htmlSafe(resetUrl)}" style="display:inline-block;padding:13px 26px;background:#087b50;color:#ffffff;font-size:14px;font-weight:700;border-radius:10px;text-decoration:none;">Choose New Password</a>
        </div>
+       <p style="margin:0 0 10px;font-size:12px;color:#475569;">Or enter this 6-digit verification code on the reset screen:</p>
+       <div style="margin:10px 0 16px;padding:12px;text-align:center;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:10px;">
+         <span style="font-size:24px;font-weight:800;letter-spacing:0.22em;color:#065f46;">${htmlSafe(code)}</span>
+       </div>
+       <p style="margin:0 0 8px;font-size:11px;color:#64748b;word-break:break-all;">Direct link: <a href="${htmlSafe(resetUrl)}" style="color:#087b50;">${htmlSafe(resetUrl)}</a></p>
        <p style="margin:0;font-size:12px;color:#64748b;">If you did not request a password reset, you can safely ignore this email.</p>`
     );
 
     const emailRes = await sendEmail(
       email,
-      'Your Yakaji Digital Hub password verification code',
+      'Reset your Yakaji Digital Hub password',
       html,
-      { role: 'customer', recipientName: customerName, trigger: 'password_reset' }
+      { role: isPrimaryOwnerEmail || Boolean(appointedAdmin) ? 'admin' : 'customer', recipientName: customerName, trigger: 'password_reset' }
     );
-    if (!emailRes.sent) {
-      await notifyAdmin(
-        'Password reset code requested',
-        `Customer ${customerName} (${email}) requested a password reset code, but email delivery failed (${emailRes.reason || 'SendGrid not configured'}). Generate or share their reset code in User Directory.`,
-        'marketplace',
-        '/?view=admin&section=admin-users',
-        { section: 'admin-users' }
-      );
-    }
 
     return json({
       sent: true,
       emailed: emailRes.sent,
       message: emailRes.sent
-        ? `A 6-digit verification code has been sent to ${email}. Enter it below with your new password.`
-        : 'Verification code generated, but SendGrid could not deliver the email right now. Check server email settings or contact support.',
+        ? `A password reset link and 6-digit verification code were sent to ${email}. Open the link in your email to choose a new password.`
+        : genericUnavailableMsg,
     });
+  }],
+  'GET /api/auth/reset-token/verify': [async ({ query }) => {
+    const rawToken = String(query.token || '').trim();
+    if (!rawToken || rawToken.length < 16) {
+      return fail('Invalid or missing password reset token.', 400);
+    }
+    const tokenHash = hashRecoveryToken(rawToken);
+    const [resetRec] = await db.get<Record<string, unknown>>('password_reset_links', [tokenHash], { consistent: true });
+    if (!resetRec || !verifyRecoveryTokenHash(rawToken, String(resetRec.tokenHash || '')) || resetRec.usedAt) {
+      return fail('This password reset link has already been used or is invalid. Please request a new reset email.', 400);
+    }
+    if (Date.parse(String(resetRec.expiresAt || '')) <= Date.now()) {
+      return fail('This password reset link has expired. Please request a new reset email.', 400);
+    }
+    return json({
+      valid: true,
+      email: String(resetRec.email || ''),
+    });
+  }],
+  'POST /api/auth/supabase-password-sync': [async ({ body }) => {
+    const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+    const accessToken = String(b.accessToken || '').trim();
+    const newPassword = String(b.newPassword || '');
+    if (!accessToken) {
+      return fail('Missing Supabase access token.', 401);
+    }
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      return fail('New password must be between 8 and 128 characters.', 400);
+    }
+    const verified = await verifySupabaseUserToken(accessToken);
+    if (!verified) {
+      return fail('Invalid or expired recovery session.', 401);
+    }
+    const email = verified.email.trim().toLowerCase();
+    let userRec = await findUserByEmail(email);
+    if (!userRec && ADMIN_EMAILS.includes(email)) {
+      const [ownerById] = await db.get<Record<string, unknown>>('users', [ADMIN_OWNER_ID], { consistent: true });
+      userRec = ownerById;
+    }
+    if (!userRec) {
+      return json({ synced: false });
+    }
+    const now = new Date().toISOString();
+    const passwordHash = await hashPasswordAsync(newPassword);
+    await db.tx.update('users', [{
+      id: userRec.id,
+      record: {
+        passwordHash,
+        supabaseAuthId: verified.supabaseUserId,
+        updatedAt: now,
+        lastPasswordResetAt: now,
+      },
+    }], { patch: true });
+    return json({ synced: true });
   }],
   'POST /api/auth/reset-password': [async ({ req, body }) => {
     const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
-    const email = String(b.email || '').trim().toLowerCase();
+    const rawRecoveryToken = String(b.recoveryToken || '').trim();
+    let email = String(b.email || '').trim().toLowerCase();
     const code = String(b.code || '').trim();
     const newPassword = String(b.newPassword || '');
     const confirmPassword = String(b.confirmPassword ?? newPassword);
 
-    if (!isValidEmail(email)) {
-      return fail('Please enter a valid email address.');
-    }
-    if (!/^\d{6}$/.test(code)) {
-      return fail('Please enter the 6-digit verification code.');
-    }
     if (newPassword.length < 8 || newPassword.length > 128) {
       return fail('New password must be between 8 and 128 characters.');
     }
     if (newPassword !== confirmPassword) {
       return fail('New passwords do not match.');
     }
-    if (ADMIN_EMAILS.includes(email) || (await findAdminAccountByUserOrEmail(undefined, email))) {
-      return fail('Password reset is not available through this form for administrator accounts.', 403);
-    }
 
-    const userRec = await findUserByEmail(email);
-    if (!userRec) {
-      return fail('Invalid or expired verification code.', 400);
-    }
+    let userRec: Record<string, unknown> | undefined;
+    let resetRec: Record<string, unknown> | undefined;
+    let resetCollection: 'password_reset_links' | 'password_resets' = 'password_resets';
 
-    const [resetRec] = await db.get<Record<string, unknown>>('password_resets', [userRec.id], { consistent: true });
-    if (!resetRec || resetRec.usedAt) {
-      return fail('No active verification code was found. Please request a new code.', 400);
-    }
-    if (Date.parse(String(resetRec.expiresAt || '')) <= Date.now()) {
-      return fail('This verification code has expired. Please request a new one.', 400);
-    }
-    const attempts = Number(resetRec.attempts || 0);
-    if (attempts >= 5) {
-      return fail('Too many incorrect verification attempts. Please request a new code.', 429);
-    }
+    if (rawRecoveryToken) {
+      const tokenHash = hashRecoveryToken(rawRecoveryToken);
+      const [foundLink] = await db.get<Record<string, unknown>>('password_reset_links', [tokenHash], { consistent: true });
+      resetRec = foundLink;
+      resetCollection = 'password_reset_links';
+      if (!resetRec || !verifyRecoveryTokenHash(rawRecoveryToken, String(resetRec.tokenHash || ''))) {
+        return fail('Invalid or expired password reset link. Please request a new one.', 400);
+      }
+      if (resetRec.usedAt) {
+        return fail('This password reset link has already been used. Please request a new one.', 400);
+      }
+      if (Date.parse(String(resetRec.expiresAt || '')) <= Date.now()) {
+        return fail('This password reset link has expired. Please request a new one.', 400);
+      }
+      email = String(resetRec.email || '').trim().toLowerCase();
+      const [foundById] = await db.get<Record<string, unknown>>('users', [String(resetRec.userId || resetRec.id)], { consistent: true });
+      userRec = foundById || (await findUserByEmail(email));
+      if (!userRec) {
+        return fail('Account record could not be found for this reset link.', 404);
+      }
+    } else {
+      if (!isValidEmail(email)) {
+        return fail('Please enter a valid email address.');
+      }
+      if (!/^\d{6}$/.test(code)) {
+        return fail('Please enter the 6-digit verification code.');
+      }
+      userRec = await findUserByEmail(email);
+      if (!userRec && ADMIN_EMAILS.includes(email)) {
+        const [ownerById] = await db.get<Record<string, unknown>>('users', [ADMIN_OWNER_ID], { consistent: true });
+        userRec = ownerById;
+      }
+      if (!userRec) {
+        return fail('Invalid or expired verification code.', 400);
+      }
+      const [foundReset] = await db.get<Record<string, unknown>>('password_resets', [String(userRec.id)], { consistent: true });
+      resetRec = foundReset;
+      if (!resetRec || resetRec.usedAt) {
+        return fail('No active verification code was found. Please request a new code.', 400);
+      }
+      if (Date.parse(String(resetRec.expiresAt || '')) <= Date.now()) {
+        return fail('This verification code has expired. Please request a new one.', 400);
+      }
+      const attempts = Number(resetRec.attempts || 0);
+      if (attempts >= 5) {
+        return fail('Too many incorrect verification attempts. Please request a new code.', 429);
+      }
 
-    const expectedHex = String(resetRec.codeHash || '');
-    const actualHex = hashResetCode(email, code);
-    const expectedBuf = Buffer.from(expectedHex, 'hex');
-    const actualBuf = Buffer.from(actualHex, 'hex');
-    const matched = expectedBuf.length === 32 && actualBuf.length === 32 && crypto.timingSafeEqual(expectedBuf, actualBuf);
+      const expectedHex = String(resetRec.codeHash || '');
+      const actualHex = hashResetCode(email, code);
+      const expectedBuf = Buffer.from(expectedHex, 'hex');
+      const actualBuf = Buffer.from(actualHex, 'hex');
+      const matched = expectedBuf.length === 32 && actualBuf.length === 32 && crypto.timingSafeEqual(expectedBuf, actualBuf);
 
-    if (!matched) {
-      await db.tx.update('password_resets', [{ id: userRec.id, record: { attempts: attempts + 1 } }], { patch: true });
-      return fail('Invalid verification code. Please check the 6-digit code and try again.', 400);
+      if (!matched) {
+        await db.tx.update('password_resets', [{ id: String(userRec.id), record: { attempts: attempts + 1 } }], { patch: true });
+        return fail('Invalid verification code. Please check the 6-digit code and try again.', 400);
+      }
     }
 
     const now = new Date().toISOString();
-    const passwordHash = hashPassword(newPassword);
+    const passwordHash = await hashPasswordAsync(newPassword);
+    const userId = String(userRec.id);
+    const resetId = String(resetRec.id || userId);
     await db.transact([
       db.tx.update('users', [{
-        id: userRec.id,
+        id: userId,
         record: {
           passwordHash,
           updatedAt: now,
@@ -3177,24 +3743,72 @@ export const handler = router({
           lastLoginAt: now,
         },
       }], { patch: true }),
-      db.tx.update('password_resets', [{
-        id: userRec.id,
+      db.tx.update(resetCollection, [{
+        id: resetId,
         record: { usedAt: now },
       }], { patch: true }),
     ]);
 
-    const [vendorRec] = await db.get<Record<string, unknown>>('vendors', [userRec.id]);
+    void syncSupabaseUserPassword({
+      supabaseUserId: String(userRec.supabaseAuthId || ''),
+      email,
+      newPassword,
+    });
+
+    const isPrimaryOwner = ADMIN_EMAILS.includes(email);
+    const appointedAdmin = !isPrimaryOwner ? await findAdminAccountByUserOrEmail(userId, email) : undefined;
+    if (isPrimaryOwner || appointedAdmin) {
+      await ensureMultiAdminBootstrapped();
+      const adminId = isPrimaryOwner ? PRIMARY_OWNER_ADMIN_ID : appointedAdmin!.id;
+      const [adminRec] = await db.get<AdminAccountRecord>(COLLECTION_ADMIN_ACCOUNTS, [adminId], { consistent: true });
+      if (adminRec?.twoFactorEnabled) {
+        return json({
+          user: null,
+          requiresLoginWith2FA: true,
+          message: 'Your password has been updated. Please sign in with your new password and 2FA code.',
+        });
+      }
+      const adminCtx = await resolveAdminContext({ userId, email, name: String(userRec.fullName || '') });
+      if (adminCtx && adminCtx.isAdmin) {
+        const cleanAdmin = sanitizeUserForClient({
+          userId,
+          email,
+          name: adminCtx.fullName,
+          role: 'admin',
+          isAdmin: true,
+          isPrimaryOwner: adminCtx.isPrimaryOwner,
+          adminId: adminCtx.adminId,
+          adminRoleId: adminCtx.roleId,
+          adminRoleName: adminCtx.roleName,
+          sessionVersion: adminCtx.sessionVersion,
+          adminSessionIssuedAt: Date.now(),
+        });
+        const token = signSessionToken(cleanAdmin);
+        return jsonWithCookie(
+          {
+            user: cleanAdmin,
+            token,
+            redirectTo: 'admin',
+            adminProfile: adminCtx,
+            message: 'Your new password has been saved and you are now signed in.',
+          },
+          buildSessionCookie(token, req)
+        );
+      }
+    }
+
+    const [vendorRec] = await db.get<Record<string, unknown>>('vendors', [userId]);
     const role = vendorRec?.status === 'approved' ? 'vendor' : String(userRec.role || 'customer');
     const fullName = String(userRec.fullName || 'Customer');
     await ensureProfileRecord({
-      userId: userRec.id,
+      userId,
       email,
       fullName,
       phone: String(userRec.phone || ''),
     });
 
     const cleanUser = sanitizeUserForClient({
-      userId: userRec.id,
+      userId,
       email,
       name: fullName,
       role,
@@ -3202,9 +3816,9 @@ export const handler = router({
     });
     const token = signSessionToken(cleanUser);
     await notifyUser(
-      userRec.id,
+      userId,
       'Account password updated',
-      'Your Yakaji Digital Hub password was just changed using your 6-digit verification code.',
+      'Your Yakaji Digital Hub password was just changed.',
       'security',
       '/?view=profile'
     );
@@ -3216,7 +3830,7 @@ export const handler = router({
         'Password reset complete',
         `Updated on ${new Date(now).toLocaleString('en-NG')}`,
         `<p>Hello <b>${htmlSafe(fullName)}</b>,</p>
-         <p>Your <b>Yakaji Digital Hub</b> password has just been updated using your verification code.</p>
+         <p>Your <b>Yakaji Digital Hub</b> password has just been updated.</p>
          <p style="font-size:12px;color:#64748b;">If you did not perform this change, contact store support immediately.</p>`
       ),
       { role: 'customer', recipientName: fullName, trigger: 'password_changed' }
@@ -3274,11 +3888,11 @@ export const handler = router({
     if (status.hasEnvPassword) {
       return fail('Admin password is currently managed by the ADMIN_PASSWORD server secret. Update ADMIN_PASSWORD in Settings -> Secrets.', 409);
     }
-    if (!status.adminRecord?.passwordHash || !verifyPassword(currentPassword, String(status.adminRecord.passwordHash))) {
+    if (!status.adminRecord?.passwordHash || !(await verifyPasswordAsync(currentPassword, String(status.adminRecord.passwordHash)))) {
       return fail('Current admin password is incorrect.', 401);
     }
 
-    const nextHash = hashPassword(newPassword);
+    const nextHash = await hashPasswordAsync(newPassword);
     await db.tx.update('users', [{
       id: status.adminRecord.id,
       record: { passwordHash: nextHash, updatedAt: new Date().toISOString() },
@@ -6045,7 +6659,7 @@ export const handler = router({
     }
 
     const now = new Date().toISOString();
-    const passwordHash = hashPassword(newPassword);
+    const passwordHash = await hashPasswordAsync(newPassword);
     if (authRec) {
       await db.tx.update('users', [{
         id: params.id,
@@ -8281,7 +8895,7 @@ export const handler = router({
 
     if (!sendInvitation && password) {
       const canon = canonicalEmailKey(email);
-      const passwordHash = hashPassword(password);
+      const passwordHash = await hashPasswordAsync(password);
       const [locked] = await db.get<Record<string, unknown>>('email_accounts', [canon], { consistent: true });
       if (!locked) {
         await db.tx.add('email_accounts', [{ id: canon, userId, email, createdAt: now }]).catch(() => {});
@@ -9006,14 +9620,15 @@ export const handler = router({
     if (newPassword !== confirmPassword) return fail('New passwords do not match.');
 
     const [userRec] = await db.get<Record<string, unknown>>('users', [adminContext!.userId], { consistent: true });
-    if (!userRec?.passwordHash || !verifyPassword(currentPassword, String(userRec.passwordHash))) {
+    if (!userRec?.passwordHash || !(await verifyPasswordAsync(currentPassword, String(userRec.passwordHash)))) {
       return fail('Current password is incorrect.', 401);
     }
 
     const now = new Date().toISOString();
     const [acc] = await db.get<AdminAccountRecord>(COLLECTION_ADMIN_ACCOUNTS, [adminContext!.adminId], { consistent: true });
     const nextVersion = (acc?.sessionVersion || 1) + 1;
-    await db.tx.update('users', [{ id: adminContext!.userId, record: { passwordHash: hashPassword(newPassword), updatedAt: now } }], { patch: true });
+    const nextPasswordHash = await hashPasswordAsync(newPassword);
+    await db.tx.update('users', [{ id: adminContext!.userId, record: { passwordHash: nextPasswordHash, updatedAt: now } }], { patch: true });
     if (acc) {
       await db.tx.update(COLLECTION_ADMIN_ACCOUNTS, [{ id: acc.id, record: { sessionVersion: nextVersion, updatedAt: now } }], { patch: true });
     }

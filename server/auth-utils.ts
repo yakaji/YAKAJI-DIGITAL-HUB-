@@ -60,6 +60,32 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   }
 }
 
+export async function hashPasswordAsync(password: string): Promise<string> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = await new Promise<Buffer>((resolve, reject) => {
+    crypto.scrypt(password, salt, 64, (err, key) => (err ? reject(err) : resolve(key)));
+  });
+  return `scrypt:${salt}:${derived.toString('hex')}`;
+}
+
+export async function verifyPasswordAsync(password: string, storedHash: string): Promise<boolean> {
+  if (!password || !storedHash) return false;
+  const parts = storedHash.split(':');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, hexDigest] = parts;
+  if (!salt || !hexDigest) return false;
+  try {
+    const expected = Buffer.from(hexDigest, 'hex');
+    const actual = await new Promise<Buffer>((resolve, reject) => {
+      crypto.scrypt(password, salt, 64, (err, key) => (err ? reject(err) : resolve(key)));
+    });
+    if (expected.length !== actual.length) return false;
+    return crypto.timingSafeEqual(expected, actual);
+  } catch {
+    return false;
+  }
+}
+
 export function verifyPlainSecret(candidate: string, expectedSecret: string): boolean {
   if (!candidate || !expectedSecret) return false;
   const a = crypto.createHmac('sha256', EPHEMERAL_SECRET_COMPARE_KEY).update(candidate).digest();
@@ -226,3 +252,25 @@ export function isSafeCookieMutation(req: Request): boolean {
   }
   return req.headers['x-requested-with'] === 'yakaji-web';
 }
+
+export function generateRecoveryToken(): string {
+  return crypto.randomBytes(32).toString('base64url');
+}
+
+export function hashRecoveryToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(String(rawToken || '').trim()).digest('hex');
+}
+
+export function verifyRecoveryTokenHash(rawToken: string, expectedHex: string): boolean {
+  const token = String(rawToken || '').trim();
+  const expected = String(expectedHex || '').trim();
+  if (!token || expected.length !== 64) return false;
+  try {
+    const actualBuf = Buffer.from(hashRecoveryToken(token), 'hex');
+    const expectedBuf = Buffer.from(expected, 'hex');
+    return actualBuf.length === 32 && expectedBuf.length === 32 && crypto.timingSafeEqual(actualBuf, expectedBuf);
+  } catch {
+    return false;
+  }
+}
+
