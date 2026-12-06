@@ -54,10 +54,21 @@ export interface CryptoPresetOption {
 
 export const DEFAULT_USDT_NGN_RATE = 1600;
 export const DEFAULT_CRYPTO_TRANSFER_FEE_USDT = 1;
+export const CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT = 1;
 export const MIN_USDT_NGN_RATE = 1;
 export const MAX_USDT_NGN_RATE = 1000000;
 export const MAX_CRYPTO_TRANSFER_FEE_USDT = 1000;
 export const AUTO_RATE_SYNC_INTERVAL_MS = 15 * 60 * 1000;
+
+export interface CryptoWalletTopupBreakdown {
+  ngnCreditAmount: number;
+  usdtNgnRate: number;
+  depositUsdt: number;
+  feeUsdt: number;
+  feeNgn: number;
+  totalUsdt: number;
+  totalNgn: number;
+}
 
 export const PRESET_CRYPTO_NETWORKS: CryptoPresetOption[] = [
   {
@@ -236,6 +247,46 @@ export function calculateCryptoCheckoutBreakdown(input: {
     itemsUsdt,
     transferFeeUsdt: feeSettingUsdt,
     transferFeeNgn,
+    totalUsdt,
+    totalNgn,
+  };
+}
+
+export function calculateCryptoWalletTopupBreakdown(input: {
+  ngnAmount: number;
+  usdtNgnRate?: number;
+  feeUsdt?: number;
+}): CryptoWalletTopupBreakdown {
+  const ngnCreditAmount = Math.max(0, Math.floor(Number(input.ngnAmount) || 0));
+  const usdtNgnRate = normalizeUsdtNgnRate(input.usdtNgnRate);
+  const feeUsdt =
+    input.feeUsdt === undefined
+      ? CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT
+      : normalizeTransferFeeUsdt(input.feeUsdt);
+
+  if (ngnCreditAmount <= 0) {
+    return {
+      ngnCreditAmount: 0,
+      usdtNgnRate,
+      depositUsdt: 0,
+      feeUsdt,
+      feeNgn: 0,
+      totalUsdt: 0,
+      totalNgn: 0,
+    };
+  }
+
+  const depositUsdt = convertNgnToUsdt(ngnCreditAmount, usdtNgnRate);
+  const feeNgn = Math.round(feeUsdt * usdtNgnRate);
+  const totalUsdt = roundUsdt(depositUsdt + feeUsdt);
+  const totalNgn = ngnCreditAmount + feeNgn;
+
+  return {
+    ngnCreditAmount,
+    usdtNgnRate,
+    depositUsdt,
+    feeUsdt,
+    feeNgn,
     totalUsdt,
     totalNgn,
   };

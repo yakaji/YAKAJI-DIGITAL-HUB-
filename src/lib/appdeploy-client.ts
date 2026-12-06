@@ -1335,6 +1335,13 @@ export const api = {
   post: <T = any>(url: string, body?: unknown) => request<T>('POST', url, body),
   put: <T = any>(url: string, body?: unknown) => request<T>('PUT', url, body),
   delete: <T = any>(url: string) => request<T>('DELETE', url),
+  getBlob: async (url: string): Promise<Blob> => {
+    const headers: Record<string, string> = { 'X-Requested-With': 'yakaji-web' };
+    if (inMemoryToken) headers['Authorization'] = `Bearer ${inMemoryToken}`;
+    const res = await fetch(url, { method: 'GET', headers, credentials: 'same-origin' });
+    if (!res.ok) throw new Error(`Download failed (${res.status})`);
+    return res.blob();
+  },
 };
 
 export const propertyApi = {

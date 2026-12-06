@@ -69,7 +69,9 @@ import {
   type MarketplaceAnnouncement,
 } from './src/utils/announcements';
 import {
+  CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT,
   calculateCryptoCheckoutBreakdown,
+  calculateCryptoWalletTopupBreakdown,
   formatUsdt,
   normalizeCryptoRateMode,
   normalizeCryptoSettings,
@@ -84,6 +86,19 @@ import {
   type CryptoSettings,
   type CryptoWalletConfig,
 } from './src/utils/cryptoPayments';
+import {
+  CRYPTO_WITHDRAWAL_MAX_USDT,
+  CUSTOMER_CRYPTO_WITHDRAWAL_FEE_USDT,
+  CUSTOMER_NGN_WITHDRAWAL_FEE,
+  CUSTOMER_NGN_WITHDRAWAL_MAX,
+  VENDOR_CRYPTO_WITHDRAWAL_FEE_USDT,
+  VENDOR_NGN_WITHDRAWAL_FEE,
+  normalizeWithdrawalMethod,
+  resolveCustomerWithdrawalQuote,
+  resolveVendorWithdrawalQuote,
+  validateWithdrawalCryptoDestination,
+} from './src/utils/withdrawalRules';
+import { sanitizeCategorySpecs } from './src/utils/categoryListingDetails';
 import {
   classifyPaymentMethod,
   isEmailActivityEnabled,
@@ -131,6 +146,11 @@ import {
   verifyTotpCode,
 } from './server/multi-admin';
 import {
+  sanitizeSocialMediaDetails,
+  validateSocialMediaListingForPublish,
+  type SocialMediaListingDetails,
+} from './src/utils/socialMediaListing';
+import {
   ADMIN_NOTIFICATION_EVENT_META,
   PRIMARY_OWNER_ADMIN_ID,
   PRIMARY_OWNER_EMAIL,
@@ -150,6 +170,21 @@ import {
   type AdminRoleRecord,
   type PermissionCategory,
 } from './src/utils/multiAdmin';
+import {
+  canPreviewDigitalAssetInline,
+  classifyDigitalAsset,
+  isValidRecipientEmail,
+  resolveDigitalProductType,
+  sanitizeDigitalAssetsForPublic,
+  sanitizeDigitalAssetsInput,
+  sanitizeDownloadFilename,
+  type DigitalAssetRecord,
+} from './src/utils/digitalDelivery';
+import {
+  buildDigitalEmailSectionHtml,
+  buildOrderDigitalDeliveryBundle,
+  verifyDigitalDownloadToken,
+} from './server/digital-delivery';
 
 const ADMIN_EMAILS = [PRIMARY_OWNER_EMAIL];
 const ADMIN_OWNER_ID = PRIMARY_OWNER_USER_ID;
@@ -962,7 +997,7 @@ function buildReviewStatsMap(reviews: Array<Record<string, unknown>>): Map<strin
   }
   return stats;
 }
-async function listProducts(filter?: Record<string, unknown>) {
+async function listProducts(filter?: Record<string, unknown>, options?: { includeDigitalAssets?: boolean }) {
   const [rows, reviews, vendors] = await Promise.all([
     listAll<Record<string, unknown>>('products'),
     listAll<Record<string, unknown>>('product_reviews'),
@@ -994,16 +1029,92 @@ async function listProducts(filter?: Record<string, unknown>) {
   return Promise.all(
     filtered.map(p => {
       const vMeta = verifiedMap.get(String(p.vendorId || ''));
-      return publicProduct(p, reviewStats.get(String(p.id || '')), vMeta);
+      return publicProduct(p, reviewStats.get(String(p.id || '')), vMeta, options);
     })
   );
 }
+
+let catalogBootstrapCache: {
+  expiresAt: number;
+  data: { products: unknown[]; shops: unknown[]; updatedAt: number };
+} | null = null;
+
+export function invalidateCatalogBootstrapCache() {
+  catalogBootstrapCache = null;
+}
+
+export async function getInitialCatalogHtmlBootstrap() {
+  const now = Date.now();
+  if (catalogBootstrapCache && catalogBootstrapCache.expiresAt > now) {
+    return catalogBootstrapCache.data;
+  }
+  const [products, approvedVendors] = await Promise.all([
+    listProducts({ status: 'approved' }),
+    listAll<Record<string, unknown>>('vendors').then((rows) =>
+      rows.filter((v) => v.status === 'approved')
+    ),
+  ]);
+  const shops = await hydrateVendorShops(approvedVendors);
+  const data = {
+    products,
+    shops,
+    updatedAt: now,
+  };
+  catalogBootstrapCache = {
+    expiresAt: now + 15000,
+    data,
+  };
+  return data;
+}
+function filterAuthorizedDigitalAssets(
+  raw: unknown,
+  ownerUserId: string,
+  allowAnyOwnerPath: boolean,
+  existingAssets?: unknown
+): DigitalAssetRecord[] {
+  const sanitized = sanitizeDigitalAssetsInput(raw);
+  if (allowAnyOwnerPath) return sanitized;
+  const existingPaths = new Set(
+    sanitizeDigitalAssetsInput(existingAssets).map(a => a.storagePath)
+  );
+  const prefix = `digital-assets/${ownerUserId}/`;
+  return sanitized.filter(
+    asset => asset.storagePath.startsWith(prefix) || existingPaths.has(asset.storagePath)
+  );
+}
+
+async function loadProductsMapForOrders(orders: OrderRecord[]): Promise<Map<string, Record<string, unknown>>> {
+  const ids = [
+    ...new Set(
+      orders.flatMap(o =>
+        (Array.isArray(o.items) ? o.items : []).map(item => String(item.productId || '').trim()).filter(Boolean)
+      )
+    ),
+  ];
+  const map = new Map<string, Record<string, unknown>>();
+  if (!ids.length) return map;
+  const rows = await db.get<Record<string, unknown>>('products', ids);
+  ids.forEach((id, idx) => {
+    if (rows[idx]) map.set(id, rows[idx]);
+  });
+  return map;
+}
+
 const publicProduct = async (
   p: Record<string, unknown>,
   stats?: ReviewStats,
-  vendorBadge?: { isVerified: boolean; tier: string; badgeScope?: string }
+  vendorBadge?: { isVerified: boolean; tier: string; badgeScope?: string },
+  options?: { includeDigitalAssets?: boolean }
 ) => {
-  const paths = [...((p.images as string[]) || []), ...((p.videos as string[]) || [])];
+  const { digitalAssets: rawDigitalAssets, socialMediaDetails: rawSocialDetails, categorySpecs: rawCategorySpecs, ...rest } = p;
+  const rawSocial = String(p.category || '').trim().toLowerCase() === 'social media'
+    ? sanitizeSocialMediaDetails(rawSocialDetails)
+    : undefined;
+  const categorySpecs = String(p.category || '').trim().toLowerCase() !== 'social media'
+    ? sanitizeCategorySpecs(String(p.category || 'Other'), rawCategorySpecs)
+    : undefined;
+  const socialScreenshotPaths = rawSocial?.screenshots || [];
+  const paths = [...((p.images as string[]) || []), ...((p.videos as string[]) || []), ...socialScreenshotPaths];
   const urls = paths.length ? await storage.url(paths) : [];
   const byPath = new Map(urls.map(x => [x.path, x.url]));
   const standardPrice = Number(p.price || 0);
@@ -1011,10 +1122,32 @@ const publicProduct = async (
   const discountActive = price < standardPrice;
   const reviewCount = stats ? stats.count : Number(p.reviewCount || 0);
   const averageRating = stats && stats.count > 0 ? Math.round((stats.sum / stats.count) * 10) / 10 : Number(p.averageRating || 0);
-  return { ...p, standardPrice, price, discountActive,
+  const digitalAssetsMeta = sanitizeDigitalAssetsForPublic(rawDigitalAssets);
+  const digitalProductType = resolveDigitalProductType({
+    category: String(p.category || ''),
+    digitalProductType: String(p.digitalProductType || ''),
+    digitalAssets: digitalAssetsMeta,
+  });
+  const isDigital = digitalProductType !== 'physical' || digitalAssetsMeta.length > 0;
+  const digitalDeliveryNote = String(p.digitalDeliveryNote || '').trim();
+  const socialMediaDetails: SocialMediaListingDetails | undefined = rawSocial
+    ? {
+        ...rawSocial,
+        screenshotPaths: socialScreenshotPaths,
+        screenshots: socialScreenshotPaths.map((x) => (x.startsWith('http://') || x.startsWith('https://') ? x : byPath.get(x) || '')).filter(Boolean),
+      }
+    : undefined;
+  return { ...rest, standardPrice, price, discountActive,
     discountPercent: discountActive ? Math.round((standardPrice - price) / standardPrice * 100) : 0,
     averageRating,
     reviewCount,
+    isDigital,
+    digitalProductType,
+    digitalDeliveryNote,
+    digitalAssetsMeta,
+    ...(categorySpecs && Object.keys(categorySpecs).length ? { categorySpecs } : {}),
+    ...(socialMediaDetails ? { socialMediaDetails } : {}),
+    ...(options?.includeDigitalAssets ? { digitalAssets: sanitizeDigitalAssetsInput(rawDigitalAssets) } : {}),
     vendorVerified: Boolean(vendorBadge?.isVerified),
     vendorVerificationTier: vendorBadge?.tier || '',
     vendorBadgeScope: vendorBadge?.badgeScope || 'none',
@@ -1170,7 +1303,19 @@ async function marketSettings() {
     await db.tx.update('settings', [{ id: 'marketplace', record: { commissionPercent: 8, commissionMigratedTo8: true } }], { patch: true });
     commissionPercent = 8;
   }
-  return { customerTransferFee: Number(row?.customerTransferFee ?? 100), withdrawalFee: Number(row?.withdrawalFee ?? 100), walletFundingFee: 100, commissionPercent, cashbackPercent: Number(row?.cashbackPercent ?? 1) };
+  return {
+    customerTransferFee: Number(row?.customerTransferFee ?? 100),
+    withdrawalFee: VENDOR_NGN_WITHDRAWAL_FEE,
+    customerWithdrawalFee: CUSTOMER_NGN_WITHDRAWAL_FEE,
+    vendorCryptoWithdrawalFeeUsdt: VENDOR_CRYPTO_WITHDRAWAL_FEE_USDT,
+    customerCryptoWithdrawalFeeUsdt: CUSTOMER_CRYPTO_WITHDRAWAL_FEE_USDT,
+    cryptoMaxWithdrawalUsdt: CRYPTO_WITHDRAWAL_MAX_USDT,
+    customerNairaMaxWithdrawal: CUSTOMER_NGN_WITHDRAWAL_MAX,
+    walletFundingFee: 100,
+    walletFundingCryptoFeeUsdt: CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT,
+    commissionPercent,
+    cashbackPercent: Number(row?.cashbackPercent ?? 1),
+  };
 }
 
 let inflightGoogleRateRefresh: Promise<CryptoSettings> | null = null;
@@ -1308,7 +1453,7 @@ async function profileResponse(profile: Record<string, unknown> | null, user: { 
   };
 }
 
-async function notifyPaymentCompleted(order: OrderRecord, options?: { trigger?: string }) {
+async function notifyPaymentCompleted(order: OrderRecord, options?: { trigger?: string; originUrl?: string }) {
   const trigger = options?.trigger || 'payment_completed';
   const orderNumber = String(order.orderNumber || '');
   const customerEmail = await resolveOrderCustomerEmail(order);
@@ -1378,7 +1523,18 @@ async function notifyPaymentCompleted(order: OrderRecord, options?: { trigger?: 
     </tr>`;
   }).join('');
 
-  const customerHtml = emailShell(
+    const productsMap = await loadProductsMapForOrders([order]);
+    const digitalBundle = buildOrderDigitalDeliveryBundle(
+      { ...order, paymentStatus: 'completed' },
+      productsMap,
+      options?.originUrl || resolveCallbackOrigin()
+    );
+    const digitalSectionHtml = buildDigitalEmailSectionHtml(
+      order,
+      digitalBundle.digitalDownloads
+    );
+
+    const customerHtml = emailShell(
     'YAKAJI DIGITAL HUB · PAYMENT RECEIPT',
     `Payment confirmed for order ${orderNumber}`,
     `${paidDateText} · ${paymentMethod}`,
@@ -1392,6 +1548,7 @@ async function notifyPaymentCompleted(order: OrderRecord, options?: { trigger?: 
         <tr><td style="padding:3px 0;color:#64748b;">Reference</td><td align="right">${htmlSafe(paymentReference)}</td></tr>
       </table>
     </div>
+    ${digitalSectionHtml}
     <h3 style="margin:18px 0 8px;font-size:15px;">Items you purchased</h3>
     <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;font-size:13px;">
       <thead>
@@ -4092,22 +4249,81 @@ export const handler = router({
       .sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt)));
     const topups = (await listAll<Record<string, unknown>>('wallet_topups')).filter(row => row.userId === user!.userId)
       .sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt)));
-    return json({ balance: Number(account.balance || 0), topupFee: 100, isVendor: vendor?.status === 'approved', transactions, topups });
+    return json({
+      balance: Number(account.balance || 0),
+      topupFee: 100,
+      topupFeeCryptoUsdt: CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT,
+      customerWithdrawalFee: CUSTOMER_NGN_WITHDRAWAL_FEE,
+      customerCryptoWithdrawalFeeUsdt: CUSTOMER_CRYPTO_WITHDRAWAL_FEE_USDT,
+      customerNairaMaxWithdrawal: CUSTOMER_NGN_WITHDRAWAL_MAX,
+      cryptoMaxWithdrawalUsdt: CRYPTO_WITHDRAWAL_MAX_USDT,
+      isVendor: vendor?.status === 'approved',
+      transactions,
+      topups,
+    });
   }],
   'POST /api/wallet/topups': [requireAuth(), async ({ user, body }) => {
-    const b = body as { amount?: number; paymentMethod?: string; email?: string };
+    const b = body as { amount?: number; paymentMethod?: string; email?: string; cryptoWalletId?: string; cryptoTxHash?: string };
     const amount = Math.floor(Number(b.amount));
     const paymentMethod = String(b.paymentMethod || 'Paystack');
     if (!Number.isSafeInteger(amount) || amount < 100 || amount > 5000000) return fail('Enter a wallet top-up amount from ₦100 to ₦5,000,000.');
-    if (!['Paystack', 'Bank transfer'].includes(paymentMethod)) return fail('Choose Paystack or manual bank transfer.');
+    if (!['Paystack', 'Bank transfer', 'Crypto'].includes(paymentMethod)) return fail('Choose Paystack, manual bank transfer, or Cryptocurrency.');
     const [profile] = await db.get<Record<string, unknown>>('profiles', [user!.userId]);
     const customerEmail = String(b.email || user!.email || profile?.email || '').trim();
     if (paymentMethod === 'Paystack' && !customerEmail) {
-      return fail('Add an email address to your customer profile before using Paystack. Manual bank transfer does not require an email.');
+      return fail('Add an email address to your customer profile before using Paystack. Manual bank transfer and crypto do not require an email.');
     }
     const vendor = await getVendor(user!.userId);
-    const fee = 100;
     const id = safeId();
+    const now = new Date().toISOString();
+    let fee = 100;
+    let total = amount + fee;
+    let cryptoInstructions: Record<string, unknown> | null = null;
+    const cryptoFields: Record<string, unknown> = {};
+
+    if (paymentMethod === 'Crypto') {
+      const cryptoSettings = await getCryptoSettings();
+      const selection = validateCheckoutCryptoSelection(cryptoSettings, b.cryptoWalletId, b.cryptoTxHash);
+      if (!selection.ok) return fail(selection.error);
+      const breakdown = calculateCryptoWalletTopupBreakdown({
+        ngnAmount: amount,
+        usdtNgnRate: cryptoSettings.usdtNgnRate,
+        feeUsdt: CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT,
+      });
+      fee = breakdown.feeNgn;
+      total = breakdown.totalNgn;
+      cryptoFields.feeUsdt = breakdown.feeUsdt;
+      cryptoFields.depositUsdt = breakdown.depositUsdt;
+      cryptoFields.totalUsdt = breakdown.totalUsdt;
+      cryptoFields.usdtNgnRate = breakdown.usdtNgnRate;
+      cryptoFields.cryptoWalletId = selection.wallet.id;
+      cryptoFields.cryptoCoin = selection.wallet.coin;
+      cryptoFields.cryptoSymbol = selection.wallet.symbol;
+      cryptoFields.cryptoNetwork = selection.wallet.network;
+      cryptoFields.cryptoAddress = selection.wallet.address;
+      if (selection.txHash) {
+        cryptoFields.cryptoTxHash = selection.txHash;
+        cryptoFields.cryptoTxSubmittedAt = now;
+      }
+      cryptoInstructions = {
+        topupId: id,
+        reference: id,
+        amount,
+        coin: selection.wallet.coin,
+        symbol: selection.wallet.symbol,
+        network: selection.wallet.network,
+        address: selection.wallet.address,
+        instructions: selection.wallet.instructions || '',
+        txHash: selection.txHash || '',
+        usdtNgnRate: breakdown.usdtNgnRate,
+        depositUsdt: breakdown.depositUsdt,
+        feeUsdt: breakdown.feeUsdt,
+        feeNgn: breakdown.feeNgn,
+        totalUsdt: breakdown.totalUsdt,
+        totalNgn: breakdown.totalNgn,
+      };
+    }
+
     const topup: Record<string, unknown> = {
       id,
       userId: user!.userId,
@@ -4116,10 +4332,11 @@ export const handler = router({
       role: vendor?.status === 'approved' ? 'vendor' : 'customer',
       amount,
       fee,
-      total: amount + fee,
+      total,
       paymentMethod,
+      ...cryptoFields,
       status: 'pending',
-      createdAt: new Date().toISOString()
+      createdAt: now
     };
     let authorizationUrl = '';
     if (paymentMethod === 'Paystack') {
@@ -4134,20 +4351,61 @@ export const handler = router({
     await notifyUser(
       user!.userId,
       'Wallet funding request created',
-      paymentMethod === 'Bank transfer'
-        ? `Manual bank funding request for ${money(amount)} (Total ${money(amount + fee)}) created. It will be credited once owner confirms receipt.`
-        : `Paystack wallet top-up for ${money(amount)} initiated. Complete checkout to credit your wallet.`,
+      paymentMethod === 'Crypto'
+        ? `Crypto wallet funding request for ${money(amount)} (${formatUsdt(Number(topup.totalUsdt || 0))}, includes 1.00 USDT fee) created. Send to the ${String(topup.cryptoSymbol || 'USDT')} (${String(topup.cryptoNetwork || '')}) wallet and submit your TX hash.`
+        : paymentMethod === 'Bank transfer'
+          ? `Manual bank funding request for ${money(amount)} (Total ${money(amount + fee)}) created. It will be credited once owner confirms receipt.`
+          : `Paystack wallet top-up for ${money(amount)} initiated. Complete checkout to credit your wallet.`,
       'wallet',
       '/?view=wallet'
     );
     await notifyAdmin(
       'New wallet funding request',
-      `${String(topup.userName)} requested ${money(amount)} wallet credit via ${paymentMethod} (Total ${money(amount + fee)}).`,
+      paymentMethod === 'Crypto'
+        ? `${String(topup.userName)} requested ${money(amount)} wallet credit via Crypto (${formatUsdt(Number(topup.totalUsdt || 0))} on ${String(topup.cryptoNetwork || '')}).`
+        : `${String(topup.userName)} requested ${money(amount)} wallet credit via ${paymentMethod} (Total ${money(amount + fee)}).`,
       'wallet',
       '/?view=admin&section=admin-topups',
       { section: 'admin-topups' }
     );
-    return json({ topupId: id, reference: id, amount, fee, total: amount + fee, authorizationUrl, paymentMethod, message: paymentMethod === 'Bank transfer' ? 'Transfer the exact total. Your wallet will be credited after owner confirmation.' : 'Continue to Paystack to fund your wallet.' }, 201);
+    return json({
+      topupId: id,
+      reference: id,
+      amount,
+      fee,
+      total,
+      authorizationUrl,
+      paymentMethod,
+      ...(cryptoInstructions ? { cryptoInstructions } : {}),
+      message:
+        paymentMethod === 'Crypto'
+          ? 'Send the exact USDT total (including the 1.00 USDT fee) and wait for admin confirmation.'
+          : paymentMethod === 'Bank transfer'
+            ? 'Transfer the exact total. Your wallet will be credited after owner confirmation.'
+            : 'Continue to Paystack to fund your wallet.',
+    }, 201);
+  }],
+  'PUT /api/wallet/topups/:id/crypto-tx': [requireAuth(), async ({ params, user, body }) => {
+    const [topup] = await db.get<Record<string, unknown>>('wallet_topups', [params.id], { consistent: true });
+    if (!topup || String(topup.userId || '') !== user!.userId) return fail('Wallet top-up request not found.', 404);
+    if (topup.paymentMethod !== 'Crypto') return fail('Only cryptocurrency wallet top-ups accept a transaction hash.');
+    if (topup.status !== 'pending') return fail('This wallet top-up request has already been reviewed.');
+    const checked = validateCryptoTxHash((body as { txHash?: unknown })?.txHash);
+    if (!checked.ok) return fail(checked.error);
+    const now = new Date().toISOString();
+    const [ok] = await db.tx.update('wallet_topups', [{
+      id: params.id,
+      record: { cryptoTxHash: checked.txHash, cryptoTxSubmittedAt: now, updatedAt: now },
+    }], { patch: true });
+    if (!ok) return fail('Could not save your transaction hash. Please try again.', 500);
+    await notifyAdmin(
+      'Crypto wallet top-up TX hash submitted',
+      `${String(topup.userName || user!.email || 'Customer')} attached TX hash ${checked.txHash} for ${money(Number(topup.amount || 0))} (${formatUsdt(Number(topup.totalUsdt || 0))}).`,
+      'wallet',
+      '/?view=admin&section=admin-topups',
+      { section: 'admin-topups' }
+    );
+    return json({ updated: true, cryptoTxHash: checked.txHash, message: 'Transaction hash submitted for admin verification.' });
   }],
   'POST /api/wallet/topups/paystack/verify': [requireAuth(), async ({ body, user }) => {
     const reference = String((body as { reference?: string }).reference || '').trim();
@@ -4236,8 +4494,14 @@ export const handler = router({
     const previous = await marketSettings();
     const settings = {
       customerTransferFee: Math.max(0, Number(b.customerTransferFee ?? 100)),
-      withdrawalFee: Math.max(0, Number(b.withdrawalFee ?? 100)),
+      withdrawalFee: VENDOR_NGN_WITHDRAWAL_FEE,
+      customerWithdrawalFee: CUSTOMER_NGN_WITHDRAWAL_FEE,
+      vendorCryptoWithdrawalFeeUsdt: VENDOR_CRYPTO_WITHDRAWAL_FEE_USDT,
+      customerCryptoWithdrawalFeeUsdt: CUSTOMER_CRYPTO_WITHDRAWAL_FEE_USDT,
+      cryptoMaxWithdrawalUsdt: CRYPTO_WITHDRAWAL_MAX_USDT,
+      customerNairaMaxWithdrawal: CUSTOMER_NGN_WITHDRAWAL_MAX,
       walletFundingFee: 100,
+      walletFundingCryptoFeeUsdt: CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT,
       commissionPercent: Math.min(100, Math.max(0, Number(b.commissionPercent ?? 8))),
       cashbackPercent: Math.min(100, Math.max(0, Number(b.cashbackPercent ?? 1)))
     };
@@ -4430,12 +4694,233 @@ export const handler = router({
   }],
   'GET /api/customer/orders': [requireAuth(), async ({ user }) => {
     const email = String(user!.email || '').trim().toLowerCase();
-    const orders = (await listAll<OrderRecord>('orders')).filter(order =>
+    const matched = (await listAll<OrderRecord>('orders')).filter(order =>
       String((order as Record<string, unknown>).customerUserId || '') === user!.userId ||
       (email && String(order.email || '').trim().toLowerCase() === email)
-    ).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
-      .map(order => { const { commissionPercent, ...customerOrder } = order; return customerOrder; });
+    ).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    const productsMap = await loadProductsMapForOrders(matched);
+    const orders = matched.map(order => {
+      const { commissionPercent, ...customerOrder } = order;
+      const digital = buildOrderDigitalDeliveryBundle(order, productsMap);
+      return {
+        ...customerOrder,
+        ...(digital.digitalDownloads.length ? {
+          digitalDownloads: digital.digitalDownloads,
+          digitalAccessToken: digital.digitalAccessToken,
+        } : {}),
+      };
+    });
     return json({ orders, count: orders.length });
+  }],
+  'POST /api/digital-assets/upload': [requireAuth(), async ({ user, body }) => {
+    const vendor = await requireApprovedVendor({ user });
+    const adminCtx = await resolveAdminContext(user);
+    const isProductAdmin = Boolean(
+      adminCtx?.isAdmin &&
+      (adminCtx.isPrimaryOwner ||
+        hasPermission(adminCtx, 'products', 'create') ||
+        hasPermission(adminCtx, 'products', 'edit') ||
+        hasPermission(adminCtx, 'products', 'manage'))
+    );
+    if (!vendor && !isProductAdmin) {
+      return fail('Only approved vendors and authorized product administrators can attach digital course or eBook files.', 403);
+    }
+    const b = (body && typeof body === 'object' ? body : {}) as {
+      fileName?: string;
+      contentType?: string;
+      base64?: string;
+      title?: string;
+      durationOrPages?: string;
+      sizeBytes?: number;
+    };
+    const rawBase64 = String(b.base64 || '').replace(/^data:[^;]+;base64,/, '').trim();
+    if (!rawBase64) return fail('Select a valid file to upload.');
+    const bufferSize = Buffer.from(rawBase64, 'base64').byteLength;
+    const fileName = sanitizeDownloadFilename(String(b.fileName || 'digital-file'));
+    const classified = classifyDigitalAsset(fileName, String(b.contentType || ''), bufferSize || Number(b.sizeBytes || 0));
+    if (!classified.allowed) {
+      return fail(classified.reason || 'This digital file format or size is not supported.', 400);
+    }
+    const assetId = safeId();
+    const safeDiskName = fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const storagePath = `digital-assets/${user!.userId}/${assetId}-${safeDiskName}`;
+    const [ok] = await storage.write([{
+      path: storagePath,
+      content: rawBase64,
+      contentType: classified.normalizedMime,
+    }]);
+    if (!ok) return fail('Could not store your digital file. Please try again.', 500);
+    const title = String(b.title || fileName.replace(/\.[^.]+$/, '')).trim().slice(0, 140) || fileName;
+    const durationOrPages = String(b.durationOrPages || '').trim().slice(0, 60);
+    return json({
+      asset: {
+        id: assetId,
+        title,
+        fileName,
+        contentType: classified.normalizedMime,
+        kind: classified.kind,
+        sizeBytes: bufferSize,
+        storagePath,
+        ...(durationOrPages ? { durationOrPages } : {}),
+        uploadedAt: new Date().toISOString(),
+      },
+    }, 201);
+  }],
+  'GET /api/vendor/digital-assets/:productId/:assetId': [requireAuth(), async ({ user, params, query }) => {
+    const [product] = await db.get<Record<string, unknown>>('products', [params.productId]);
+    if (!product) return fail('Product not found.', 404);
+    const adminCtx = await resolveAdminContext(user);
+    const isAdminEditor = Boolean(
+      adminCtx?.isAdmin &&
+      (adminCtx.isPrimaryOwner ||
+        hasPermission(adminCtx, 'products', 'view') ||
+        hasPermission(adminCtx, 'products', 'edit') ||
+        hasPermission(adminCtx, 'products', 'manage'))
+    );
+    if (String(product.vendorId || '') !== user!.userId && !isAdminEditor) {
+      return fail('Only the seller or authorized administrator can preview this file.', 403);
+    }
+    const assets = sanitizeDigitalAssetsInput(product.digitalAssets);
+    const asset = assets.find(a => a.id === params.assetId);
+    if (!asset) return fail('Digital file not found.', 404);
+    const media = await getStoredMedia(asset.storagePath);
+    if (!media) return fail('Digital file data could not be found in storage.', 404);
+    const wantsInline = query.preview === '1' && canPreviewDigitalAssetInline(asset.kind, asset.fileName, asset.contentType);
+    const safeName = sanitizeDownloadFilename(asset.fileName);
+    return {
+      statusCode: 200,
+      headers: {
+        'Content-Type': asset.contentType || media.contentType || 'application/octet-stream',
+        'Content-Disposition': `${wantsInline ? 'inline' : 'attachment'}; filename="${safeName}"`,
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'private, no-store',
+      },
+      body: media.buffer,
+    };
+  }],
+  'GET /api/digital-downloads/:orderId/:productId/:assetId': [async ({ user, params, query }) => {
+    const [order] = await db.get<OrderRecord>('orders', [params.orderId]);
+    if (!order) return fail('Order not found.', 404);
+    if (String(order.paymentStatus || '').toLowerCase() !== 'completed' || order.status === 'Refunded' || (order as Record<string, unknown>).refundedAt) {
+      return fail('Digital downloads unlock only after payment is confirmed.', 403);
+    }
+    const tokenPayload = query.token ? verifyDigitalDownloadToken(String(query.token)) : null;
+    const tokenValid = Boolean(
+      tokenPayload &&
+      tokenPayload.orderId === order.id &&
+      (tokenPayload.scope === 'order' ||
+        (tokenPayload.scope === 'asset' && tokenPayload.productId === params.productId && tokenPayload.assetId === params.assetId))
+    );
+    const userEmail = String(user?.email || '').trim().toLowerCase();
+    const ownsOrder = Boolean(
+      user?.userId && (
+        String((order as Record<string, unknown>).customerUserId || '') === user.userId ||
+        (userEmail && String(order.email || '').trim().toLowerCase() === userEmail)
+      )
+    );
+    const adminCtx = user ? await resolveAdminContext(user) : null;
+    const isAdminViewer = Boolean(
+      adminCtx?.isAdmin &&
+      (adminCtx.isPrimaryOwner || hasPermission(adminCtx, 'orders', 'view') || hasPermission(adminCtx, 'products', 'view'))
+    );
+    const [product] = await db.get<Record<string, unknown>>('products', [params.productId]);
+    if (!product) return fail('Digital product not found.', 404);
+    const isProductVendor = Boolean(user?.userId && String(product.vendorId || '') === user.userId);
+    if (!tokenValid && !ownsOrder && !isProductVendor && !isAdminViewer) {
+      return fail('Please sign in with the purchasing account or use a verified receipt download link.', 403);
+    }
+    const orderedProduct = (Array.isArray(order.items) ? order.items : []).some(
+      item => String(item.productId || '') === params.productId
+    );
+    if (!orderedProduct) return fail('This product was not included in the specified order.', 404);
+    const assets = sanitizeDigitalAssetsInput(product.digitalAssets);
+    const asset = assets.find(a => a.id === params.assetId);
+    if (!asset) return fail('Requested digital deliverable not found.', 404);
+    const media = await getStoredMedia(asset.storagePath);
+    if (!media) return fail('Digital file storage object is unavailable.', 404);
+    const wantsInline = query.preview === '1' && canPreviewDigitalAssetInline(asset.kind, asset.fileName, asset.contentType);
+    const safeName = sanitizeDownloadFilename(asset.fileName);
+    return {
+      statusCode: 200,
+      headers: {
+        'Content-Type': asset.contentType || media.contentType || 'application/octet-stream',
+        'Content-Disposition': `${wantsInline ? 'inline' : 'attachment'}; filename="${safeName}"`,
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'private, no-store',
+      },
+      body: media.buffer,
+    };
+  }],
+  'POST /api/customer/orders/:id/send-digital-copy': [async ({ user, params, body, req }) => {
+    const [order] = await db.get<OrderRecord>('orders', [params.id]);
+    if (!order) return fail('Order not found.', 404);
+    if (String(order.paymentStatus || '').toLowerCase() !== 'completed' || order.status === 'Refunded' || (order as Record<string, unknown>).refundedAt) {
+      return fail('Digital delivery copies can only be emailed after payment is confirmed.', 403);
+    }
+    const b = (body && typeof body === 'object' ? body : {}) as {
+      recipientEmail?: string;
+      token?: string;
+    };
+    const tokenPayload = b.token ? verifyDigitalDownloadToken(String(b.token)) : null;
+    const tokenValid = Boolean(tokenPayload && tokenPayload.scope === 'order' && tokenPayload.orderId === order.id);
+    const userEmail = String(user?.email || '').trim().toLowerCase();
+    const ownsOrder = Boolean(
+      user?.userId && (
+        String((order as Record<string, unknown>).customerUserId || '') === user.userId ||
+        (userEmail && String(order.email || '').trim().toLowerCase() === userEmail)
+      )
+    );
+    const adminCtx = user ? await resolveAdminContext(user) : null;
+    const isOrderAdmin = Boolean(
+      adminCtx?.isAdmin &&
+      (adminCtx.isPrimaryOwner || hasPermission(adminCtx, 'orders', 'manage') || hasPermission(adminCtx, 'orders', 'edit'))
+    );
+    if (!ownsOrder && !tokenValid && !isOrderAdmin) {
+      return fail('Sign in with the customer account or complete checkout in this session before sending an email copy.', 403);
+    }
+    const recipientEmail = String(b.recipientEmail || order.email || user?.email || '').trim().toLowerCase();
+    if (!isValidRecipientEmail(recipientEmail)) {
+      return fail('Enter a valid destination email address.');
+    }
+    const productsMap = await loadProductsMapForOrders([order]);
+    const originUrl = resolveCallbackOrigin(req);
+    const digitalBundle = buildOrderDigitalDeliveryBundle(order, productsMap, originUrl);
+    if (!digitalBundle.digitalDownloads.length) {
+      return fail('This order does not contain any attached digital files.', 400);
+    }
+    const digitalSectionHtml = buildDigitalEmailSectionHtml(order, digitalBundle.digitalDownloads, {
+      heading: 'Your Requested Digital Files Copy',
+      intro: `Here is your requested download copy for order ${String(order.orderNumber || '')}. Save or stream your files anytime using the buttons below.`,
+    });
+    const copyHtml = emailShell(
+      'YAKAJI DIGITAL HUB · DIGITAL FILES COPY',
+      `Your digital downloads for order ${String(order.orderNumber || '')}`,
+      `Customer: ${String(order.customerName || 'Customer')}`,
+      `<p style="margin-top:0;">Hello <b>${htmlSafe(order.customerName || 'Customer')}</b>,</p>
+      <p>As requested, we have sent an extra copy of the digital deliverables for order <b>${htmlSafe(order.orderNumber || '')}</b> to <b>${htmlSafe(recipientEmail)}</b>.</p>
+      ${digitalSectionHtml}
+      <p style="font-size:12px;color:#64748b;">Need help? Visit your Orders &amp; Digital Library on Yakaji Digital Hub anytime.</p>`
+    );
+    const result = await sendEmail(
+      recipientEmail,
+      `Your digital downloads — Order ${String(order.orderNumber || '')} (Yakaji Digital Hub)`,
+      copyHtml,
+      {
+        role: 'customer',
+        orderId: order.id,
+        orderNumber: String(order.orderNumber || ''),
+        recipientName: String(order.customerName || ''),
+        trigger: 'digital_delivery_copy',
+      }
+    );
+    return json({
+      sent: result.sent,
+      status: result.status,
+      recipient: recipientEmail,
+      message: result.sent
+        ? `Digital download links sent to ${recipientEmail}.`
+        : 'Email delivery is temporarily unavailable right now — your direct downloads above stay active.',
+    });
   }],
   'PUT /api/customer/orders/:id/cancel': [requireAuth(), async ({ user, params }) => {
     const [order] = await db.get<OrderRecord>('orders', [params.id]);
@@ -4849,7 +5334,7 @@ export const handler = router({
     return json({ sent: true, id, createdAt, status: conversation.status === 'closed' ? 'active' : conversation.status, mode: 'human' });
   }],
 
-  'POST /api/orders': [async ({ body, user }) => {
+  'POST /api/orders': [async ({ body, user, req }) => {
     const b = body as { customerName?: string; phone?: string; email?: string; address?: string; paymentMethod?: string; couponCode?: string; referralCode?: string; cryptoWalletId?: string; cryptoTxHash?: string; items?: Array<{ productId: string; quantity: number; option?: string }> };
     const paymentMethod = String(b.paymentMethod || 'Paystack');
     let customerEmail = String(b.email || '').trim();
@@ -4972,8 +5457,10 @@ export const handler = router({
     );
     for (const vendorId of [...new Set(lineItems.map(item => item.vendorId).filter(Boolean))]) await notifyUser(vendorId, 'New customer order', 'A customer ordered items from your shop in order ' + orderNumber + '.', 'vendor', '/?view=vendor&tab=orders', { orderId, tab: 'orders' });
     let paymentEmailResult: Awaited<ReturnType<typeof notifyPaymentCompleted>> | null = null;
+    let digitalDelivery = { digitalDownloads: [] as ReturnType<typeof buildOrderDigitalDeliveryBundle>['digitalDownloads'], digitalAccessToken: '' };
     if (paymentMethod === 'Wallet') {
-      paymentEmailResult = await notifyPaymentCompleted(order, { trigger: 'wallet_checkout' });
+      digitalDelivery = buildOrderDigitalDeliveryBundle(order, byId as Map<string, Record<string, unknown>>);
+      paymentEmailResult = await notifyPaymentCompleted(order, { trigger: 'wallet_checkout', originUrl: resolveCallbackOrigin(req) });
       if (paymentEmailResult.sent) await db.tx.update('orders', [{ id: orderId, record: { paymentNotificationSentAt: new Date().toISOString() } }], { patch: true });
     } else {
       await notifyNewOrder(order);
@@ -4987,6 +5474,10 @@ export const handler = router({
       authorizationUrl,
       paymentMethod,
       emailDelivery: paymentEmailResult,
+      ...(digitalDelivery.digitalDownloads.length ? {
+        digitalDownloads: digitalDelivery.digitalDownloads,
+        digitalAccessToken: digitalDelivery.digitalAccessToken,
+      } : {}),
       bankTransfer: paymentMethod === 'Bank transfer' ? { accountName: 'Yakaji Digital Hub', accountNumber: '3005758913', bankName: 'Moniepoint MFB' } : null,
       cryptoPayment: selectedCryptoWallet && cryptoBreakdown ? {
         walletId: selectedCryptoWallet.id,
@@ -5011,7 +5502,7 @@ export const handler = router({
     }, 201);
   }],
 
-  'POST /api/orders/wallet': [requireAuth(), async ({ body, user }) => {
+  'POST /api/orders/wallet': [requireAuth(), async ({ body, user, req }) => {
     const b = body as { customerName?: string; phone?: string; email?: string; address?: string; couponCode?: string; referralCode?: string; items?: Array<{ productId: string; quantity: number; option?: string }> };
     if (!b.customerName?.trim() || !b.phone?.trim() || !Array.isArray(b.items) || !b.items.length) return fail('Please enter your name, phone number and at least one product.');
     if (b.items.length > 30) return fail('Your cart has too many different products.');
@@ -5073,18 +5564,47 @@ export const handler = router({
     await notifyUser(user!.userId, 'Payment confirmed', `Your wallet payment for order ${orderNumber} (${money(total)}) has been confirmed.`, 'order', '/?view=orders&orderId=' + encodeURIComponent(orderId), { orderId });
     await notifyAdmin('New paid wallet order ' + orderNumber, `${b.customerName.trim()} paid ${money(total)} via Wallet for order ${orderNumber}.`, 'order', '/?view=admin&section=admin-orders&orderId=' + encodeURIComponent(orderId), { orderId, section: 'admin-orders' });
     for (const vendorId of [...new Set(lineItems.map(item => item.vendorId).filter(Boolean))]) await notifyUser(vendorId, 'New paid order', 'A customer paid for items from your shop in order ' + orderNumber + '.', 'vendor', '/?view=vendor&tab=orders', { orderId, tab: 'orders' });
-    const notification = await notifyPaymentCompleted(order, { trigger: 'wallet_checkout' });
+    const digitalDelivery = buildOrderDigitalDeliveryBundle(order, byId as Map<string, Record<string, unknown>>);
+    const notification = await notifyPaymentCompleted(order, { trigger: 'wallet_checkout', originUrl: resolveCallbackOrigin(req) });
     if (notification.sent) await db.tx.update('orders', [{ id: orderId, record: { paymentNotificationSentAt: new Date().toISOString() } }], { patch: true });
-    return json({ orderId, orderNumber, total, couponDiscount, paymentMethod: 'Wallet', paymentStatus: 'completed', emailDelivery: notification, message: 'Your wallet was charged successfully for this order.' }, 201);
+    return json({
+      orderId,
+      orderNumber,
+      email: customerEmail,
+      total,
+      couponDiscount,
+      paymentMethod: 'Wallet',
+      paymentStatus: 'completed',
+      emailDelivery: notification,
+      ...(digitalDelivery.digitalDownloads.length ? {
+        digitalDownloads: digitalDelivery.digitalDownloads,
+        digitalAccessToken: digitalDelivery.digitalAccessToken,
+      } : {}),
+      message: 'Your wallet was charged successfully for this order.'
+    }, 201);
   }],
-  'POST /api/payments/paystack/verify': [async ({ body }) => {
+  'POST /api/payments/paystack/verify': [async ({ body, req }) => {
     const b = body as { reference?: string };
     const reference = String(b.reference || '').trim();
     if (!reference) return fail('Missing Paystack transaction reference.');
     const orders = await listAll<OrderRecord>('orders');
     const order = orders.find(item => String((item as Record<string, unknown>).paystackReference || item.orderNumber) === reference);
     if (!order) return fail('We could not find the order for this Paystack reference.', 404);
-    if (order.paymentStatus === 'completed') return json({ verified: true, message: 'Your payment is already confirmed.' });
+    if (order.paymentStatus === 'completed') {
+      const productsMap = await loadProductsMapForOrders([order]);
+      const digitalDelivery = buildOrderDigitalDeliveryBundle(order, productsMap);
+      return json({
+        verified: true,
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        email: order.email,
+        ...(digitalDelivery.digitalDownloads.length ? {
+          digitalDownloads: digitalDelivery.digitalDownloads,
+          digitalAccessToken: digitalDelivery.digitalAccessToken,
+        } : {}),
+        message: 'Your payment is already confirmed.'
+      });
+    }
     const names = await secrets.listSecretNames();
     if (!names.includes('PAYSTACK_SECRET_KEY')) return fail('Paystack verification is not configured. Please contact Yakaji Digital Hub.');
     const key = await secrets.readSecret('PAYSTACK_SECRET_KEY');
@@ -5096,8 +5616,11 @@ export const handler = router({
     const paymentGatewayFee = Math.max(0, Number(result.data?.fees || 0) / 100);
     const paymentCompletedAt = new Date().toISOString();
     await db.tx.update('orders', [{ id: order.id, record: { paymentStatus: 'completed', paymentGatewayFee, paymentGatewayFeeSource: 'Paystack verified transaction', paymentCompletedAt } }], { patch: true });
-    const notification = await notifyPaymentCompleted({ ...order, paymentStatus: 'completed', paymentGatewayFee, paymentCompletedAt } as OrderRecord, { trigger: 'paystack_verify' });
-    if (order.status === 'Completed') await recordAffiliateCommissions({ ...order, paymentStatus: 'completed' } as OrderRecord);
+    const paidOrder = { ...order, paymentStatus: 'completed', paymentGatewayFee, paymentCompletedAt } as OrderRecord;
+    const productsMap = await loadProductsMapForOrders([paidOrder]);
+    const digitalDelivery = buildOrderDigitalDeliveryBundle(paidOrder, productsMap);
+    const notification = await notifyPaymentCompleted(paidOrder, { trigger: 'paystack_verify', originUrl: resolveCallbackOrigin(req) });
+    if (order.status === 'Completed') await recordAffiliateCommissions(paidOrder);
     if (notification.sent) await db.tx.update('orders', [{ id: order.id, record: { paymentNotificationSentAt: new Date().toISOString() } }], { patch: true });
     if (order.customerUserId && !(order as Record<string, unknown>).paymentInAppNotificationSentAt) {
       await notifyUser(String(order.customerUserId), 'Payment confirmed', 'Payment for order ' + String(order.orderNumber) + ' is now Successfully Paid.', 'order', '/?view=orders&orderId=' + encodeURIComponent(order.id), { orderId: order.id });
@@ -5107,7 +5630,19 @@ export const handler = router({
     for (const vendorId of paystackVendorIds) {
       await notifyUser(vendorId, 'Order payment confirmed', `Customer payment for order ${String(order.orderNumber)} was verified.`, 'vendor', '/?view=vendor&tab=orders', { orderId: order.id, tab: 'orders' });
     }
-    return json({ verified: true, notificationsSent: notification.sent, emailDelivery: notification, message: 'Paystack payment verified. Your order is confirmed.' });
+    return json({
+      verified: true,
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      email: order.email,
+      notificationsSent: notification.sent,
+      emailDelivery: notification,
+      ...(digitalDelivery.digitalDownloads.length ? {
+        digitalDownloads: digitalDelivery.digitalDownloads,
+        digitalAccessToken: digitalDelivery.digitalAccessToken,
+      } : {}),
+      message: 'Paystack payment verified. Your order is confirmed.'
+    });
   }],
 
   'GET /api/affiliate/products': [requireAuth(), async ({ user }) => {
@@ -5191,24 +5726,67 @@ export const handler = router({
     const paymentMethod = String(b.paymentMethod || '');
     const fee = 2000;
     if (fullName.length < 2 || fullName.length > 100 || phone.length < 7 || phone.length > 25 || whatsapp.length > 25 || !address || !city || !state || !promotionMethod) return fail('Complete your full name, phone, address, city, state and promotion method.');
-    if (!['Wallet','Paystack','Bank transfer'].includes(paymentMethod)) return fail('Choose Wallet, Paystack or manual bank transfer.');
+    if (!['Wallet', 'Paystack', 'Bank transfer', 'Crypto'].includes(paymentMethod)) return fail('Choose Wallet, Paystack, manual bank transfer, or Cryptocurrency.');
     const [existing] = await db.get<Record<string, unknown>>('affiliates', [user!.userId], { consistent: true });
     if (existing && ['approved','active'].includes(String(existing.status)) && existing.registrationPaymentStatus === 'paid') return fail('Your affiliate account is already active.', 409);
     if (existing && existing.registrationPaymentStatus === 'paid') return fail('Your paid application is already awaiting owner approval.', 409);
     const now = new Date().toISOString();
     const reference = 'AFF-' + user!.userId.slice(0,8) + '-' + Date.now();
+    const cryptoFields: Record<string, unknown> = {};
+    let cryptoPayment: Record<string, unknown> | null = null;
+
+    if (paymentMethod === 'Crypto') {
+      const cryptoSettings = await getCryptoSettings();
+      const selection = validateCheckoutCryptoSelection(cryptoSettings, b.cryptoWalletId, b.cryptoTxHash);
+      if (!selection.ok) return fail(selection.error);
+      const breakdown = calculateCryptoCheckoutBreakdown({
+        ngnSubtotal: fee,
+        couponDiscount: 0,
+        usdtNgnRate: cryptoSettings.usdtNgnRate,
+        transferFeeUsdt: cryptoSettings.transferFeeUsdt,
+      });
+      cryptoFields.cryptoWalletId = selection.wallet.id;
+      cryptoFields.cryptoCoin = selection.wallet.coin;
+      cryptoFields.cryptoSymbol = selection.wallet.symbol;
+      cryptoFields.cryptoNetwork = selection.wallet.network;
+      cryptoFields.cryptoAddress = selection.wallet.address;
+      cryptoFields.cryptoUsdtRate = breakdown.usdtNgnRate;
+      cryptoFields.cryptoSubtotalUsdt = breakdown.itemsUsdt;
+      cryptoFields.cryptoTransferFeeUsdt = breakdown.transferFeeUsdt;
+      cryptoFields.cryptoTotalUsdt = breakdown.totalUsdt;
+      if (selection.txHash) {
+        cryptoFields.cryptoTxHash = selection.txHash;
+        cryptoFields.cryptoTxSubmittedAt = now;
+      }
+      cryptoPayment = {
+        reference,
+        ngnFee: fee,
+        coin: selection.wallet.coin,
+        symbol: selection.wallet.symbol,
+        network: selection.wallet.network,
+        address: selection.wallet.address,
+        instructions: selection.wallet.instructions || '',
+        txHash: selection.txHash || '',
+        usdtNgnRate: breakdown.usdtNgnRate,
+        subtotalUsdt: breakdown.itemsUsdt,
+        transferFeeUsdt: breakdown.transferFeeUsdt,
+        totalUsdt: breakdown.totalUsdt,
+      };
+    }
+
     const record: Record<string, unknown> = {
       ...(existing || {}), id: user!.userId, userId: user!.userId, fullName, name: fullName,
       email: user!.email || '', phone, whatsapp, address, city, state, socialHandle,
       promotionMethod, registrationFee: fee, registrationPaymentMethod: paymentMethod,
-      registrationPaymentStatus: paymentMethod === 'Bank transfer' ? 'pending_confirmation' : 'pending',
+      registrationPaymentStatus: ['Bank transfer', 'Crypto'].includes(paymentMethod) ? 'pending_confirmation' : 'pending',
       paymentReference: reference, status: 'pending', updatedAt: now, createdAt: existing?.createdAt || now,
+      ...cryptoFields,
       referralCode: String(existing?.referralCode || ('YAK' + user!.userId.replace(/[^a-zA-Z0-9]/g,'').slice(0,10).toUpperCase()))
     };
     let authorizationUrl = '';
     if (paymentMethod === 'Paystack') {
       const names = await secrets.listSecretNames();
-      if (!names.includes('PAYSTACK_SECRET_KEY')) return fail('Paystack is not configured. Please choose Wallet or manual bank transfer.');
+      if (!names.includes('PAYSTACK_SECRET_KEY')) return fail('Paystack is not configured. Please choose Wallet, manual bank transfer, or Crypto.');
       const key = await secrets.readSecret('PAYSTACK_SECRET_KEY');
       const response = await fetch('https://api.paystack.co/transaction/initialize', {
         method: 'POST', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
@@ -5242,20 +5820,53 @@ export const handler = router({
     await notifyUser(
       user!.userId,
       'Affiliate application received',
-      paymentMethod === 'Bank transfer'
-        ? `Your affiliate application (${reference}) was submitted. Complete the ₦2,000 bank transfer for owner verification.`
-        : 'Your affiliate application has been submitted and is awaiting owner approval.',
+      paymentMethod === 'Crypto'
+        ? `Your affiliate application (${reference}) was submitted. Send ${formatUsdt(Number(record.cryptoTotalUsdt || 0))} to the ${String(record.cryptoSymbol || 'USDT')} (${String(record.cryptoNetwork || '')}) wallet for owner confirmation.`
+        : paymentMethod === 'Bank transfer'
+          ? `Your affiliate application (${reference}) was submitted. Complete the ₦2,000 bank transfer for owner verification.`
+          : 'Your affiliate application has been submitted and is awaiting owner approval.',
       'affiliate',
       '/?view=affiliate'
     );
     await notifyAdmin(
       'New affiliate application',
-      `${fullName} applied to join the Affiliate Program (${paymentMethod}).`,
+      `${fullName} applied to join the Affiliate Program (${paymentMethod}${paymentMethod === 'Crypto' ? ` · ${formatUsdt(Number(record.cryptoTotalUsdt || 0))}` : ''}).`,
       'affiliate',
       '/?view=admin&section=admin-affiliate-marketing',
       { section: 'admin-affiliate-marketing' }
     );
-    return json({ affiliate: confirmedAffiliate, authorizationUrl, bankTransfer: paymentMethod === 'Bank transfer' ? { bankName: 'Moniepoint MFB', accountName: 'Yakaji Digital Hub', accountNumber: '3005758913', amount: fee, reference } : null }, 201);
+    return json({
+      affiliate: confirmedAffiliate,
+      authorizationUrl,
+      bankTransfer: paymentMethod === 'Bank transfer' ? { bankName: 'Moniepoint MFB', accountName: 'Yakaji Digital Hub', accountNumber: '3005758913', amount: fee, reference } : null,
+      cryptoPayment,
+    }, 201);
+  }],
+  'PUT /api/affiliate/crypto-tx': [requireAuth(), async ({ user, body }) => {
+    const [affiliate] = await db.get<Record<string, unknown>>('affiliates', [user!.userId], { consistent: true });
+    if (!affiliate || affiliate.registrationPaymentMethod !== 'Crypto') {
+      return fail('No pending crypto affiliate registration was found.', 404);
+    }
+    if (affiliate.registrationPaymentStatus === 'paid') {
+      return fail('Your affiliate registration payment is already confirmed.');
+    }
+    const checked = validateCryptoTxHash((body as { txHash?: unknown })?.txHash);
+    if (!checked.ok) return fail(checked.error);
+    const now = new Date().toISOString();
+    const [ok] = await db.tx.update('affiliates', [{
+      id: user!.userId,
+      record: { cryptoTxHash: checked.txHash, cryptoTxSubmittedAt: now, updatedAt: now },
+    }], { patch: true });
+    if (!ok) return fail('Could not save your transaction hash. Please try again.', 500);
+    const [updated] = await db.get<Record<string, unknown>>('affiliates', [user!.userId], { consistent: true });
+    await notifyAdmin(
+      'Affiliate crypto TX hash submitted',
+      `${String(affiliate.fullName || user!.email || 'Applicant')} attached TX hash ${checked.txHash} for affiliate registration (${formatUsdt(Number(affiliate.cryptoTotalUsdt || 0))}).`,
+      'affiliate',
+      '/?view=admin&section=admin-affiliate-marketing',
+      { section: 'admin-affiliate-marketing' }
+    );
+    return json({ updated: true, affiliate: updated, message: 'Crypto transaction hash submitted for owner verification.' });
   }],
   'POST /api/affiliate/paystack/verify': [requireAuth(), async ({ user, body }) => {
     const reference = String((body as { reference?: string }).reference || '').trim();
@@ -5275,25 +5886,36 @@ export const handler = router({
   }],
   'POST /api/admin/affiliates/:id/confirm-transfer': [requireAdminPermission('affiliates', 'approve', { allowAlternative: [{ category: 'financial', action: 'approve' }] }), async ({ params, user, adminContext, req }) => {
     const [affiliate] = await db.get<Record<string, unknown>>('affiliates', [params.id], { consistent: true });
-    if (!affiliate || affiliate.registrationPaymentMethod !== 'Bank transfer') return fail('Manual affiliate transfer application not found.', 404);
+    if (!affiliate || !['Bank transfer', 'Crypto'].includes(String(affiliate.registrationPaymentMethod || ''))) {
+      return fail('Manual bank or crypto affiliate payment application not found.', 404);
+    }
     if (affiliate.registrationPaymentStatus === 'paid') return json({ confirmed: true, alreadyConfirmed: true });
-    if (affiliate.registrationPaymentStatus !== 'pending_confirmation') return fail('This affiliate payment is not awaiting transfer confirmation.');
+    if (affiliate.registrationPaymentStatus !== 'pending_confirmation') return fail('This affiliate payment is not awaiting confirmation.');
+    const isCrypto = affiliate.registrationPaymentMethod === 'Crypto';
     const [ok] = await db.tx.update('affiliates', [{ id: params.id, record: { registrationPaymentStatus: 'paid', paidAt: new Date().toISOString(), paymentConfirmedBy: user!.userId }, if: { registrationPaymentStatus: 'pending_confirmation' } }], { patch: true });
     if (ok) {
-      await notifyUser(params.id, 'Affiliate transfer confirmed', 'Your affiliate registration bank transfer has been confirmed. Your application is ready for final approval.', 'affiliate', '/?view=affiliate');
+      await notifyUser(
+        params.id,
+        isCrypto ? 'Affiliate crypto payment confirmed' : 'Affiliate transfer confirmed',
+        isCrypto
+          ? 'Your affiliate registration cryptocurrency payment has been verified. Your application is ready for final approval.'
+          : 'Your affiliate registration bank transfer has been confirmed. Your application is ready for final approval.',
+        'affiliate',
+        '/?view=affiliate'
+      );
       if (adminContext) {
         await recordAdminActivity({
           actor: adminContext,
-          actionPerformed: 'affiliate_transfer_confirmed',
+          actionPerformed: isCrypto ? 'affiliate_crypto_confirmed' : 'affiliate_transfer_confirmed',
           category: 'affiliates',
           targetType: 'affiliate',
           targetId: params.id,
-          summary: `Confirmed affiliate registration bank transfer for ${String(affiliate.fullName || affiliate.email || params.id)}.`,
+          summary: `Confirmed affiliate registration ${isCrypto ? 'crypto payment' : 'bank transfer'} for ${String(affiliate.fullName || affiliate.email || params.id)}.`,
           req,
         });
       }
     }
-    return ok ? json({ confirmed: true }) : fail('Could not confirm the affiliate transfer.', 409);
+    return ok ? json({ confirmed: true }) : fail('Could not confirm the affiliate payment.', 409);
   }],
   'GET /api/shops': [async ({ user }) => {
     const vendors = (await listAll<Record<string, unknown>>('vendors')).filter(v => v.status === 'approved');
@@ -5449,7 +6071,7 @@ export const handler = router({
         verifiedUntil: existing.verifiedUntil ? String(existing.verifiedUntil) : undefined,
       });
       if (!entitlements.allowCoverBanner) {
-        return fail('Custom shop cover banners unlock on Starter (₦3,000/month or ₦28,800/year) and above. Shop icon uploads are free on all plans.', 403);
+        return fail('Custom shop cover banners unlock on Starter (₦3,000/month or ₦32,400/year) and above. Shop icon uploads are free on all plans.', 403);
       }
     }
     if (!b.base64 || !String(b.contentType || '').startsWith('image/')) return fail('Choose a valid image file (PNG, JPG or WebP).');
@@ -5525,13 +6147,19 @@ export const handler = router({
     const b = (body && typeof body === 'object' ? body : {}) as {
       tierId?: string;
       billingCycle?: string;
+      durationUnit?: string;
+      durationCount?: number | string;
       paymentMethod?: string;
     };
     const paymentMethod = String(b.paymentMethod || 'Paystack');
     if (!['Paystack', 'Wallet', 'Bank transfer'].includes(paymentMethod)) {
       return fail('Choose Paystack, Wallet, or Bank transfer.');
     }
-    const feeBreakdown = computeVerificationFee(b.tierId, b.billingCycle);
+    const feeBreakdown = computeVerificationFee(b.tierId, {
+      billingCycle: b.billingCycle,
+      durationUnit: b.durationUnit,
+      durationCount: b.durationCount,
+    });
     const [existing] = await db.get<VendorVerificationRecord>('vendor_verifications', [user!.userId], { consistent: true });
     if (existing && existing.status === 'pending_review') {
       return fail('Your verification submission is already under admin review.', 409);
@@ -5549,6 +6177,9 @@ export const handler = router({
       tierId: feeBreakdown.tier.id,
       tierName: feeBreakdown.tier.name,
       billingCycle: feeBreakdown.cycle.id,
+      durationUnit: feeBreakdown.durationUnit,
+      durationCount: feeBreakdown.durationCount,
+      months: feeBreakdown.months,
       durationDays: feeBreakdown.durationDays,
       monthlyRate: feeBreakdown.monthlyRate,
       baseAmount: feeBreakdown.baseAmount,
@@ -5590,6 +6221,10 @@ export const handler = router({
             shop_name: String(vendor.shopName || ''),
             tier_id: feeBreakdown.tier.id,
             billing_cycle: feeBreakdown.cycle.id,
+            duration_unit: feeBreakdown.durationUnit,
+            duration_count: feeBreakdown.durationCount,
+            duration_days: feeBreakdown.durationDays,
+            discount_percent: feeBreakdown.discountPercent,
             payment_type: 'vendor_shop_verification',
           },
         }),
@@ -5619,7 +6254,7 @@ export const handler = router({
           userId: user!.userId,
           amount: -feeBreakdown.totalAmount,
           type: 'debit',
-          description: `Shop verification (${feeBreakdown.tier.name} · ${feeBreakdown.cycle.shortLabel})`,
+          description: `Shop verification (${feeBreakdown.tier.name} · ${feeBreakdown.shortLabel})`,
           reference,
           actorId: user!.userId,
           createdAt: now,
@@ -5880,62 +6515,209 @@ export const handler = router({
     const paid = withdrawals.filter(w => w.status === 'paid').reduce((sum,w) => sum + Number(w.amount), 0);
     const reserved = withdrawals.filter(w => ['pending','approved'].includes(String(w.status))).reduce((sum,w) => sum + Number(w.amount), 0);
     const creditAccount = await ensureWalletAccount(user!.userId);
-    return json({ gross, marketplaceCommission, affiliateCommission, paymentGatewayFees, vendorNet, available: Math.max(0, vendorNet - paid - reserved), walletBalance: Number(creditAccount.balance || 0), withdrawals, withdrawalFee: (await marketSettings()).withdrawalFee });
+    return json({
+      gross,
+      marketplaceCommission,
+      affiliateCommission,
+      paymentGatewayFees,
+      vendorNet,
+      available: Math.max(0, vendorNet - paid - reserved),
+      walletBalance: Number(creditAccount.balance || 0),
+      withdrawals,
+      withdrawalFee: VENDOR_NGN_WITHDRAWAL_FEE,
+      cryptoWithdrawalFeeUsdt: VENDOR_CRYPTO_WITHDRAWAL_FEE_USDT,
+      cryptoMaxWithdrawalUsdt: CRYPTO_WITHDRAWAL_MAX_USDT,
+    });
   }],
   'POST /api/vendor/withdrawals': [requireAuth(), async ({ user, body }) => {
     const vendor = await requireApprovedVendor({ user });
     if (!vendor) return fail('Your vendor shop must be approved.', 403);
-    const b = body as Record<string,unknown>;
-    const amount = Number(b.amount);
-    if (!Number.isFinite(amount) || amount <= 0 || !String(b.bankName || '').trim() || !String(b.accountNumber || '').trim() || !String(b.accountName || '').trim()) return fail('Enter a valid amount and complete bank details.');
+    const b = body as Record<string, unknown>;
+    const withdrawMethod = normalizeWithdrawalMethod(b.withdrawMethod);
+    const cryptoSettings = withdrawMethod === 'crypto' ? await getCryptoSettings({ skipAutoRefresh: true }) : null;
+    const quoteResult = resolveVendorWithdrawalQuote({
+      method: withdrawMethod,
+      amountNgn: b.amount,
+      amountUsdt: b.amountUsdt,
+      usdtNgnRate: cryptoSettings?.usdtNgnRate,
+    });
+    if (!quoteResult.ok) return fail(quoteResult.error);
+    const quote = quoteResult.quote;
+
+    let bankName = '';
+    let accountNumber = '';
+    let accountName = '';
+    let cryptoDestination: { coin: string; symbol: string; network: string; address: string; memo?: string } | null = null;
+
+    if (withdrawMethod === 'crypto') {
+      const destCheck = validateWithdrawalCryptoDestination({
+        coin: b.cryptoCoin,
+        symbol: b.cryptoSymbol,
+        network: b.cryptoNetwork,
+        address: b.cryptoAddress,
+        memo: b.cryptoMemo,
+      });
+      if (!destCheck.ok) return fail(destCheck.error);
+      cryptoDestination = destCheck.destination;
+    } else {
+      bankName = String(b.bankName || '').trim().slice(0, 80);
+      accountNumber = String(b.accountNumber || '').replace(/\s/g, '').slice(0, 20);
+      accountName = String(b.accountName || '').trim().slice(0, 100);
+      if (!bankName || !/^\d{10}$/.test(accountNumber) || !accountName) {
+        return fail('Enter a valid bank name, 10-digit account number, and account name.');
+      }
+    }
+
     const all = await listAll<OrderRecord>('orders');
     const eligible = all.filter(o => o.status === 'Completed' && o.paymentStatus === 'completed' && !o.refundedAt && !['refunded','completed'].includes(String(o.refundStatus || '').toLowerCase()));
     const settled = eligible.flatMap(o => orderSettlement(o).filter(item => item.vendorId === user!.userId));
     const vendorNet = settled.reduce((sum,item) => sum + item.vendorNet, 0);
     const withdrawals = (await listAll<Record<string,unknown>>('withdrawals')).filter(w => w.vendorId === user!.userId);
     const reserved = withdrawals.filter(w => ['pending','approved','paid'].includes(String(w.status))).reduce((sum,w) => sum + Number(w.amount), 0);
-    if (amount > Math.max(0, vendorNet - reserved)) return fail('Withdrawal amount exceeds your available vendor earnings.');
-    const settings = await marketSettings();
+    if (quote.reservedNgn > Math.max(0, vendorNet - reserved)) {
+      return fail(
+        withdrawMethod === 'crypto'
+          ? `Crypto withdrawal equivalent (${money(quote.reservedNgn)}) exceeds your available vendor earnings.`
+          : 'Withdrawal amount exceeds your available vendor earnings.'
+      );
+    }
     const id = safeId();
-    await db.tx.add('withdrawals', [{ id, vendorId: user!.userId, shopName: vendor.shopName, amount, fee: settings.withdrawalFee, netAmount: Math.max(0, amount - settings.withdrawalFee), bankName: String(b.bankName), accountNumber: String(b.accountNumber), accountName: String(b.accountName), status: 'pending', createdAt: new Date().toISOString() }]);
+    await db.tx.add('withdrawals', [{
+      id,
+      vendorId: user!.userId,
+      shopName: vendor.shopName,
+      withdrawMethod,
+      amount: quote.reservedNgn,
+      fee: quote.feeNgn,
+      netAmount: quote.netNgn,
+      ...(withdrawMethod === 'crypto' && cryptoDestination ? {
+        amountUsdt: quote.amountUsdt,
+        feeUsdt: quote.feeUsdt,
+        netUsdt: quote.netUsdt,
+        usdtNgnRate: quote.usdtNgnRate,
+        cryptoCoin: cryptoDestination.coin,
+        cryptoSymbol: cryptoDestination.symbol,
+        cryptoNetwork: cryptoDestination.network,
+        cryptoAddress: cryptoDestination.address,
+        ...(cryptoDestination.memo ? { cryptoMemo: cryptoDestination.memo } : {}),
+      } : {
+        bankName,
+        accountNumber,
+        accountName,
+      }),
+      status: 'pending',
+      createdAt: new Date().toISOString()
+    }]);
     await notifyUser(
       user!.userId,
       'Vendor withdrawal request submitted',
-      `Your payout request of ${money(amount)} (net ${money(Math.max(0, amount - settings.withdrawalFee))}) is pending owner approval.`,
+      withdrawMethod === 'crypto'
+        ? `Your ${formatUsdt(quote.amountUsdt)} crypto withdrawal (fee ${formatUsdt(quote.feeUsdt)}, net ${formatUsdt(quote.netUsdt)}) to ${cryptoDestination!.symbol} (${cryptoDestination!.network}) is pending owner approval.`
+        : `Your payout request of ${money(quote.reservedNgn)} (fee ${money(quote.feeNgn)}, net ${money(quote.netNgn)}) is pending owner approval.`,
       'vendor',
       '/?view=vendor&tab=payouts',
       { tab: 'payouts' }
     );
     await notifyAdmin(
       'New vendor withdrawal request',
-      `${String(vendor.shopName || 'Vendor')} requested a ${money(amount)} payout to ${String(b.bankName)} (${String(b.accountNumber)}).`,
+      withdrawMethod === 'crypto'
+        ? `${String(vendor.shopName || 'Vendor')} requested a ${formatUsdt(quote.amountUsdt)} crypto payout (net ${formatUsdt(quote.netUsdt)}) to ${cryptoDestination!.network}.`
+        : `${String(vendor.shopName || 'Vendor')} requested a ${money(quote.reservedNgn)} payout to ${bankName} (${accountNumber}).`,
       'withdrawal',
       '/?view=admin&section=admin-withdrawals',
       { section: 'admin-withdrawals' }
     );
-    return json({ id, status: 'pending', fee: settings.withdrawalFee, netAmount: Math.max(0, amount - settings.withdrawalFee) }, 201);
+    return json({
+      id,
+      status: 'pending',
+      withdrawMethod,
+      fee: quote.feeNgn,
+      netAmount: quote.netNgn,
+      ...(withdrawMethod === 'crypto' ? { amountUsdt: quote.amountUsdt, feeUsdt: quote.feeUsdt, netUsdt: quote.netUsdt } : {}),
+    }, 201);
   }],
   'GET /api/customer/withdrawals': [requireAuth(), async ({ user }) => json({ withdrawals: (await listAll<Record<string, unknown>>('customer_withdrawals')).filter(w => w.userId === user!.userId).sort((a,b) => String(b.createdAt).localeCompare(String(a.createdAt))) })],
   'POST /api/customer/withdrawals': [requireAuth(), async ({ user, body }) => {
     const b = body as Record<string, unknown>;
-    const amount = Math.floor(Number(b.amount));
-    const bankName = String(b.bankName || '').trim();
-    const accountNumber = String(b.accountNumber || '').replace(/\s/g, '');
-    const accountName = String(b.accountName || '').trim();
-    if (!Number.isSafeInteger(amount) || amount < 1000 || amount > 5000000) return fail('Enter a withdrawal amount from ₦1,000 to ₦5,000,000.');
-    if (!bankName || !/^\d{10}$/.test(accountNumber) || !accountName) return fail('Enter a bank name, valid 10-digit account number and account name.');
+    const withdrawMethod = normalizeWithdrawalMethod(b.withdrawMethod);
+    const cryptoSettings = withdrawMethod === 'crypto' ? await getCryptoSettings({ skipAutoRefresh: true }) : null;
+    const quoteResult = resolveCustomerWithdrawalQuote({
+      method: withdrawMethod,
+      amountNgn: b.amount,
+      amountUsdt: b.amountUsdt,
+      usdtNgnRate: cryptoSettings?.usdtNgnRate,
+    });
+    if (!quoteResult.ok) return fail(quoteResult.error);
+    const quote = quoteResult.quote;
+
+    let bankName = '';
+    let accountNumber = '';
+    let accountName = '';
+    let cryptoDestination: { coin: string; symbol: string; network: string; address: string; memo?: string } | null = null;
+
+    if (withdrawMethod === 'crypto') {
+      const destCheck = validateWithdrawalCryptoDestination({
+        coin: b.cryptoCoin,
+        symbol: b.cryptoSymbol,
+        network: b.cryptoNetwork,
+        address: b.cryptoAddress,
+        memo: b.cryptoMemo,
+      });
+      if (!destCheck.ok) return fail(destCheck.error);
+      cryptoDestination = destCheck.destination;
+    } else {
+      bankName = String(b.bankName || '').trim().slice(0, 80);
+      accountNumber = String(b.accountNumber || '').replace(/\s/g, '');
+      accountName = String(b.accountName || '').trim().slice(0, 100);
+      if (!bankName || !/^\d{10}$/.test(accountNumber) || !accountName) {
+        return fail('Enter a bank name, valid 10-digit account number and account name.');
+      }
+    }
+
     const account = await ensureWalletAccount(user!.userId);
     const current = Number(account.balance || 0);
-    const fee = (await marketSettings()).withdrawalFee;
-    const totalDebited = amount + fee;
-    if (current < totalDebited) return fail('Your wallet balance must cover the withdrawal amount and transfer fee.');
+    if (current < quote.totalDebitedNgn) {
+      return fail(
+        withdrawMethod === 'crypto'
+          ? `Your wallet balance (${money(current)}) must cover ${formatUsdt(quote.amountUsdt)} + ${formatUsdt(quote.feeUsdt)} fee (${money(quote.totalDebitedNgn)}).`
+          : `Your wallet balance (${money(current)}) must cover the ${money(quote.amountNgn)} withdrawal plus ${money(quote.feeNgn)} fee (${money(quote.totalDebitedNgn)}).`
+      );
+    }
     const id = safeId();
     const createdAt = new Date().toISOString();
-    const request = { id, userId: user!.userId, customerName: user!.name || user!.email || 'Customer', email: user!.email || '', amount, fee, totalDebited, netAmount: amount, bankName, accountNumber, accountName, status: 'pending', createdAt };
+    const request: Record<string, unknown> = {
+      id,
+      userId: user!.userId,
+      customerName: user!.name || user!.email || 'Customer',
+      email: user!.email || '',
+      withdrawMethod,
+      amount: quote.amountNgn,
+      fee: quote.feeNgn,
+      totalDebited: quote.totalDebitedNgn,
+      netAmount: quote.netNgn,
+      ...(withdrawMethod === 'crypto' && cryptoDestination ? {
+        amountUsdt: quote.amountUsdt,
+        feeUsdt: quote.feeUsdt,
+        totalDebitedUsdt: quote.totalDebitedUsdt,
+        netUsdt: quote.netUsdt,
+        usdtNgnRate: quote.usdtNgnRate,
+        cryptoCoin: cryptoDestination.coin,
+        cryptoSymbol: cryptoDestination.symbol,
+        cryptoNetwork: cryptoDestination.network,
+        cryptoAddress: cryptoDestination.address,
+        ...(cryptoDestination.memo ? { cryptoMemo: cryptoDestination.memo } : {}),
+      } : {
+        bankName,
+        accountNumber,
+        accountName,
+      }),
+      status: 'pending',
+      createdAt,
+    };
     try {
       await db.transact([
-        db.tx.update('wallet_accounts', [{ id: user!.userId, record: { balance: increment(-totalDebited), updatedAt: createdAt }, if: { balance: current } }], { patch: true }),
-        db.tx.add('wallet_transactions', [{ id: 'customer-withdrawal-' + id, userId: user!.userId, amount: -totalDebited, type: 'debit', description: 'Customer wallet withdrawal request (reserved)', reference: id, actorId: user!.userId, createdAt }]),
+        db.tx.update('wallet_accounts', [{ id: user!.userId, record: { balance: increment(-quote.totalDebitedNgn), updatedAt: createdAt }, if: { balance: current } }], { patch: true }),
+        db.tx.add('wallet_transactions', [{ id: 'customer-withdrawal-' + id, userId: user!.userId, amount: -quote.totalDebitedNgn, type: 'debit', description: withdrawMethod === 'crypto' ? `Customer crypto withdrawal request (${formatUsdt(quote.amountUsdt)} + ${formatUsdt(quote.feeUsdt)} fee reserved)` : 'Customer wallet withdrawal request (reserved)', reference: id, actorId: user!.userId, createdAt }]),
         db.tx.add('customer_withdrawals', [request])
       ]);
     } catch (e) {
@@ -5945,18 +6727,31 @@ export const handler = router({
     await notifyUser(
       user!.userId,
       'Wallet withdrawal request submitted',
-      `Your ${money(amount)} withdrawal to ${bankName} (${accountNumber}) has been submitted for owner review.`,
+      withdrawMethod === 'crypto'
+        ? `Your ${formatUsdt(quote.amountUsdt)} crypto withdrawal (+ 1.00 USDT fee) to ${cryptoDestination!.symbol} (${cryptoDestination!.network}) has been submitted for owner review.`
+        : `Your ${money(quote.amountNgn)} withdrawal (fee ${money(quote.feeNgn)}) to ${bankName} (${accountNumber}) has been submitted for owner review.`,
       'wallet',
       '/?view=wallet'
     );
     await notifyAdmin(
       'New customer withdrawal request',
-      `${String(request.customerName)} requested a ${money(amount)} wallet withdrawal to ${bankName} (${accountNumber}).`,
+      withdrawMethod === 'crypto'
+        ? `${String(request.customerName)} requested a ${formatUsdt(quote.amountUsdt)} crypto wallet withdrawal to ${cryptoDestination!.network}.`
+        : `${String(request.customerName)} requested a ${money(quote.amountNgn)} wallet withdrawal to ${bankName} (${accountNumber}).`,
       'withdrawal',
       '/?view=admin&section=admin-withdrawals',
       { section: 'admin-withdrawals' }
     );
-    return json({ id, status: 'pending', amount, fee, totalDebited, message: 'Withdrawal request submitted. The amount and fee are reserved until the owner reviews it.' }, 201);
+    return json({
+      id,
+      status: 'pending',
+      withdrawMethod,
+      amount: quote.amountNgn,
+      fee: quote.feeNgn,
+      totalDebited: quote.totalDebitedNgn,
+      ...(withdrawMethod === 'crypto' ? { amountUsdt: quote.amountUsdt, feeUsdt: quote.feeUsdt, totalDebitedUsdt: quote.totalDebitedUsdt } : {}),
+      message: 'Withdrawal request submitted. The amount and fee are reserved until the owner reviews it.',
+    }, 201);
   }],
   'GET /api/customer/refunds': [requireAuth(), async ({ user }) => json({ requests: (await listAll<Record<string, unknown>>('refund_requests')).filter(r => r.userId === user!.userId).sort((a,b) => String(b.createdAt).localeCompare(String(a.createdAt))) })],
   'POST /api/customer/refunds': [requireAuth(), async ({ user, body }) => {
@@ -6108,13 +6903,18 @@ export const handler = router({
       }
       return json({ confirmed: true, verifiedByPaystack: true, message: 'Paystack payment verified successfully. Customer wallet credited.' });
     }
-    if (topup.paymentMethod !== 'Bank transfer') return fail('This payment method requires its own verification process. No wallet credit was applied.');
+    if (!['Bank transfer', 'Crypto'].includes(String(topup.paymentMethod || ''))) {
+      return fail('This payment method requires its own verification process. No wallet credit was applied.');
+    }
+    const isCryptoTopup = topup.paymentMethod === 'Crypto';
     try { await completeWalletTopup({ ...topup, id: params.id }, user!.userId); }
     catch (e) { return fail(e instanceof Error ? e.message : 'Could not confirm top-up.', 409); }
     await notifyUser(
       String(topup.userId || ''),
       'Wallet funded successfully',
-      `Your manual bank transfer top-up of ${money(Number(topup.amount || 0))} has been confirmed and credited to your wallet.`,
+      isCryptoTopup
+        ? `Your crypto wallet top-up of ${money(Number(topup.amount || 0))} (${formatUsdt(Number(topup.totalUsdt || 0))}) has been verified and credited to your wallet.`
+        : `Your manual bank transfer top-up of ${money(Number(topup.amount || 0))} has been confirmed and credited to your wallet.`,
       'wallet',
       '/?view=wallet'
     );
@@ -6125,8 +6925,8 @@ export const handler = router({
         emailShell(
           'WALLET CREDITED · YAKAJI DIGITAL HUB',
           `${money(Number(topup.amount || 0))} added to your wallet`,
-          'Manual bank transfer confirmed',
-          `<p>Hello <b>${htmlSafe(String(topup.userName || 'Customer'))}</b>,</p><p>Your manual bank transfer top-up of <b>${money(Number(topup.amount || 0))}</b> has been confirmed and credited to your wallet.</p>`
+          isCryptoTopup ? 'Cryptocurrency deposit verified' : 'Manual bank transfer confirmed',
+          `<p>Hello <b>${htmlSafe(String(topup.userName || 'Customer'))}</b>,</p><p>Your ${isCryptoTopup ? `cryptocurrency top-up (${htmlSafe(formatUsdt(Number(topup.totalUsdt || 0)))})` : 'manual bank transfer top-up'} of <b>${money(Number(topup.amount || 0))}</b> has been confirmed and credited to your wallet.</p>`
         ),
         { role: 'customer', recipientName: String(topup.userName || ''), trigger: 'wallet_topup_confirmed' }
       );
@@ -6134,15 +6934,20 @@ export const handler = router({
     if (adminContext) {
       await recordAdminActivity({
         actor: adminContext,
-        actionPerformed: 'wallet_topup_confirmed_bank',
+        actionPerformed: isCryptoTopup ? 'wallet_topup_confirmed_crypto' : 'wallet_topup_confirmed_bank',
         category: 'deposits',
         targetType: 'wallet_topup',
         targetId: params.id,
-        summary: `Confirmed manual deposit of ${money(Number(topup.amount || 0))} for ${String(topup.email || topup.userId)}.`,
+        summary: `Confirmed ${isCryptoTopup ? 'crypto' : 'manual bank'} deposit of ${money(Number(topup.amount || 0))} for ${String(topup.email || topup.userId)}.`,
         req,
       });
     }
-    return json({ confirmed: true, message: 'Manual bank transfer confirmed and customer wallet credited.' });
+    return json({
+      confirmed: true,
+      message: isCryptoTopup
+        ? 'Crypto deposit confirmed and customer wallet credited.'
+        : 'Manual bank transfer confirmed and customer wallet credited.',
+    });
   }],
   'PUT /api/admin/wallet-topups/:id/reject': [requireAdminPermission('deposits', 'reject', { allowAlternative: [{ category: 'financial', action: 'reject' }] }), async ({ params, user, adminContext, req }) => {
     const [topup] = await db.get<Record<string, unknown>>('wallet_topups', [params.id], { consistent: true });
@@ -6262,12 +7067,16 @@ export const handler = router({
         ]);
       }
       await db.tx.update('customer_withdrawals', [{ id: params.id, record: { status, reviewedAt: new Date().toISOString(), reviewedBy: user!.userId, ...(status === 'paid' ? { paidAt: new Date().toISOString() } : {}) } }], { patch: true });
+      const isCustomerCrypto = String(customerRequest.withdrawMethod || 'bank') === 'crypto';
+      const customerAmountLabel = isCustomerCrypto
+        ? `${formatUsdt(Number(customerRequest.amountUsdt || 0))} (${String(customerRequest.cryptoSymbol || 'USDT')} · ${String(customerRequest.cryptoNetwork || '')})`
+        : money(Number(customerRequest.amount || 0));
       await notifyUser(
         String(customerRequest.userId),
         status === 'approved' ? 'Wallet withdrawal approved' : status === 'paid' ? 'Wallet withdrawal paid' : 'Wallet withdrawal rejected',
         status === 'rejected'
-          ? `Your ${money(Number(customerRequest.amount || 0))} withdrawal was rejected and the reserved funds were returned to your wallet.`
-          : `Your ${money(Number(customerRequest.amount || 0))} withdrawal status is now ${status}.`,
+          ? `Your ${customerAmountLabel} withdrawal was rejected and the reserved funds were returned to your wallet.`
+          : `Your ${customerAmountLabel} withdrawal status is now ${status}.`,
         'wallet',
         '/?view=wallet'
       );
@@ -6278,7 +7087,7 @@ export const handler = router({
           category: 'withdrawals',
           targetType: 'customer_withdrawal',
           targetId: params.id,
-          summary: `Customer withdrawal ${params.id} (${money(Number(customerRequest.amount || 0))}) updated from ${previous} to ${status}.`,
+          summary: `Customer withdrawal ${params.id} (${customerAmountLabel}) updated from ${previous} to ${status}.`,
           previousState: { status: previous },
           updatedState: { status },
           req,
@@ -6290,10 +7099,14 @@ export const handler = router({
     if (!vendorRequest) return fail('Withdrawal request not found.', 404);
     const [ok] = await db.tx.update('withdrawals', [{ id: params.id, record: { status, reviewedAt: new Date().toISOString(), reviewedBy: user!.userId, ...(status === 'paid' ? { paidAt: new Date().toISOString() } : {}) } }], { patch: true });
     if (ok && vendorRequest.vendorId) {
+      const isVendorCrypto = String(vendorRequest.withdrawMethod || 'bank') === 'crypto';
+      const vendorAmountLabel = isVendorCrypto
+        ? `${formatUsdt(Number(vendorRequest.amountUsdt || 0))} (net ${formatUsdt(Number(vendorRequest.netUsdt || 0))} to ${String(vendorRequest.cryptoSymbol || 'USDT')} · ${String(vendorRequest.cryptoNetwork || '')})`
+        : money(Number(vendorRequest.amount || 0));
       await notifyUser(
         String(vendorRequest.vendorId),
         status === 'approved' ? 'Vendor payout approved' : status === 'paid' ? 'Vendor payout marked paid' : 'Vendor payout rejected',
-        `Your withdrawal of ${money(Number(vendorRequest.amount || 0))} is now ${status}.`,
+        `Your withdrawal of ${vendorAmountLabel} is now ${status}.`,
         'vendor',
         '/?view=vendor&tab=payouts',
         { tab: 'payouts' }
@@ -6305,7 +7118,7 @@ export const handler = router({
           category: 'withdrawals',
           targetType: 'vendor_withdrawal',
           targetId: params.id,
-          summary: `Vendor withdrawal ${params.id} (${money(Number(vendorRequest.amount || 0))}) updated to ${status}.`,
+          summary: `Vendor withdrawal ${params.id} (${vendorAmountLabel}) updated to ${status}.`,
           previousState: { status: vendorRequest.status },
           updatedState: { status },
           req,
@@ -6380,7 +7193,7 @@ export const handler = router({
   'GET /api/vendor/products': [requireAuth(), async ({ user }) => {
     const v = await requireApprovedVendor({ user });
     if (!v) return fail('Your vendor shop must be approved before managing products.', 403);
-    return json({ products: await listProducts({ vendorId: user!.userId }) });
+    return json({ products: await listProducts({ vendorId: user!.userId }, { includeDigitalAssets: true }) });
   }],
   'GET /api/vendor/orders': [requireAuth(), async ({ user }) => {
     const v = await requireApprovedVendor({ user });
@@ -6411,6 +7224,25 @@ export const handler = router({
     if (discountPrice > 0 && (discountPrice >= standardPrice || discountPrice <= 0)) return fail('Discount price must be lower than the standard price.');
     const images = Array.isArray(b.images) ? b.images : [];
     const videos = Array.isArray(b.videos) ? b.videos : [];
+    const digitalAssets = filterAuthorizedDigitalAssets(b.digitalAssets, user!.userId, false);
+    const digitalProductType = resolveDigitalProductType({
+      category: String(b.category || 'Other'),
+      digitalProductType: b.digitalProductType ? String(b.digitalProductType) : undefined,
+      digitalAssets,
+    });
+    const isDigital = digitalProductType !== 'physical' || digitalAssets.length > 0;
+    const digitalDeliveryNote = String(b.digitalDeliveryNote || '').trim().slice(0, 600);
+    const categoryName = String(b.category || 'Other');
+    const socialMediaDetails = categoryName.trim().toLowerCase() === 'social media'
+      ? sanitizeSocialMediaDetails(b.socialMediaDetails)
+      : undefined;
+    const categorySpecs = categoryName.trim().toLowerCase() !== 'social media'
+      ? sanitizeCategorySpecs(categoryName, b.categorySpecs)
+      : undefined;
+    if (categoryName.trim().toLowerCase() === 'social media' && b.socialMediaDetails !== undefined) {
+      const socialCheck = validateSocialMediaListingForPublish(categoryName, socialMediaDetails);
+      if (!socialCheck.ok) return fail(socialCheck.error);
+    }
     const discountStartAt = b.discountStartAt ? new Date(String(b.discountStartAt)).toISOString() : '';
     const discountEndAt = b.discountEndAt ? new Date(String(b.discountEndAt)).toISOString() : '';
     const vendorProductCount = (await listAll<Record<string, unknown>>('products')).filter(p => String(p.vendorId || '') === user!.userId).length;
@@ -6425,13 +7257,16 @@ export const handler = router({
     });
     if (!check.ok) return fail(check.error, 403);
     const id = safeId();
-    const [saved] = await db.tx.add('products', [{ id, name: String(b.name).trim(), category: String(b.category || 'Other'),
+    const [saved] = await db.tx.add('products', [{ id, name: String(b.name).trim(), category: categoryName,
       price: standardPrice, discountPrice, discountPercent: discountPrice > 0 ? Math.round((standardPrice - discountPrice) / standardPrice * 100) : 0,
       discountStartAt,
       discountEndAt,
       description: String(b.description).trim(), stock: Math.max(0, Math.floor(Number(b.stock) || 0)),
       tag: String(b.tag || 'New'), affiliateCommissionPercent, options: Array.isArray(b.options) ? b.options : [],
       images, videos,
+      isDigital, digitalProductType, digitalDeliveryNote, digitalAssets,
+      ...(categorySpecs && Object.keys(categorySpecs).length ? { categorySpecs } : {}),
+      ...(socialMediaDetails ? { socialMediaDetails } : {}),
       vendorId: user!.userId, vendorName: String(v.shopName), status: 'pending', createdAt: new Date().toISOString() }]);
     if (!saved) return fail('Could not save product.', 500);
     await notifyAdmin(
@@ -6462,6 +7297,33 @@ export const handler = router({
     if (discountPrice > 0 && discountPrice >= standardPrice) return fail('Discount price must be lower than the standard price.');
     const images = Array.isArray(b.images) ? b.images : (Array.isArray(old.images) ? old.images : []);
     const videos = Array.isArray(b.videos) ? b.videos : (Array.isArray(old.videos) ? old.videos : []);
+    const nextDigitalAssets = b.digitalAssets !== undefined
+      ? filterAuthorizedDigitalAssets(b.digitalAssets, user!.userId, false, old.digitalAssets)
+      : sanitizeDigitalAssetsInput(old.digitalAssets);
+    const nextCategory = String(b.category || old.category);
+    const nextDigitalProductType = resolveDigitalProductType({
+      category: nextCategory,
+      digitalProductType: b.digitalProductType !== undefined ? String(b.digitalProductType) : String(old.digitalProductType || ''),
+      digitalAssets: nextDigitalAssets,
+    });
+    const nextIsDigital = nextDigitalProductType !== 'physical' || nextDigitalAssets.length > 0;
+    const nextDigitalDeliveryNote = b.digitalDeliveryNote !== undefined
+      ? String(b.digitalDeliveryNote || '').trim().slice(0, 600)
+      : String(old.digitalDeliveryNote || '').trim().slice(0, 600);
+    const nextSocialMediaDetails = nextCategory.trim().toLowerCase() === 'social media'
+      ? (b.socialMediaDetails !== undefined
+          ? sanitizeSocialMediaDetails(b.socialMediaDetails)
+          : sanitizeSocialMediaDetails(old.socialMediaDetails))
+      : null;
+    const nextCategorySpecs = nextCategory.trim().toLowerCase() !== 'social media'
+      ? (b.categorySpecs !== undefined
+          ? sanitizeCategorySpecs(nextCategory, b.categorySpecs)
+          : sanitizeCategorySpecs(nextCategory, old.categorySpecs))
+      : null;
+    if (nextCategory.trim().toLowerCase() === 'social media' && b.socialMediaDetails !== undefined) {
+      const socialCheck = validateSocialMediaListingForPublish(nextCategory, nextSocialMediaDetails);
+      if (!socialCheck.ok) return fail(socialCheck.error);
+    }
     const discountStartAt = b.discountStartAt !== undefined ? (b.discountStartAt ? new Date(String(b.discountStartAt)).toISOString() : '') : String(old.discountStartAt || '');
     const discountEndAt = b.discountEndAt !== undefined ? (b.discountEndAt ? new Date(String(b.discountEndAt)).toISOString() : '') : String(old.discountEndAt || '');
     const check = validateVendorProductAgainstEntitlements(entitlements, {
@@ -6480,13 +7342,16 @@ export const handler = router({
     });
     if (!check.ok) return fail(check.error, 403);
     const [ok] = await db.tx.update('products', [{ id: params.id, record: {
-      name: String(b.name || old.name), category: String(b.category || old.category), price: standardPrice,
+      name: String(b.name || old.name), category: nextCategory, price: standardPrice,
       discountPrice, discountPercent: discountPrice > 0 ? Math.round((standardPrice - discountPrice) / standardPrice * 100) : 0,
       discountStartAt,
       discountEndAt,
       description: String(b.description ?? old.description), stock: Math.max(0, Math.floor(Number(b.stock ?? old.stock))),
       tag: String(b.tag || old.tag), affiliateCommissionPercent, options: Array.isArray(b.options) ? b.options : old.options,
       images, videos,
+      isDigital: nextIsDigital, digitalProductType: nextDigitalProductType, digitalDeliveryNote: nextDigitalDeliveryNote, digitalAssets: nextDigitalAssets,
+      categorySpecs: nextCategorySpecs,
+      socialMediaDetails: nextSocialMediaDetails,
       status: 'pending', updatedAt: new Date().toISOString()
     } }], { patch: true });
     if (ok) {
@@ -6504,7 +7369,9 @@ export const handler = router({
     const [p] = await db.get<Record<string, unknown>>('products', [params.id]);
     if (!p || p.vendorId !== user!.userId) return fail('Product not found or permission denied.', 404);
     const [ok] = await db.delete('products', [params.id]);
-    return ok ? json({ deleted: true }) : fail('Could not delete product.', 500);
+    if (!ok) return fail('Product not found or permission denied.', 500);
+    invalidateCatalogBootstrapCache();
+    return json({ deleted: true });
   }],
   'POST /api/profile/avatar': [requireAuth(), async ({ user, body }) => {
     const b = body as { fileName?: string; contentType?: string; base64?: string };
@@ -7197,7 +8064,7 @@ export const handler = router({
     }
     return ok ? json({ deleted: true }) : fail('Coupon not found.', 404);
   }],
-  'GET /api/admin/products': [requireAdminPermission('products', 'view'), async () => json({ products: await listProducts() })],
+  'GET /api/admin/products': [requireAdminPermission('products', 'view'), async () => json({ products: await listProducts(undefined, { includeDigitalAssets: true }) })],
   'POST /api/admin/products/affiliate-default': [requireAdminPermission('commissions', 'manage', { allowAlternative: [{ category: 'products', action: 'manage' }, { category: 'products', action: 'view' }] }), async () => {
     const allProducts = await listAll<Record<string, unknown>>('products');
     const needsDefault = allProducts.filter(product => Number(product.affiliateCommissionPercent ?? 0) < 5);
@@ -7214,14 +8081,37 @@ export const handler = router({
     const standardPrice = Number(b.price);
     const discountPrice = Math.max(0, Number(b.discountPrice || 0));
     if (discountPrice > 0 && discountPrice >= standardPrice) return fail('Discount price must be lower than the standard price.');
+    const digitalAssets = filterAuthorizedDigitalAssets(b.digitalAssets, user!.userId, true);
+    const digitalProductType = resolveDigitalProductType({
+      category: String(b.category || 'Other'),
+      digitalProductType: b.digitalProductType ? String(b.digitalProductType) : undefined,
+      digitalAssets,
+    });
+    const isDigital = digitalProductType !== 'physical' || digitalAssets.length > 0;
+    const digitalDeliveryNote = String(b.digitalDeliveryNote || '').trim().slice(0, 600);
+    const categoryName = String(b.category || 'Other');
+    const socialMediaDetails = categoryName.trim().toLowerCase() === 'social media'
+      ? sanitizeSocialMediaDetails(b.socialMediaDetails)
+      : undefined;
+    const categorySpecs = categoryName.trim().toLowerCase() !== 'social media'
+      ? sanitizeCategorySpecs(categoryName, b.categorySpecs)
+      : undefined;
+    if (categoryName.trim().toLowerCase() === 'social media' && b.socialMediaDetails !== undefined) {
+      const socialCheck = validateSocialMediaListingForPublish(categoryName, socialMediaDetails);
+      if (!socialCheck.ok) return fail(socialCheck.error);
+    }
     const id = safeId();
-    const [saved] = await db.tx.add('products', [{ id, name: String(b.name).trim(), category: String(b.category || 'Other'),
+    const [saved] = await db.tx.add('products', [{ id, name: String(b.name).trim(), category: categoryName,
       price: standardPrice, discountPrice, discountPercent: discountPrice > 0 ? Math.round((standardPrice - discountPrice) / standardPrice * 100) : 0,
       discountStartAt: b.discountStartAt ? new Date(String(b.discountStartAt)).toISOString() : '',
       discountEndAt: b.discountEndAt ? new Date(String(b.discountEndAt)).toISOString() : '',
       description: String(b.description || ''), stock: Math.max(0, Math.floor(Number(b.stock) || 0)),
       tag: String(b.tag || 'New'), affiliateCommissionPercent: Number(b.affiliateCommissionPercent ?? 0), ...(b.marketplaceCommissionPercent !== undefined ? { marketplaceCommissionPercent: Number(b.marketplaceCommissionPercent) } : {}), options: Array.isArray(b.options) ? b.options : [], images: Array.isArray(b.images) ? b.images : [],
-      videos: Array.isArray(b.videos) ? b.videos : [], vendorId: user!.userId, vendorName: 'Yakaji Digital Hub',
+      videos: Array.isArray(b.videos) ? b.videos : [],
+      isDigital, digitalProductType, digitalDeliveryNote, digitalAssets,
+      ...(categorySpecs && Object.keys(categorySpecs).length ? { categorySpecs } : {}),
+      ...(socialMediaDetails ? { socialMediaDetails } : {}),
+      vendorId: user!.userId, vendorName: 'Yakaji Digital Hub',
       status: 'approved', createdAt: new Date().toISOString() }]);
     if (saved && adminContext) {
       await recordAdminActivity({
@@ -7235,6 +8125,7 @@ export const handler = router({
         req,
       });
     }
+    if (saved) invalidateCatalogBootstrapCache();
     return saved ? json({ id }, 201) : fail('Could not save product.', 500);
   }],
   'PUT /api/admin/products/:id/review': [requireAdminPermission('products', 'approve', { allowAlternative: [{ category: 'products', action: 'reject' }, { category: 'products', action: 'manage' }] }), async ({ params, body, adminContext, req }) => {
@@ -7242,6 +8133,7 @@ export const handler = router({
     if (!['pending', 'approved', 'rejected'].includes(String(b.status))) return fail('Invalid product review status.');
     const [product] = await db.get<Record<string, unknown>>('products', [params.id]);
     const [ok] = await db.tx.update('products', [{ id: params.id, record: { status: b.status, reviewedAt: new Date().toISOString() } }], { patch: true });
+    if (ok) invalidateCatalogBootstrapCache();
     if (ok && product?.vendorId) await notifyUser(String(product.vendorId), 'Product review update', 'Your product "' + String(product.name || 'product') + '" was ' + String(b.status) + ' by marketplace admin.', 'vendor', '/?view=vendor&tab=products', { productId: params.id, tab: 'products' });
     if (ok && adminContext) {
       await recordAdminActivity({
@@ -7258,12 +8150,40 @@ export const handler = router({
     }
     return ok ? json({ updated: true }) : fail('Product not found.', 404);
   }],
-  'PUT /api/admin/products/:id': [requireAdminPermission('products', 'edit'), async ({ params, body, adminContext, req }) => {
+  'PUT /api/admin/products/:id': [requireAdminPermission('products', 'edit'), async ({ params, body, adminContext, req, user }) => {
     const b = body as Record<string, unknown>;
     const affiliateCommissionPercent = Number(b.affiliateCommissionPercent ?? 5);
     if (!Number.isInteger(affiliateCommissionPercent) || (affiliateCommissionPercent !== 0 && (affiliateCommissionPercent < 5 || affiliateCommissionPercent > 25))) return fail('Affiliate commission must be 0% or a whole percentage from 5% to 25%.');
+    const [old] = await db.get<Record<string, unknown>>('products', [params.id]);
+    const nextCategory = String(b.category || old?.category || 'Other');
+    const nextDigitalAssets = b.digitalAssets !== undefined
+      ? filterAuthorizedDigitalAssets(b.digitalAssets, user!.userId, true, old?.digitalAssets)
+      : sanitizeDigitalAssetsInput(old?.digitalAssets);
+    const nextDigitalProductType = resolveDigitalProductType({
+      category: nextCategory,
+      digitalProductType: b.digitalProductType !== undefined ? String(b.digitalProductType) : String(old?.digitalProductType || ''),
+      digitalAssets: nextDigitalAssets,
+    });
+    const nextIsDigital = nextDigitalProductType !== 'physical' || nextDigitalAssets.length > 0;
+    const nextDigitalDeliveryNote = b.digitalDeliveryNote !== undefined
+      ? String(b.digitalDeliveryNote || '').trim().slice(0, 600)
+      : String(old?.digitalDeliveryNote || '').trim().slice(0, 600);
+    const nextSocialMediaDetails = nextCategory.trim().toLowerCase() === 'social media'
+      ? (b.socialMediaDetails !== undefined
+          ? sanitizeSocialMediaDetails(b.socialMediaDetails)
+          : sanitizeSocialMediaDetails(old?.socialMediaDetails))
+      : null;
+    const nextCategorySpecs = nextCategory.trim().toLowerCase() !== 'social media'
+      ? (b.categorySpecs !== undefined
+          ? sanitizeCategorySpecs(nextCategory, b.categorySpecs)
+          : sanitizeCategorySpecs(nextCategory, old?.categorySpecs))
+      : null;
+    if (nextCategory.trim().toLowerCase() === 'social media' && b.socialMediaDetails !== undefined) {
+      const socialCheck = validateSocialMediaListingForPublish(nextCategory, nextSocialMediaDetails);
+      if (!socialCheck.ok) return fail(socialCheck.error);
+    }
     const [ok] = await db.tx.update('products', [{ id: params.id, record: {
-      name: String(b.name || ''), category: String(b.category || 'Other'), price: Number(b.price),
+      name: String(b.name || ''), category: nextCategory, price: Number(b.price),
       discountPrice: Math.max(0, Number(b.discountPrice || 0)),
       discountPercent: Number(b.discountPrice || 0) > 0 ? Math.round((Number(b.price) - Number(b.discountPrice)) / Number(b.price) * 100) : 0,
       discountStartAt: b.discountStartAt ? new Date(String(b.discountStartAt)).toISOString() : '',
@@ -7271,8 +8191,12 @@ export const handler = router({
       description: String(b.description || ''), stock: Math.max(0, Math.floor(Number(b.stock) || 0)),
       tag: String(b.tag || 'New'), affiliateCommissionPercent, ...(b.marketplaceCommissionPercent !== undefined ? { marketplaceCommissionPercent: Number(b.marketplaceCommissionPercent) } : {}), options: Array.isArray(b.options) ? b.options : [],
       images: Array.isArray(b.images) ? b.images : [], videos: Array.isArray(b.videos) ? b.videos : [],
+      isDigital: nextIsDigital, digitalProductType: nextDigitalProductType, digitalDeliveryNote: nextDigitalDeliveryNote, digitalAssets: nextDigitalAssets,
+      categorySpecs: nextCategorySpecs,
+      socialMediaDetails: nextSocialMediaDetails,
       status: 'approved', updatedAt: new Date().toISOString()
     } }], { patch: true });
+    if (ok) invalidateCatalogBootstrapCache();
     if (ok && adminContext) {
       await recordAdminActivity({
         actor: adminContext,
@@ -7289,6 +8213,7 @@ export const handler = router({
   'DELETE /api/admin/products/:id': [requireAdminPermission('products', 'delete'), async ({ params, adminContext, req }) => {
     const [existing] = await db.get<Record<string, unknown>>('products', [params.id]);
     const [ok] = await db.delete('products', [params.id]);
+    if (ok) invalidateCatalogBootstrapCache();
     if (ok && adminContext) {
       await recordAdminActivity({
         actor: adminContext,
@@ -7567,7 +8492,7 @@ export const handler = router({
     if (updatedOrder.status === 'Completed') await recordAffiliateCommissions(updatedOrder);
     const result = existing.paymentNotificationSentAt
       ? { sent: true, attempted: 0, customerSent: true, customerEmailProvided: Boolean(existing.email), adminSent: true, vendorsSentCount: 0, vendorsAttemptedCount: 0, failures: [], results: [] }
-      : await notifyPaymentCompleted(updatedOrder, { trigger: 'admin_payment_confirm' });
+      : await notifyPaymentCompleted(updatedOrder, { trigger: 'admin_payment_confirm', originUrl: resolveCallbackOrigin(req) });
     if (result.sent && !existing.paymentNotificationSentAt) {
       await db.tx.update('orders', [{ id: params.id, record: { paymentNotificationSentAt: new Date().toISOString() } }], { patch: true });
     }
@@ -7662,7 +8587,7 @@ export const handler = router({
         : result.reason || 'Could not send test email via SendGrid.',
     });
   }],
-  'POST /api/admin/orders/:id/resend-emails': [requireAdminPermission('orders', 'manage', { allowAlternative: [{ category: 'orders', action: 'edit' }] }), async ({ params }) => {
+  'POST /api/admin/orders/:id/resend-emails': [requireAdminPermission('orders', 'manage', { allowAlternative: [{ category: 'orders', action: 'edit' }] }), async ({ params, req }) => {
     const [existing] = await db.get<OrderRecord>('orders', [params.id], { consistent: true });
     if (!existing) return fail('Order not found.', 404);
     if (existing.paymentStatus !== 'completed') {
@@ -7673,7 +8598,7 @@ export const handler = router({
         message: 'Order payment is still pending. New-order notification emails were attempted for vendor and admin.'
       });
     }
-    const delivery = await notifyPaymentCompleted(existing, { trigger: 'admin_manual_resend' });
+    const delivery = await notifyPaymentCompleted(existing, { trigger: 'admin_manual_resend', originUrl: resolveCallbackOrigin(req) });
     if (delivery.sent) {
       await db.tx.update('orders', [{ id: params.id, record: { paymentNotificationSentAt: new Date().toISOString() } }], { patch: true });
     }
@@ -7830,7 +8755,7 @@ export const handler = router({
     }
 
     if (markedPaidNow) {
-      const delivery = await notifyPaymentCompleted(latestOrder, { trigger: 'admin_order_update' });
+      const delivery = await notifyPaymentCompleted(latestOrder, { trigger: 'admin_order_update', originUrl: resolveCallbackOrigin(req) });
       if (delivery.sent) {
         await db.tx.update('orders', [{ id: params.id, record: { paymentNotificationSentAt: new Date().toISOString() } }], { patch: true });
       }

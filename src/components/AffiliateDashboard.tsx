@@ -5,6 +5,7 @@ import {
   BarChart3,
   CheckCircle2,
   Clock3,
+  Coins,
   Copy,
   Link2,
   LogIn,
@@ -16,6 +17,14 @@ import {
   TrendingUp,
   Wallet
 } from 'lucide-react';
+import { CryptoWalletQrPanel } from './CryptoWalletQrPanel';
+import {
+  DEFAULT_CRYPTO_TRANSFER_FEE_USDT,
+  DEFAULT_USDT_NGN_RATE,
+  calculateCryptoCheckoutBreakdown,
+  formatUsdt,
+  type CryptoWalletConfig,
+} from '../utils/cryptoPayments';
 
 type AffiliateTab = 'catalog' | 'commissions' | 'payouts';
 type AffiliateSort = 'rate-high' | 'earning-high' | 'price-low' | 'price-high';
@@ -41,7 +50,14 @@ export function AffiliateDashboard({
   copyProductLinkWithReferral,
   shareAffiliateProduct,
   shareProductToNetwork,
-  money
+  money,
+  activeCryptoWallets = [],
+  activeUsdtRate = DEFAULT_USDT_NGN_RATE,
+  cryptoTransferFeeUsdt = DEFAULT_CRYPTO_TRANSFER_FEE_USDT,
+  affiliateCryptoDetails = null,
+  affiliateCryptoTxHash = '',
+  setAffiliateCryptoTxHash,
+  submitAffiliateCryptoTx,
 }: {
   user: { userId: string; email?: string; name?: string } | null;
   signIn: () => Promise<void>;
@@ -63,6 +79,8 @@ export function AffiliateDashboard({
     socialHandle: string;
     promotionMethod: string;
     paymentMethod: string;
+    cryptoWalletId?: string;
+    cryptoTxHash?: string;
   };
   setAffiliateForm: (next: any) => void;
   applyAsAffiliate: (e: FormEvent) => Promise<void>;
@@ -74,6 +92,26 @@ export function AffiliateDashboard({
   shareAffiliateProduct: (product: any) => Promise<void>;
   shareProductToNetwork: (product: any, network: 'whatsapp' | 'facebook' | 'x', referralCode?: string) => void;
   money: (n: number) => string;
+  activeCryptoWallets?: CryptoWalletConfig[];
+  activeUsdtRate?: number;
+  cryptoTransferFeeUsdt?: number;
+  affiliateCryptoDetails?: {
+    reference: string;
+    ngnFee: number;
+    coin: string;
+    symbol: string;
+    network: string;
+    address: string;
+    instructions?: string;
+    txHash?: string;
+    usdtNgnRate: number;
+    subtotalUsdt: number;
+    transferFeeUsdt: number;
+    totalUsdt: number;
+  } | null;
+  affiliateCryptoTxHash?: string;
+  setAffiliateCryptoTxHash?: (next: string) => void;
+  submitAffiliateCryptoTx?: (e: FormEvent) => Promise<void>;
 }) {
   const [activeTab, setActiveTab] = useState<AffiliateTab>('catalog');
   const [productQuery, setProductQuery] = useState('');
@@ -81,6 +119,51 @@ export function AffiliateDashboard({
   const [sortBy, setSortBy] = useState<AffiliateSort>('rate-high');
   const [commissionFilter, setCommissionFilter] = useState<'all' | 'pending' | 'paid'>('all');
   const [commissionQuery, setCommissionQuery] = useState('');
+
+  const selectedAffiliateWallet = useMemo(
+    () =>
+      activeCryptoWallets.find((w) => w.id === affiliateForm.cryptoWalletId) ||
+      activeCryptoWallets[0] ||
+      null,
+    [activeCryptoWallets, affiliateForm.cryptoWalletId]
+  );
+
+  const affiliateCryptoQuote = useMemo(
+    () =>
+      calculateCryptoCheckoutBreakdown({
+        ngnSubtotal: 2000,
+        couponDiscount: 0,
+        usdtNgnRate: activeUsdtRate,
+        transferFeeUsdt: cryptoTransferFeeUsdt,
+      }),
+    [activeUsdtRate, cryptoTransferFeeUsdt]
+  );
+
+  const activePendingCryptoRecord = useMemo(() => {
+    if (affiliateCryptoDetails) return affiliateCryptoDetails;
+    if (
+      affiliateApplication &&
+      affiliateApplication.registrationPaymentMethod === 'Crypto' &&
+      affiliateApplication.registrationPaymentStatus === 'pending_confirmation' &&
+      affiliateApplication.cryptoAddress
+    ) {
+      return {
+        reference: String(affiliateApplication.paymentReference || affiliateApplication.id || ''),
+        ngnFee: Number(affiliateApplication.registrationFee || 2000),
+        coin: String(affiliateApplication.cryptoCoin || 'Tether USD'),
+        symbol: String(affiliateApplication.cryptoSymbol || 'USDT'),
+        network: String(affiliateApplication.cryptoNetwork || ''),
+        address: String(affiliateApplication.cryptoAddress || ''),
+        instructions: '',
+        txHash: String(affiliateApplication.cryptoTxHash || ''),
+        usdtNgnRate: Number(affiliateApplication.cryptoUsdtRate || activeUsdtRate),
+        subtotalUsdt: Number(affiliateApplication.cryptoSubtotalUsdt || affiliateCryptoQuote.itemsUsdt),
+        transferFeeUsdt: Number(affiliateApplication.cryptoTransferFeeUsdt ?? cryptoTransferFeeUsdt),
+        totalUsdt: Number(affiliateApplication.cryptoTotalUsdt || affiliateCryptoQuote.totalUsdt),
+      };
+    }
+    return null;
+  }, [affiliateCryptoDetails, affiliateApplication, activeUsdtRate, cryptoTransferFeeUsdt, affiliateCryptoQuote]);
 
   const isApprovedAffiliate = Boolean(
     affiliateApplication && ['approved', 'active'].includes(String(affiliateApplication.status))
@@ -209,6 +292,55 @@ export function AffiliateDashboard({
             </section>
           )}
 
+          {activePendingCryptoRecord && (
+            <section className="panel transfer-card tabular-nums">
+              <h2>Complete affiliate cryptocurrency registration</h2>
+              <p>
+                Reference: <b>{activePendingCryptoRecord.reference}</b> · Coin &amp; network:{' '}
+                <b>{activePendingCryptoRecord.coin} ({activePendingCryptoRecord.symbol}) · {activePendingCryptoRecord.network}</b>
+              </p>
+              <p>
+                Registration fee: <b>{money(activePendingCryptoRecord.ngnFee)}</b> ({formatUsdt(activePendingCryptoRecord.subtotalUsdt)}) + Crypto fee{' '}
+                <b>{formatUsdt(activePendingCryptoRecord.transferFeeUsdt)}</b> = Exact total{' '}
+                <strong>{formatUsdt(activePendingCryptoRecord.totalUsdt)}</strong>
+              </p>
+              <CryptoWalletQrPanel
+                address={activePendingCryptoRecord.address}
+                coin={activePendingCryptoRecord.coin}
+                symbol={activePendingCryptoRecord.symbol}
+                network={activePendingCryptoRecord.network}
+                amountUsdt={activePendingCryptoRecord.totalUsdt}
+                instructions={activePendingCryptoRecord.instructions}
+                defaultMode="qr"
+                compact
+                onCopied={flash}
+              />
+              {activePendingCryptoRecord.txHash && (
+                <p className="checkout-note">
+                  Submitted TX hash: <b>{activePendingCryptoRecord.txHash}</b> · Awaiting owner verification.
+                </p>
+              )}
+              {submitAffiliateCryptoTx && setAffiliateCryptoTxHash && (
+                <form className="product-form" onSubmit={submitAffiliateCryptoTx}>
+                  <label className="full-field">
+                    {activePendingCryptoRecord.txHash ? 'Update transaction hash (TXID)' : 'Submit transaction hash (TXID) after payment'}
+                    <input
+                      required
+                      minLength={4}
+                      maxLength={140}
+                      value={affiliateCryptoTxHash}
+                      onChange={e => setAffiliateCryptoTxHash(e.target.value)}
+                      placeholder="Paste blockchain transaction hash or sender reference"
+                    />
+                  </label>
+                  <button type="submit" className="primary-btn" disabled={busy || affiliateCryptoTxHash.trim().length < 4}>
+                    {busy ? 'Submitting TX hash...' : 'Submit crypto TX hash'}
+                  </button>
+                </form>
+              )}
+            </section>
+          )}
+
           {!user ? (
             <section className="panel centered">
               <LogIn size={36} />
@@ -332,11 +464,74 @@ export function AffiliateDashboard({
                   <option value="Wallet">1. Pay from marketplace wallet</option>
                   <option value="Paystack">2. Pay with Paystack</option>
                   <option value="Bank transfer">3. Manual bank transfer</option>
+                  {activeCryptoWallets.length > 0 ? (
+                    <option value="Crypto">
+                      4. Pay with Crypto ({[...new Set(activeCryptoWallets.map((w) => w.symbol))].join(' / ')}) · {formatUsdt(affiliateCryptoQuote.totalUsdt)}
+                    </option>
+                  ) : (
+                    <option value="Crypto" disabled>4. Pay with Crypto — awaiting wallet setup</option>
+                  )}
                 </select>
               </label>
+              {affiliateForm.paymentMethod === 'Crypto' && activeCryptoWallets.length > 0 && (
+                <div className="full-field checkout-crypto-box">
+                  <div className="checkout-crypto-rate-summary tabular-nums">
+                    <div>
+                      <span>Exchange rate: 1 USDT = ₦{affiliateCryptoQuote.usdtNgnRate.toLocaleString('en-NG')}</span>
+                      <span>
+                        Registration: {formatUsdt(affiliateCryptoQuote.itemsUsdt)} + Fee: {formatUsdt(affiliateCryptoQuote.transferFeeUsdt)}
+                      </span>
+                    </div>
+                    <div className="checkout-crypto-due-row">
+                      <strong>Exact total to send: {formatUsdt(affiliateCryptoQuote.totalUsdt)}</strong>
+                    </div>
+                  </div>
+                  <div className="checkout-crypto-head">
+                    <b><Coins size={15} /> Select crypto network</b>
+                  </div>
+                  <div className="checkout-crypto-grid">
+                    {activeCryptoWallets.map((w) => {
+                      const isSel = selectedAffiliateWallet?.id === w.id;
+                      return (
+                        <button
+                          type="button"
+                          key={w.id}
+                          className={'checkout-crypto-option' + (isSel ? ' selected' : '')}
+                          onClick={() => setAffiliateForm({ ...affiliateForm, cryptoWalletId: w.id })}
+                        >
+                          <b>{w.symbol}</b>
+                          <span>{w.network}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {selectedAffiliateWallet && (
+                    <CryptoWalletQrPanel
+                      address={selectedAffiliateWallet.address}
+                      coin={selectedAffiliateWallet.coin}
+                      symbol={selectedAffiliateWallet.symbol}
+                      network={selectedAffiliateWallet.network}
+                      amountUsdt={affiliateCryptoQuote.totalUsdt}
+                      instructions={selectedAffiliateWallet.instructions}
+                      defaultMode="qr"
+                      compact
+                      onCopied={flash}
+                    />
+                  )}
+                  <label className="checkout-crypto-hash-field">
+                    Transaction hash / sender reference (optional — you can submit after)
+                    <input
+                      maxLength={140}
+                      value={affiliateForm.cryptoTxHash || ''}
+                      onChange={e => setAffiliateForm({ ...affiliateForm, cryptoTxHash: e.target.value })}
+                      placeholder="Paste TXID if already sent"
+                    />
+                  </label>
+                </div>
+              )}
               <div className="checkout-note full-field">
-                <b>Registration fee: ₦2,000.</b> Wallet payments deduct immediately. Paystack verifies automatically.
-                Manual transfers remain pending until confirmed by the owner.
+                <b>Registration fee: ₦2,000{affiliateForm.paymentMethod === 'Crypto' ? ` (${formatUsdt(affiliateCryptoQuote.totalUsdt)} incl. fee)` : ''}.</b>{' '}
+                Wallet payments deduct immediately. Paystack verifies automatically. Manual bank transfers and crypto payments remain pending until confirmed by the owner.
               </div>
               <button className="primary-btn" disabled={busy}>
                 {busy ? 'Processing registration...' : 'Submit application & continue to payment'}{' '}

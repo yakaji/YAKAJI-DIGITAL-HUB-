@@ -11,7 +11,7 @@ const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 const EPHEMERAL_SESSION_KEY = crypto.randomBytes(32);
 const EPHEMERAL_SECRET_COMPARE_KEY = crypto.randomBytes(32);
 
-function getSessionSecret(): Buffer | string {
+export function getSessionSecret(): Buffer | string {
   const configured = process.env.SESSION_SECRET?.trim();
   if (configured && configured.length >= 16) {
     return configured;

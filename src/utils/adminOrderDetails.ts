@@ -1,3 +1,5 @@
+import type { OrderDigitalProductBundle } from './digitalDelivery';
+
 export interface AdminOrderLineItem {
   productId: string;
   name: string;
@@ -82,6 +84,8 @@ export interface AdminOrderDetailRecord {
   updatedAt?: string;
   createdAt: string;
   customerAccount?: AdminOrderCustomerAccount | null;
+  digitalDownloads?: OrderDigitalProductBundle[];
+  digitalAccessToken?: string;
 }
 
 export interface OrderFinancialSummary {

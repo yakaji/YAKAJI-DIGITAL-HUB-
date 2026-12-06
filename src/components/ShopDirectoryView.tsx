@@ -118,7 +118,7 @@ export function ShopDirectoryPage<T extends ShopProductLike>({
   onOpenShop: (shopId: string) => void;
   onToggleFollow: (shop: PublicShop) => Promise<void>;
   followBusyId: string;
-  renderProductCard: (product: T) => ReactNode;
+  renderProductCard: (product: T, index?: number) => ReactNode;
   initialMode?: ShopFilterMode;
 }) {
   const [filterMode, setFilterMode] = useState<ShopFilterMode>(initialMode);
@@ -394,7 +394,7 @@ export function ShopDirectoryPage<T extends ShopProductLike>({
             </div>
           </div>
           <div className="product-grid">
-            {followedProducts.slice(0, 12).map(renderProductCard)}
+            {followedProducts.slice(0, 12).map((product, index) => renderProductCard(product, index))}
           </div>
         </section>
       )}
@@ -423,7 +423,7 @@ export function ShopStorefrontPage<T extends ShopProductLike>({
   onNavigateHome: () => void;
   onToggleFollow: (shop: PublicShop) => Promise<void>;
   onCopyShopLink: (shop: PublicShop) => void;
-  renderProductCard: (product: T) => ReactNode;
+  renderProductCard: (product: T, index?: number) => ReactNode;
 }) {
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('All');
@@ -646,7 +646,7 @@ export function ShopStorefrontPage<T extends ShopProductLike>({
         </div>
 
         {visibleProducts.length ? (
-          <div className="product-grid">{visibleProducts.map(renderProductCard)}</div>
+          <div className="product-grid">{visibleProducts.map((product, index) => renderProductCard(product, index))}</div>
         ) : (
           <div className="empty-box">
             <Package size={36} />

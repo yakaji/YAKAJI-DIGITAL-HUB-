@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import { auth, api, exchangeSupabaseSession, multiAdminApi, notifications, propertyApi, verifyPasswordResetToken, ws } from './lib/appdeploy-client';
+import { readCachedCatalog, resolveInitialCatalogState, writeCachedCatalog } from './utils/catalogBootstrap';
 import { supabase } from './lib/supabase';
 import { AuthPage, type RecoveryTokens } from './components/AuthPage';
 import { AdminInviteAcceptView } from './components/AdminInviteAcceptView';
@@ -52,7 +53,7 @@ import {
   toggleOrderSelection,
   toggleSelectAllVisibleOrders,
 } from './utils/bulkOrderActions';
-import { VendorDashboard, type VendorAccount, type VendorProfileFormState, type VendorTab } from './components/VendorDashboard';
+import { VendorDashboard, type VendorAccount, type VendorProfileFormState, type VendorTab, type VendorWithdrawFormState } from './components/VendorDashboard';
 import { AffiliateDashboard } from './components/AffiliateDashboard';
 import { OrderHistoryChart } from './components/OrderHistoryChart';
 import { ShopAvatar, ShopDirectoryPage, ShopStorefrontPage } from './components/ShopDirectoryView';
@@ -66,6 +67,7 @@ import {
   type VendorVerificationKycPayload,
   type VendorVerificationRecord,
   type VerificationBillingCycle,
+  type VerificationDurationUnit,
   type VerificationPaymentMethod,
   type VerificationTierId,
 } from './utils/vendorVerification';
@@ -84,10 +86,13 @@ import {
   type ParsedNotificationTarget,
 } from './utils/notificationAndChat';
 import {
+  CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT,
   DEFAULT_CRYPTO_SETTINGS,
   DEFAULT_CRYPTO_TRANSFER_FEE_USDT,
   DEFAULT_USDT_NGN_RATE,
+  PRESET_CRYPTO_NETWORKS,
   calculateCryptoCheckoutBreakdown,
+  calculateCryptoWalletTopupBreakdown,
   convertNgnToUsdt,
   formatUsdt,
   getActiveCryptoWallets,
@@ -103,12 +108,55 @@ import {
   type MarketplaceAnnouncement,
 } from './utils/announcements';
 import {
-  ArrowLeft, ArrowRight, Award, BarChart3, Bell, Briefcase, Building2, Calendar, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp,
-  Code2, Coins, Copy, Download, Droplets, Eye, GraduationCap, Headphones, Heart, History, Home, ImagePlus, Laptop, LayoutDashboard,
+  ArrowLeft, ArrowRight, Award, BarChart3, Bell, BookOpen, Briefcase, Building2, Calendar, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp,
+  Code2, Coins, Copy, Download, Droplets, ExternalLink, Eye, FileArchive, FileText, Film, Globe, GraduationCap, Headphones, Heart, History, Home, ImagePlus, Laptop, LayoutDashboard,
   Lock, LogIn, LogOut, MapPin, Megaphone, Menu, MessageCircle, MessageSquare, Package,
   PlayCircle, Plus, Search, Share2, ShieldCheck, Shirt, ShoppingBag, Star, Store, Tag,
   Trash2, TrendingUp, Truck, UploadCloud, UserRound, Users, Utensils, Wallet, X, Zap
 } from 'lucide-react';
+import { DigitalAssetsEditor } from './components/DigitalAssetsEditor';
+import { CustomerDigitalDownloadsBlock, DigitalPurchaseSuccessModal } from './components/CustomerDigitalDelivery';
+import { SocialMediaListingEditor } from './components/SocialMediaListingEditor';
+import { SocialPlatformIcon } from './components/SocialPlatformIcon';
+import { CategorySpecsEditor } from './components/CategorySpecsEditor';
+import {
+  formatCategorySpecEntries,
+  summarizeCategorySpecsLine,
+  type CategorySpecsRecord,
+} from './utils/categoryListingDetails';
+import {
+  CRYPTO_WITHDRAWAL_MAX_USDT,
+  CUSTOMER_CRYPTO_WITHDRAWAL_FEE_USDT,
+  CUSTOMER_CRYPTO_WITHDRAWAL_MIN_USDT,
+  CUSTOMER_NGN_WITHDRAWAL_FEE,
+  CUSTOMER_NGN_WITHDRAWAL_MAX,
+  CUSTOMER_NGN_WITHDRAWAL_MIN,
+  VENDOR_CRYPTO_WITHDRAWAL_FEE_USDT,
+  VENDOR_NGN_WITHDRAWAL_FEE,
+  resolveCustomerWithdrawalQuote,
+} from './utils/withdrawalRules';
+import {
+  formatDigitalFileSize,
+  getDefaultDigitalProductType,
+  getDigitalKindLabel,
+  getDigitalProductSummaryLine,
+  resolveDigitalProductType,
+  type DigitalAssetRecord,
+  type DigitalProductType,
+  type OrderDigitalProductBundle,
+  type PublicDigitalAssetMeta,
+} from './utils/digitalDelivery';
+import {
+  POPULAR_SOCIAL_PLATFORMS,
+  createDefaultSocialMediaDetails,
+  getSocialHealthLabel,
+  getSocialListingTypeLabel,
+  getSocialPlatformMeta,
+  sanitizeSocialAccountUrl,
+  summarizeSocialMediaBadge,
+  validateSocialMediaListingForPublish,
+  type SocialMediaListingDetails,
+} from './utils/socialMediaListing';
 
 type User = {
   userId: string;
@@ -133,16 +181,39 @@ type Product = {
   options: string[]; vendorId: string; vendorName: string; vendorVerified?: boolean; vendorVerificationTier?: string; vendorBadgeScope?: string; status: string; affiliateCommissionPercent?: number; marketplaceCommissionPercent?: number;
   standardPrice?: number; discountPrice?: number; discountPercent?: number; discountActive?: boolean; discountStartAt?: string; discountEndAt?: string;
   averageRating?: number; reviewCount?: number;
+  isDigital?: boolean;
+  digitalProductType?: DigitalProductType;
+  digitalDeliveryNote?: string;
+  digitalAssets?: DigitalAssetRecord[];
+  digitalAssetsMeta?: PublicDigitalAssetMeta[];
+  socialMediaDetails?: SocialMediaListingDetails;
+  categorySpecs?: CategorySpecsRecord;
 };
 type Vendor = VendorAccount;
-type MarketSettings = {customerTransferFee:number;withdrawalFee:number;walletFundingFee:number;commissionPercent:number;cashbackPercent:number};
+type MarketSettings = {
+  customerTransferFee: number;
+  withdrawalFee: number;
+  customerWithdrawalFee?: number;
+  customerNairaMaxWithdrawal?: number;
+  vendorCryptoWithdrawalFeeUsdt?: number;
+  customerCryptoWithdrawalFeeUsdt?: number;
+  cryptoWithdrawalMaxUsdt?: number;
+  walletFundingFee: number;
+  commissionPercent: number;
+  cashbackPercent: number;
+};
 type Order = AdminOrderRecord;
 type ProductDraft = {
   id?: string; name: string; category: string; price: string; description: string;
   stock: string; tag: string; options: string; images: string[]; videos: string[]; affiliateCommissionPercent: string; marketplaceCommissionPercent: string;
   discountMode: string; discountValue: string; discountStartAt: string; discountEndAt: string;
+  digitalProductType: DigitalProductType;
+  digitalAssets: DigitalAssetRecord[];
+  digitalDeliveryNote: string;
+  socialMediaDetails?: SocialMediaListingDetails;
+  categorySpecs?: CategorySpecsRecord;
 };
-const blankDraft: ProductDraft = { name: '', category: 'Digital Products', price: '', description: '', stock: '10', tag: 'New', options: '', images: [], videos: [], affiliateCommissionPercent: '5', marketplaceCommissionPercent: '', discountMode: 'none', discountValue: '', discountStartAt: '', discountEndAt: '' };
+const blankDraft: ProductDraft = { name: '', category: 'Digital Products', price: '', description: '', stock: '10', tag: 'New', options: '', images: [], videos: [], affiliateCommissionPercent: '5', marketplaceCommissionPercent: '', discountMode: 'none', discountValue: '', discountStartAt: '', discountEndAt: '', digitalProductType: 'ebook', digitalAssets: [], digitalDeliveryNote: '', socialMediaDetails: undefined, categorySpecs: undefined };
 const categories = ['Digital Products', 'Electronics', 'Fashion', 'Beauty & Personal Care', 'Home & Living', 'Food & Groceries', 'Digital Courses', 'Social Media', 'Digital Services', 'Other'];
 const heroSlides = [
   {
@@ -220,14 +291,30 @@ async function fileToBase64(file: File): Promise<string> {
     reader.readAsDataURL(file);
   });
 }
-const DEFAULT_MARKET_SETTINGS: MarketSettings = { customerTransferFee: 100, withdrawalFee: 100, walletFundingFee: 100, commissionPercent: 8, cashbackPercent: 1 };
+const DEFAULT_MARKET_SETTINGS: MarketSettings = {
+  customerTransferFee: 100,
+  withdrawalFee: VENDOR_NGN_WITHDRAWAL_FEE,
+  customerWithdrawalFee: CUSTOMER_NGN_WITHDRAWAL_FEE,
+  customerNairaMaxWithdrawal: CUSTOMER_NGN_WITHDRAWAL_MAX,
+  vendorCryptoWithdrawalFeeUsdt: VENDOR_CRYPTO_WITHDRAWAL_FEE_USDT,
+  customerCryptoWithdrawalFeeUsdt: CUSTOMER_CRYPTO_WITHDRAWAL_FEE_USDT,
+  cryptoWithdrawalMaxUsdt: CRYPTO_WITHDRAWAL_MAX_USDT,
+  walletFundingFee: 100,
+  commissionPercent: 8,
+  cashbackPercent: 1,
+};
 function normalizeMarketSettings(next: unknown, prev?: MarketSettings): MarketSettings {
   const base = prev || DEFAULT_MARKET_SETTINGS;
   if (!next || typeof next !== 'object') return base;
   const obj = next as Partial<MarketSettings>;
   return {
     customerTransferFee: Number(obj.customerTransferFee ?? base.customerTransferFee ?? 100),
-    withdrawalFee: Number(obj.withdrawalFee ?? base.withdrawalFee ?? 100),
+    withdrawalFee: VENDOR_NGN_WITHDRAWAL_FEE,
+    customerWithdrawalFee: CUSTOMER_NGN_WITHDRAWAL_FEE,
+    customerNairaMaxWithdrawal: CUSTOMER_NGN_WITHDRAWAL_MAX,
+    vendorCryptoWithdrawalFeeUsdt: VENDOR_CRYPTO_WITHDRAWAL_FEE_USDT,
+    customerCryptoWithdrawalFeeUsdt: CUSTOMER_CRYPTO_WITHDRAWAL_FEE_USDT,
+    cryptoWithdrawalMaxUsdt: CRYPTO_WITHDRAWAL_MAX_USDT,
     walletFundingFee: Number(obj.walletFundingFee ?? base.walletFundingFee ?? 100),
     commissionPercent: Number(obj.commissionPercent ?? base.commissionPercent ?? 8),
     cashbackPercent: Number(obj.cashbackPercent ?? base.cashbackPercent ?? 1)
@@ -288,7 +375,20 @@ function App() {
     transferFeeNgn: number;
     totalUsdt: number;
   } | null>(null);
-  const [products, setProducts] = useState<Product[]>([]);
+  const [initialCatalogBootstrap] = useState(() => {
+    const win = typeof window !== 'undefined'
+      ? (window as Window & { __YAKAJI_INITIAL_CATALOG__?: unknown }).__YAKAJI_INITIAL_CATALOG__
+      : undefined;
+    const storage = typeof localStorage !== 'undefined' ? localStorage : null;
+    return resolveInitialCatalogState<Product, PublicShop>({
+      windowBootstrap: win,
+      cachedCatalog: readCachedCatalog<Product, PublicShop>(storage),
+    });
+  });
+  const [products, setProducts] = useState<Product[]>(() => initialCatalogBootstrap.products);
+  const [catalogReady, setCatalogReady] = useState<boolean>(() => initialCatalogBootstrap.hasPreloadedProducts);
+  const [recentlyAddedIds, setRecentlyAddedIds] = useState<Record<string, boolean>>({});
+  const addedTimersRef = useRef<Record<string, number>>({});
   const [vendors, setVendors] = useState<Vendor[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
   const [vendorReports, setVendorReports] = useState<any>(null);
@@ -299,15 +399,24 @@ function App() {
   const [walletTopupAmount,setWalletTopupAmount]=useState('');
   const [walletTopupMethod,setWalletTopupMethod]=useState('Bank transfer');
   const [walletTopupEmail,setWalletTopupEmail]=useState('');
+  const [walletTopupCryptoWalletId,setWalletTopupCryptoWalletId]=useState('');
+  const [walletTopupCryptoTxHash,setWalletTopupCryptoTxHash]=useState('');
+  const [walletCryptoTxDrafts,setWalletCryptoTxDrafts]=useState<Record<string,string>>({});
+  const [walletCryptoTxBusyId,setWalletCryptoTxBusyId]=useState('');
   const [walletTopupBusy,setWalletTopupBusy]=useState(false);
   const [customerWithdrawalBusy,setCustomerWithdrawalBusy]=useState(false);
   const [walletTransferDetails,setWalletTransferDetails]=useState<{reference:string;amount:number;fee:number;total:number}|null>(null);
+  const [walletCryptoDetails,setWalletCryptoDetails]=useState<{
+    topupId:string;reference:string;amount:number;coin:string;symbol:string;network:string;address:string;instructions?:string;txHash?:string;usdtNgnRate:number;depositUsdt:number;feeUsdt:number;feeNgn:number;totalUsdt:number;totalNgn:number;
+  }|null>(null);
   const [walletTopups,setWalletTopups]=useState<any[]>([]);
   const [customerWithdrawals,setCustomerWithdrawals]=useState<any[]>([]);
-  const [customerWithdrawalForm,setCustomerWithdrawalForm]=useState({amount:'',bankName:'',accountNumber:'',accountName:''});
+  const [customerWithdrawalForm,setCustomerWithdrawalForm]=useState<{
+    withdrawMethod:'bank'|'crypto';amount:string;amountUsdt:string;bankName:string;accountNumber:string;accountName:string;cryptoCoin:string;cryptoSymbol:string;cryptoNetwork:string;cryptoAddress:string;cryptoMemo:string;
+  }>({withdrawMethod:'bank',amount:'',amountUsdt:'',bankName:'',accountNumber:'',accountName:'',cryptoCoin:'Tether USD',cryptoSymbol:'USDT',cryptoNetwork:'TRC-20 (Tron)',cryptoAddress:'',cryptoMemo:''});
   const [vendorCreditForm,setVendorCreditForm]=useState({vendorId:'',amount:''});
   const [customerCreditForm,setCustomerCreditForm]=useState({customerId:'',amount:''});
-  const [withdrawForm,setWithdrawForm]=useState({amount:'',bankName:'',accountNumber:'',accountName:''});
+  const [withdrawForm,setWithdrawForm]=useState<VendorWithdrawFormState>({withdrawMethod:'bank',amount:'',amountUsdt:'',bankName:'',accountNumber:'',accountName:'',cryptoCoin:'Tether USD',cryptoSymbol:'USDT',cryptoNetwork:'TRC-20 (Tron)',cryptoAddress:'',cryptoMemo:''});
   const [withdrawals,setWithdrawals]=useState<any[]>([]);
   const [adminUsers,setAdminUsers]=useState<any[]>([]);
   const [affiliateData,setAffiliateData]=useState<any>({affiliates:[],commissions:[],withdrawals:[],summary:{}});
@@ -324,7 +433,7 @@ function App() {
   const [detailQuantity,setDetailQuantity]=useState(1);
   const [analyticsPeriod, setAnalyticsPeriod] = useState<'day' | 'week' | 'month' | 'year'>('day');
   const [vendor, setVendor] = useState<Vendor | null>(null);
-  const [shops, setShops] = useState<PublicShop[]>([]);
+  const [shops, setShops] = useState<PublicShop[]>(() => initialCatalogBootstrap.shops);
   const [shopsLoading, setShopsLoading] = useState(false);
   const [followedShopIds, setFollowedShopIds] = useState<string[]>([]);
   const [followBusyId, setFollowBusyId] = useState('');
@@ -397,10 +506,13 @@ function App() {
   const [adminBackups, setAdminBackups] = useState<Array<{ id: string; backupType: string; status: string; verified: boolean; checksumSha256: string; recordCount: number; retentionDays: number; createdAt: string }>>([]);
   const [backupBusy, setBackupBusy] = useState(false);
   const [activeCategorySlug, setActiveCategorySlug] = useState('digital-products');
+  const [socialPlatformFilter, setSocialPlatformFilter] = useState<string>('all');
   const [affiliateApplication, setAffiliateApplication] = useState<any>(null);
   const [affiliateDashboard, setAffiliateDashboard] = useState<any>({ commissions: [], withdrawals: [], summary: {} });
   const [affiliateTransfer, setAffiliateTransfer] = useState<any>(null);
-  const [affiliateForm, setAffiliateForm] = useState({ fullName: '', phone: '', whatsapp: '', address: '', city: '', state: '', socialHandle: '', promotionMethod: 'WhatsApp and social media', paymentMethod: 'Wallet' });
+  const [affiliateCryptoDetails, setAffiliateCryptoDetails] = useState<any>(null);
+  const [affiliateCryptoTxHash, setAffiliateCryptoTxHash] = useState('');
+  const [affiliateForm, setAffiliateForm] = useState({ fullName: '', phone: '', whatsapp: '', address: '', city: '', state: '', socialHandle: '', promotionMethod: 'WhatsApp and social media', paymentMethod: 'Wallet', cryptoWalletId: '', cryptoTxHash: '' });
   const [affiliateProducts, setAffiliateProducts] = useState<Product[]>([]);
   const [affiliateWithdrawForm, setAffiliateWithdrawForm] = useState({ amount: '', bankName: '', accountNumber: '', accountName: '' });
   const [affiliateWithdrawBusy, setAffiliateWithdrawBusy] = useState(false);
@@ -430,6 +542,13 @@ function App() {
   const [paystackMode, setPaystackMode] = useState('');
   const [customerOrders, setCustomerOrders] = useState<Order[]>([]);
   const [customerOrdersLoading, setCustomerOrdersLoading] = useState(false);
+  const [digitalSuccessOrder, setDigitalSuccessOrder] = useState<{
+    orderId: string;
+    orderNumber: string;
+    email?: string;
+    digitalDownloads: OrderDigitalProductBundle[];
+    digitalAccessToken?: string;
+  } | null>(null);
   const [highlightedOrderId, setHighlightedOrderId] = useState('');
   const notificationDeepLinkHandledRef = useRef(false);
   const [supportConversation, setSupportConversation] = useState('');
@@ -456,8 +575,16 @@ function App() {
   const [adminUserPwDrafts, setAdminUserPwDrafts] = useState<Record<string, string>>({});
   const [adminUserPwBusyId, setAdminUserPwBusyId] = useState('');
   const [adminUserResetCodes, setAdminUserResetCodes] = useState<Record<string, { code: string; expiresAt: string; emailed: boolean }>>({});
-  const photoCount = selectedProduct?.images?.length || 0;
-  const activePhoto = selectedProduct?.images?.[selectedImageIndex] || '';
+  const detailGalleryImages = selectedProduct
+    ? [
+        ...(selectedProduct.images || []),
+        ...((selectedProduct.socialMediaDetails?.screenshots || []).filter(
+          (url) => !(selectedProduct.images || []).includes(url)
+        )),
+      ]
+    : [];
+  const photoCount = detailGalleryImages.length;
+  const activePhoto = detailGalleryImages[selectedImageIndex] || '';
   const [draft, setDraft] = useState<ProductDraft>(blankDraft);
   const [editing, setEditing] = useState(false);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
@@ -527,6 +654,7 @@ function App() {
   }
   function navigateCatalog(opts?: { sort?: string; favoritesOnly?: boolean; categoryFilter?: string }) {
     setCategory(opts?.categoryFilter ?? 'All');
+    setSocialPlatformFilter('all');
     setShowFavoritesOnly(Boolean(opts?.favoritesOnly));
     if (opts?.sort) setSortBy(opts.sort);
     setPage('catalog');
@@ -538,6 +666,7 @@ function App() {
     const meta = resolveCategoryMeta(catNameOrSlug);
     setActiveCategorySlug(meta.slug);
     setCategory(meta.filterCategory);
+    setSocialPlatformFilter('all');
     setShowFavoritesOnly(false);
     setSortBy(meta.defaultSort || 'featured');
     setPage('category');
@@ -1009,7 +1138,13 @@ function App() {
   }
   async function loadProducts() {
     const r = await api.get('/api/products');
-    setProducts(r.data.products || []);
+    const nextProducts = Array.isArray(r.data?.products) ? (r.data.products as Product[]) : [];
+    setProducts(nextProducts);
+    setCatalogReady(true);
+    writeCachedCatalog(
+      { products: nextProducts, shops },
+      typeof localStorage !== 'undefined' ? localStorage : null
+    );
   }
   async function loadCustomerOrders() {
     if (!user) { setCustomerOrders([]); return; }
@@ -1186,7 +1321,57 @@ function App() {
 
   useEffect(() => {
     let active = true;
-    (async () => {
+
+    const loadPublicCatalogAndConfig = async () => {
+      try {
+        const [r, s, sh, ann] = await Promise.all([
+          api.get('/api/products'),
+          api.get('/api/settings/public'),
+          api.get('/api/shops').catch(() => ({ data: { shops: [], followedShopIds: [] } })),
+          api.get('/api/announcements').catch(() => ({ data: { announcements: [], dismissedIds: [] } })),
+        ]);
+        if (!active) return;
+        const freshProducts = Array.isArray(r.data?.products) ? (r.data.products as Product[]) : [];
+        const loadedShops = Array.isArray(sh.data?.shops) ? (sh.data.shops as PublicShop[]) : [];
+        setProducts(freshProducts);
+        setCatalogReady(true);
+        writeCachedCatalog(
+          { products: freshProducts, shops: loadedShops },
+          typeof localStorage !== 'undefined' ? localStorage : null
+        );
+        setSettings(current => normalizeMarketSettings(s.data?.settings, current));
+        if (s.data?.crypto) {
+          const normalizedCrypto = normalizeCryptoSettings(s.data.crypto);
+          setPublicCrypto(normalizedCrypto);
+          const activeWallets = getActiveCryptoWallets(normalizedCrypto);
+          if (activeWallets.length) {
+            setCryptoWalletId((curr) => curr && activeWallets.some((w) => w.id === curr) ? curr : activeWallets[0].id);
+          }
+        }
+        setShops(loadedShops);
+        setFollowedShopIds(
+          Array.isArray(sh.data?.followedShopIds)
+            ? (sh.data.followedShopIds as string[])
+            : loadedShops.filter(item => item.isFollowed).map(item => item.id)
+        );
+        setMarketAnnouncements(Array.isArray(ann.data?.announcements) ? ann.data.announcements : []);
+        if (Array.isArray(ann.data?.dismissedIds) && ann.data.dismissedIds.length) {
+          setDismissedAnnouncementIds((current) => {
+            const merged = [...new Set([...current, ...ann.data.dismissedIds.map(String)])];
+            localStorage.setItem('yakaji-dismissed-announcements', JSON.stringify(merged));
+            return merged;
+          });
+        }
+        void loadProperties();
+      } catch (e) {
+        if (active) {
+          setCatalogReady(true);
+          setError(errorText(e));
+        }
+      }
+    };
+
+    const restoreSignedInAccount = async () => {
       try {
         let restored = await auth.getUser();
         if (supabase && (!restored || !restored.supabaseAuthId)) {
@@ -1206,41 +1391,21 @@ function App() {
         if (!active) return;
         setUser(restored);
         setAdminProfile(restored?.adminProfile || null);
-        const [r, s, sh, ann] = await Promise.all([
-          api.get('/api/products'),
-          api.get('/api/settings/public'),
-          api.get('/api/shops').catch(() => ({ data: { shops: [], followedShopIds: [] } })),
-          api.get('/api/announcements').catch(() => ({ data: { announcements: [], dismissedIds: [] } })),
-        ]);
-        if (active) {
-          setProducts(r.data?.products || []);
-          setSettings(current => normalizeMarketSettings(s.data?.settings, current));
-          if (s.data?.crypto) {
-            const normalizedCrypto = normalizeCryptoSettings(s.data.crypto);
-            setPublicCrypto(normalizedCrypto);
-            const activeWallets = getActiveCryptoWallets(normalizedCrypto);
-            if (activeWallets.length) {
-              setCryptoWalletId((curr) => curr && activeWallets.some((w) => w.id === curr) ? curr : activeWallets[0].id);
-            }
-          }
-          const loadedShops = Array.isArray(sh.data?.shops) ? (sh.data.shops as PublicShop[]) : [];
-          setShops(loadedShops);
-          setFollowedShopIds(
-            Array.isArray(sh.data?.followedShopIds)
-              ? (sh.data.followedShopIds as string[])
-              : loadedShops.filter(item => item.isFollowed).map(item => item.id)
-          );
-          setMarketAnnouncements(Array.isArray(ann.data?.announcements) ? ann.data.announcements : []);
-          if (Array.isArray(ann.data?.dismissedIds) && ann.data.dismissedIds.length) {
-            setDismissedAnnouncementIds((current) => {
-              const merged = [...new Set([...current, ...ann.data.dismissedIds.map(String)])];
-              localStorage.setItem('yakaji-dismissed-announcements', JSON.stringify(merged));
-              return merged;
-            });
-          }
-          void loadProperties();
-        }
         if (restored) {
+          void api.get('/api/shops')
+            .then((sh) => {
+              if (!active) return;
+              const authedShops = Array.isArray(sh.data?.shops) ? (sh.data.shops as PublicShop[]) : [];
+              if (authedShops.length) {
+                setShops(authedShops);
+              }
+              setFollowedShopIds(
+                Array.isArray(sh.data?.followedShopIds)
+                  ? (sh.data.followedShopIds as string[])
+                  : authedShops.filter(item => item.isFollowed).map(item => item.id)
+              );
+            })
+            .catch(() => {});
           try {
             const pr = await api.get('/api/profile');
             if (active) {
@@ -1264,10 +1429,18 @@ function App() {
             }
           } catch { /* vendor profile is optional */ }
         }
-      } catch (e) { if (active) setError(errorText(e)); }
-      finally { /* startup restoration has completed */ }
-    })();
-    return () => { active = false; };
+      } catch {
+        /* keep public browsing responsive even if auth restore fails */
+      }
+    };
+
+    void Promise.all([loadPublicCatalogAndConfig(), restoreSignedInAccount()]);
+
+    return () => {
+      active = false;
+      Object.values(addedTimersRef.current).forEach(timerId => window.clearTimeout(timerId));
+      addedTimersRef.current = {};
+    };
   }, []);
 
   useEffect(() => {
@@ -1303,7 +1476,21 @@ function App() {
     window.history.replaceState({}, '', window.location.pathname + window.location.hash);
     if (!reference) { setError('Paystack returned without a transaction reference. Please contact support.'); return; }
     api.post('/api/payments/paystack/verify', { reference })
-      .then(r => flash(r.data.message || 'Paystack payment verified successfully.'))
+      .then(async r => {
+        flash(r.data.message || 'Paystack payment verified successfully.');
+        if (Array.isArray(r.data?.digitalDownloads) && r.data.digitalDownloads.length > 0) {
+          setDigitalSuccessOrder({
+            orderId: String(r.data.orderId || ''),
+            orderNumber: String(r.data.orderNumber || ''),
+            email: r.data.email ? String(r.data.email) : undefined,
+            digitalDownloads: r.data.digitalDownloads as OrderDigitalProductBundle[],
+            digitalAccessToken: r.data.digitalAccessToken ? String(r.data.digitalAccessToken) : undefined,
+          });
+        }
+        if (user) {
+          await loadCustomerOrders();
+        }
+      })
       .catch(e => setError(errorText(e)));
   }, [user]);
 
@@ -1835,16 +2022,22 @@ function App() {
   }, [approvedProducts, search]);
 
   const visibleProducts = useMemo(() => {
+    const q = search.toLowerCase();
     const result = approvedProducts.filter(p =>
       (category === 'All' || p.category === category) &&
+      (category !== 'Social Media' || socialPlatformFilter === 'all' || p.socialMediaDetails?.platform === socialPlatformFilter) &&
       (!showFavoritesOnly || favorites.includes(p.id)) &&
-      (p.name.toLowerCase().includes(search.toLowerCase()) || p.description.toLowerCase().includes(search.toLowerCase()) || (p.vendorName || '').toLowerCase().includes(search.toLowerCase()))
+      (p.name.toLowerCase().includes(q) ||
+        p.description.toLowerCase().includes(q) ||
+        (p.vendorName || '').toLowerCase().includes(q) ||
+        (p.socialMediaDetails?.handleOrUsername || '').toLowerCase().includes(q) ||
+        (p.socialMediaDetails?.niche || '').toLowerCase().includes(q))
     );
     if (sortBy === 'price-low') result.sort((a, b) => a.price - b.price);
     if (sortBy === 'price-high') result.sort((a, b) => b.price - a.price);
     if (sortBy === 'name') result.sort((a, b) => a.name.localeCompare(b.name));
     return result;
-  }, [approvedProducts, category, search, sortBy, showFavoritesOnly, favorites]);
+  }, [approvedProducts, category, socialPlatformFilter, search, sortBy, showFavoritesOnly, favorites]);
 
   const sortedAdminOrders = useMemo(
     () => [...orders].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))),
@@ -2166,6 +2359,19 @@ function App() {
       if (found) return items.map(x => x.product.id === product.id ? { ...x, quantity: Math.min(x.quantity + quantityToAdd, product.stock) } : x);
       return [...items, { product, quantity: Math.min(quantityToAdd, product.stock), option: optionOverride || product.options[0] || '' }];
     });
+    if (addedTimersRef.current[product.id]) {
+      window.clearTimeout(addedTimersRef.current[product.id]);
+    }
+    setRecentlyAddedIds(prev => ({ ...prev, [product.id]: true }));
+    addedTimersRef.current[product.id] = window.setTimeout(() => {
+      setRecentlyAddedIds(prev => {
+        if (!prev[product.id]) return prev;
+        const next = { ...prev };
+        delete next[product.id];
+        return next;
+      });
+      delete addedTimersRef.current[product.id];
+    }, 1150);
     flash('Added to your shopping cart.');
   }
   async function placeOrder(e: FormEvent) {
@@ -2257,6 +2463,15 @@ function App() {
       } else if (customer.paymentMethod === 'Wallet') {
         const [w, history] = await Promise.all([api.get('/api/wallet'), api.get('/api/customer/orders')]);
         setWalletSummary(w.data); setCustomerOrders(history.data.orders || []);
+        if (Array.isArray(r.data?.digitalDownloads) && r.data.digitalDownloads.length > 0) {
+          setDigitalSuccessOrder({
+            orderId: String(r.data.orderId || ''),
+            orderNumber: String(r.data.orderNumber || ''),
+            email: r.data.email ? String(r.data.email) : undefined,
+            digitalDownloads: r.data.digitalDownloads as OrderDigitalProductBundle[],
+            digitalAccessToken: r.data.digitalAccessToken ? String(r.data.digitalAccessToken) : undefined,
+          });
+        }
         flash('Order ' + r.data.orderNumber + ' paid successfully. Exactly ' + money(Number(r.data.total)) + ' was deducted from your wallet.');
       } else {
         flash('Order ' + r.data.orderNumber + ' placed successfully.' + (Number(r.data.couponDiscount || 0) ? ' Coupon saved ' + money(Number(r.data.couponDiscount)) + '.' : ''));
@@ -2286,11 +2501,38 @@ function App() {
   async function requestCustomerWithdrawal(e: FormEvent) {
     e.preventDefault(); setCustomerWithdrawalBusy(true); setError('');
     try {
-      const result = await api.post('/api/customer/withdrawals', { ...customerWithdrawalForm, amount: Number(customerWithdrawalForm.amount) });
+      const isCrypto = customerWithdrawalForm.withdrawMethod === 'crypto';
+      const payload = isCrypto
+        ? {
+            withdrawMethod: 'crypto',
+            amountUsdt: Number(customerWithdrawalForm.amountUsdt),
+            cryptoCoin: customerWithdrawalForm.cryptoCoin,
+            cryptoSymbol: customerWithdrawalForm.cryptoSymbol,
+            cryptoNetwork: customerWithdrawalForm.cryptoNetwork,
+            cryptoAddress: customerWithdrawalForm.cryptoAddress.trim(),
+            cryptoMemo: customerWithdrawalForm.cryptoMemo.trim(),
+          }
+        : {
+            withdrawMethod: 'bank',
+            amount: Number(customerWithdrawalForm.amount),
+            bankName: customerWithdrawalForm.bankName.trim(),
+            accountNumber: customerWithdrawalForm.accountNumber.trim(),
+            accountName: customerWithdrawalForm.accountName.trim(),
+          };
+      const result = await api.post('/api/customer/withdrawals', payload);
       const [walletResult, history] = await Promise.all([api.get('/api/wallet'), api.get('/api/customer/withdrawals')]);
       setWalletSummary(walletResult.data);
       setCustomerWithdrawals(history.data.withdrawals || []);
-      setCustomerWithdrawalForm({ amount:'', bankName:'', accountNumber:'', accountName:'' });
+      setCustomerWithdrawalForm(curr => ({
+        ...curr,
+        amount: '',
+        amountUsdt: '',
+        bankName: '',
+        accountNumber: '',
+        accountName: '',
+        cryptoAddress: '',
+        cryptoMemo: '',
+      }));
       flash(result.data.message || 'Withdrawal request submitted for owner approval.');
     } catch (e) { setError(errorText(e)); }
     finally { setCustomerWithdrawalBusy(false); }
@@ -2299,20 +2541,58 @@ function App() {
     e.preventDefault();
     const amount = Number(walletTopupAmount);
     if (!Number.isSafeInteger(amount) || amount < 100 || amount > 5000000) { setError('Enter an amount from ₦100 to ₦5,000,000.'); return; }
+    const selectedWallet = activeCryptoWallets.find(w => w.id === walletTopupCryptoWalletId) || activeCryptoWallets[0] || null;
+    if (walletTopupMethod === 'Crypto' && !selectedWallet) {
+      setError('Select an active cryptocurrency receiving network.');
+      return;
+    }
     setWalletTopupBusy(true); setError('');
     try {
-      const r = await api.post('/api/wallet/topups', { amount, paymentMethod: walletTopupMethod, email: walletTopupEmail.trim() });
+      const payload: Record<string, unknown> = {
+        amount,
+        paymentMethod: walletTopupMethod,
+        email: walletTopupEmail.trim(),
+      };
+      if (walletTopupMethod === 'Crypto' && selectedWallet) {
+        payload.cryptoWalletId = selectedWallet.id;
+        if (walletTopupCryptoTxHash.trim()) payload.cryptoTxHash = walletTopupCryptoTxHash.trim();
+      }
+      const r = await api.post('/api/wallet/topups', payload);
       if (walletTopupMethod === 'Paystack') {
         if (!r.data.authorizationUrl) throw new Error('Paystack did not return a checkout link. Your wallet was not credited. Refresh wallet history or contact support before trying again.');
         window.location.href = r.data.authorizationUrl;
         return;
       }
-      setWalletTransferDetails({ reference: r.data.reference, amount: Number(r.data.amount), fee: Number(r.data.fee), total: Number(r.data.total) });
+      if (walletTopupMethod === 'Crypto' && r.data?.cryptoInstructions) {
+        setWalletCryptoDetails(r.data.cryptoInstructions);
+        setWalletTopupCryptoTxHash('');
+      } else {
+        setWalletTransferDetails({ reference: r.data.reference, amount: Number(r.data.amount), fee: Number(r.data.fee), total: Number(r.data.total) });
+      }
       const walletResult = await api.get('/api/wallet');
       setWalletSummary(walletResult.data);
       setWalletTopupAmount('');
     } catch (e) { setError(errorText(e)); }
     finally { setWalletTopupBusy(false); }
+  }
+  async function submitWalletTopupCryptoTx(topupId: string, overrideHash?: string) {
+    const txHash = (overrideHash ?? walletCryptoTxDrafts[topupId] ?? '').trim();
+    if (txHash.length < 4) {
+      setError('Enter a valid transaction hash or sender reference (4 to 140 characters).');
+      return;
+    }
+    setWalletCryptoTxBusyId(topupId); setError('');
+    try {
+      const r = await api.put('/api/wallet/topups/' + encodeURIComponent(topupId) + '/crypto-tx', { txHash });
+      setWalletCryptoTxDrafts(prev => ({ ...prev, [topupId]: '' }));
+      if (walletCryptoDetails && walletCryptoDetails.topupId === topupId) {
+        setWalletCryptoDetails({ ...walletCryptoDetails, txHash });
+      }
+      const walletResult = await api.get('/api/wallet');
+      setWalletSummary(walletResult.data);
+      flash(r.data?.message || 'Transaction hash submitted for admin verification.');
+    } catch (e) { setError(errorText(e)); }
+    finally { setWalletCryptoTxBusyId(''); }
   }
   async function confirmWalletTopup(id: string) {
     try {
@@ -2824,11 +3104,52 @@ function App() {
     e.preventDefault();
     setBusy(true); setError('');
     try {
-      const r = await api.post('/api/affiliate/apply', affiliateForm);
+      const selectedWallet = activeCryptoWallets.find(w => w.id === affiliateForm.cryptoWalletId) || activeCryptoWallets[0] || null;
+      if (affiliateForm.paymentMethod === 'Crypto' && !selectedWallet) {
+        throw new Error('Select an active cryptocurrency receiving network.');
+      }
+      const payload = {
+        ...affiliateForm,
+        ...(affiliateForm.paymentMethod === 'Crypto' && selectedWallet
+          ? { cryptoWalletId: selectedWallet.id, cryptoTxHash: affiliateForm.cryptoTxHash.trim() }
+          : {}),
+      };
+      const r = await api.post('/api/affiliate/apply', payload);
       setAffiliateApplication(r.data.affiliate);
       if (r.data.authorizationUrl) { window.location.href = r.data.authorizationUrl; return; }
-      if (r.data.bankTransfer) setAffiliateTransfer(r.data.bankTransfer);
-      flash(affiliateForm.paymentMethod === 'Wallet' ? 'Registration fee paid from your wallet. Your application is awaiting owner approval.' : 'Application submitted. Complete the manual transfer and wait for owner confirmation.');
+      if (r.data.bankTransfer) {
+        setAffiliateTransfer(r.data.bankTransfer);
+        setAffiliateCryptoDetails(null);
+      } else if (r.data.cryptoPayment) {
+        setAffiliateCryptoDetails(r.data.cryptoPayment);
+        setAffiliateTransfer(null);
+        setAffiliateCryptoTxHash(String(r.data.cryptoPayment.txHash || ''));
+      }
+      flash(
+        affiliateForm.paymentMethod === 'Wallet'
+          ? 'Registration fee paid from your wallet. Your application is awaiting owner approval.'
+          : affiliateForm.paymentMethod === 'Crypto'
+            ? 'Application submitted. Send the exact USDT total and submit your TX hash for owner confirmation.'
+            : 'Application submitted. Complete the manual transfer and wait for owner confirmation.'
+      );
+    } catch (e) { setError(errorText(e)); }
+    finally { setBusy(false); }
+  }
+  async function submitAffiliateCryptoTx(e: FormEvent) {
+    e.preventDefault();
+    const txHash = affiliateCryptoTxHash.trim();
+    if (txHash.length < 4) {
+      setError('Enter a valid transaction hash or sender reference (4 to 140 characters).');
+      return;
+    }
+    setBusy(true); setError('');
+    try {
+      const r = await api.put('/api/affiliate/crypto-tx', { txHash });
+      if (r.data?.affiliate) setAffiliateApplication(r.data.affiliate);
+      if (affiliateCryptoDetails) {
+        setAffiliateCryptoDetails({ ...affiliateCryptoDetails, txHash });
+      }
+      flash(r.data?.message || 'Crypto transaction hash submitted for owner verification.');
     } catch (e) { setError(errorText(e)); }
     finally { setBusy(false); }
   }
@@ -2934,6 +3255,8 @@ function App() {
   async function startVendorVerificationPayment(payload: {
     tierId: VerificationTierId;
     billingCycle: VerificationBillingCycle;
+    durationUnit: VerificationDurationUnit;
+    durationCount: number;
     paymentMethod: VerificationPaymentMethod;
   }) {
     setVendorVerificationBusy(true);
@@ -3046,6 +3369,15 @@ function App() {
       discountValue: p.discountPrice ? String(p.discountPrice) : '',
       discountStartAt: p.discountStartAt ? new Date(p.discountStartAt).toISOString().slice(0, 16) : '',
       discountEndAt: p.discountEndAt ? new Date(p.discountEndAt).toISOString().slice(0, 16) : '',
+      digitalProductType: resolveDigitalProductType(p),
+      digitalAssets: Array.isArray(p.digitalAssets) ? p.digitalAssets : [],
+      digitalDeliveryNote: p.digitalDeliveryNote || '',
+      socialMediaDetails: p.category === 'Social Media'
+        ? (p.socialMediaDetails ? { ...p.socialMediaDetails } : createDefaultSocialMediaDetails())
+        : undefined,
+      categorySpecs: p.category !== 'Social Media'
+        ? (p.categorySpecs ? { ...p.categorySpecs } : {})
+        : undefined,
     });
     setSelectedFiles([]); setEditing(true);
     document.getElementById('product-editor')?.scrollIntoView({ behavior: 'smooth' });
@@ -3071,6 +3403,8 @@ function App() {
           throw new Error(`Product promo videos are not included in ${ent.planName}. Upgrade to Plus, Premium, or Pro Max.`);
         }
       }
+      const socialValidation = validateSocialMediaListingForPublish(draft.category, draft.socialMediaDetails);
+      if (!socialValidation.ok) throw new Error(socialValidation.error);
       const media = await uploadMedia();
       const standardPrice = Number(draft.price);
       const discountPrice = draft.discountMode === 'manual'
@@ -3080,6 +3414,17 @@ function App() {
           : 0;
       if (discountPrice > 0 && discountPrice >= standardPrice) throw new Error('Discount price must be lower than the standard price.');
       if (draft.discountMode === 'percentage' && (Number(draft.discountValue) <= 0 || Number(draft.discountValue) >= 100)) throw new Error('Enter a discount percentage between 1 and 99.');
+      const preparedSocialDetails = draft.category === 'Social Media' && draft.socialMediaDetails
+        ? {
+            ...draft.socialMediaDetails,
+            accountLink: sanitizeSocialAccountUrl(draft.socialMediaDetails.accountLink),
+            screenshots:
+              draft.socialMediaDetails.screenshotPaths &&
+              draft.socialMediaDetails.screenshotPaths.length === draft.socialMediaDetails.screenshots.length
+                ? draft.socialMediaDetails.screenshotPaths
+                : draft.socialMediaDetails.screenshots,
+          }
+        : undefined;
       const payload = {
         name: draft.name, category: draft.category, price: standardPrice, discountPrice,
         discountStartAt: draft.discountStartAt ? new Date(draft.discountStartAt).toISOString() : '',
@@ -3089,7 +3434,12 @@ function App() {
         ...(isAdmin && draft.marketplaceCommissionPercent !== '' ? { marketplaceCommissionPercent: Number(draft.marketplaceCommissionPercent) } : {}),
         options: draft.options.split(',').map(x => x.trim()).filter(Boolean),
         images: [...draft.images, ...media.filter(x => x.type === 'image').map(x => x.path)],
-        videos: [...draft.videos, ...media.filter(x => x.type === 'video').map(x => x.path)]
+        videos: [...draft.videos, ...media.filter(x => x.type === 'video').map(x => x.path)],
+        digitalProductType: draft.digitalProductType,
+        digitalDeliveryNote: draft.digitalDeliveryNote.trim(),
+        digitalAssets: draft.digitalAssets,
+        ...(preparedSocialDetails ? { socialMediaDetails: preparedSocialDetails } : {}),
+        ...(draft.category !== 'Social Media' ? { categorySpecs: draft.categorySpecs || {} } : {}),
       };
       if (editing && draft.id) await api.put((isAdmin ? '/api/admin/products/' : '/api/vendor/products/') + draft.id, payload);
       else await api.post(isAdmin ? '/api/admin/products' : '/api/vendor/products', payload);
@@ -3347,7 +3697,43 @@ function App() {
     catch(e){setError(errorText(e));}
     finally{setBusy(false);}
   }
-  async function requestWithdrawal(e:FormEvent){e.preventDefault();try{await api.post('/api/vendor/withdrawals',{...withdrawForm,amount:Number(withdrawForm.amount)});setWithdrawForm({amount:'',bankName:'',accountNumber:'',accountName:''});await loadVendorWorkspace();flash('Withdrawal request submitted for owner approval.');}catch(e){setError(errorText(e));}}
+  async function requestWithdrawal(e: FormEvent) {
+    e.preventDefault(); setBusy(true); setError('');
+    try {
+      const isCrypto = withdrawForm.withdrawMethod === 'crypto';
+      const payload = isCrypto
+        ? {
+            withdrawMethod: 'crypto',
+            amountUsdt: Number(withdrawForm.amountUsdt),
+            cryptoCoin: withdrawForm.cryptoCoin,
+            cryptoSymbol: withdrawForm.cryptoSymbol,
+            cryptoNetwork: withdrawForm.cryptoNetwork,
+            cryptoAddress: withdrawForm.cryptoAddress.trim(),
+            cryptoMemo: withdrawForm.cryptoMemo.trim(),
+          }
+        : {
+            withdrawMethod: 'bank',
+            amount: Number(withdrawForm.amount),
+            bankName: withdrawForm.bankName.trim(),
+            accountNumber: withdrawForm.accountNumber.trim(),
+            accountName: withdrawForm.accountName.trim(),
+          };
+      await api.post('/api/vendor/withdrawals', payload);
+      setWithdrawForm(curr => ({
+        ...curr,
+        amount: '',
+        amountUsdt: '',
+        bankName: '',
+        accountNumber: '',
+        accountName: '',
+        cryptoAddress: '',
+        cryptoMemo: '',
+      }));
+      await loadVendorWorkspace();
+      flash(isCrypto ? 'Crypto withdrawal request submitted for owner approval.' : 'Withdrawal request submitted for owner approval.');
+    } catch (e) { setError(errorText(e)); }
+    finally { setBusy(false); }
+  }
   async function updateWithdrawal(id:string,status:string){try{await api.put('/api/admin/withdrawals/'+id,{status});await loadAdmin();flash('Withdrawal status updated.');}catch(e){setError(errorText(e));}}
   async function updateAffiliateStatus(id:string,status:string) {
     try { await api.put('/api/admin/affiliates/'+id,{status}); await loadAdmin(); flash('Affiliate status updated.'); }
@@ -3542,19 +3928,55 @@ function App() {
     }
   }
 
-  function renderProductCard(p: Product) {
+  function renderProductCard(p: Product, index = 0) {
     const rating = Number((p as any).averageRating || (p as any).ratingAverage || 0);
     const reviewsTotal = Number((p as any).reviewCount || 0);
-    const hasImage = Boolean(p.images?.[0]) && !failedImages['card:' + p.id];
-    return <article className="product-card" key={p.id} onClick={() => openProduct(p)} onKeyDown={e => { if (e.key === 'Enter') openProduct(p); }} role="button" tabIndex={0}>
-      <div className="product-media">
+    const cardPrimarySrc = p.images?.[0] || p.socialMediaDetails?.screenshots?.[0] || '';
+    const cardSecondarySrc = p.images?.[1] || (p.images?.[0] ? p.socialMediaDetails?.screenshots?.[0] : p.socialMediaDetails?.screenshots?.[1]) || '';
+    const hasImage = Boolean(cardPrimarySrc) && !failedImages['card:' + p.id];
+    const hasAltImage = hasImage && Boolean(cardSecondarySrc) && cardSecondarySrc !== cardPrimarySrc && !failedImages['card-alt:' + p.id];
+    const isAdded = Boolean(recentlyAddedIds[p.id]);
+    const cardStyle = { '--card-index': Math.min(index, 7) } as CSSProperties;
+    const socialSummary = p.category === 'Social Media' && p.socialMediaDetails
+      ? summarizeSocialMediaBadge(p.socialMediaDetails)
+      : '';
+    return <article className="product-card" key={p.id} style={cardStyle} onClick={() => openProduct(p)} onKeyDown={e => { if (e.key === 'Enter') openProduct(p); }} role="button" tabIndex={0}>
+      <div className={hasAltImage ? 'product-media has-alt-image' : 'product-media'}>
         {hasImage
-          ? <img src={p.images[0]} alt={p.name} loading="lazy" referrerPolicy="no-referrer" onError={() => markImageFailed('card:' + p.id)}/>
+          ? <>
+              <img
+                className="product-img-primary"
+                src={cardPrimarySrc}
+                alt={p.name}
+                loading={index < 8 ? 'eager' : 'lazy'}
+                decoding="async"
+                referrerPolicy="no-referrer"
+                onError={() => markImageFailed('card:' + p.id)}
+              />
+              {hasAltImage && (
+                <img
+                  className="product-img-secondary"
+                  src={cardSecondarySrc}
+                  alt=""
+                  aria-hidden="true"
+                  loading="lazy"
+                  decoding="async"
+                  referrerPolicy="no-referrer"
+                  onError={() => markImageFailed('card-alt:' + p.id)}
+                />
+              )}
+            </>
           : <div className="media-placeholder"><Package size={34}/><span>{p.category}</span></div>}
         <button className={favorites.includes(p.id) ? 'favorite-btn saved' : 'favorite-btn'} aria-label={favorites.includes(p.id) ? 'Remove from saved products' : 'Save product'} onClick={e => { e.stopPropagation(); toggleFavorite(p.id); }}>
           <Heart size={16} fill={favorites.includes(p.id) ? 'currentColor' : 'none'}/>
         </button>
         {p.tag && <span className="product-tag">{p.tag}</span>}
+        {p.category === 'Social Media' && p.socialMediaDetails && (
+          <span className="product-social-badge">
+            <SocialPlatformIcon platform={p.socialMediaDetails.platform} size="sm" customName={p.socialMediaDetails.customPlatformName} />
+            <span>{getSocialPlatformMeta(p.socialMediaDetails.platform, p.socialMediaDetails.customPlatformName).name}</span>
+          </span>
+        )}
         {p.stock < 1 && <span className="sold-out">Out of stock</span>}
         {p.videos?.length > 0 && <span className="video-indicator"><PlayCircle size={13}/> Video</span>}
       </div>
@@ -3589,6 +4011,10 @@ function App() {
           })()}
         </div>
         <h3>{p.name}</h3>
+        {socialSummary && <small className="product-social-summary">{socialSummary}</small>}
+        {!socialSummary && p.category !== 'Social Media' && p.categorySpecs && summarizeCategorySpecsLine(p.category, p.categorySpecs, 2) && (
+          <small className="product-spec-summary">{summarizeCategorySpecsLine(p.category, p.categorySpecs, 2)}</small>
+        )}
         {rating > 0 && <small className="product-rating-line"><Star size={13} fill="currentColor"/> {rating.toFixed(1)} <span>({reviewsTotal})</span></small>}
         <div className="product-foot">
           {p.discountActive ? <span className="sale-prices tabular-nums">
@@ -3596,11 +4022,21 @@ function App() {
             <strong>{money(p.price)}</strong>
             <small className="price-usdt-line">≈ {usdtText(p.price)}</small>
           </span> : <div className="product-price-stack tabular-nums"><b>{money(p.price)}</b><small className="price-usdt-line">≈ {usdtText(p.price)}</small></div>}
-          <button disabled={p.stock < 1} onClick={e => { e.stopPropagation(); addToCart(p); }}>
-            <Plus size={15}/> {p.stock < 1 ? 'Sold out' : 'Add'}
+          <button
+            className={isAdded ? 'is-added' : ''}
+            disabled={p.stock < 1}
+            onClick={e => { e.stopPropagation(); addToCart(p); }}
+          >
+            {isAdded ? <><Check size={15}/> Added</> : <><Plus size={15}/> {p.stock < 1 ? 'Sold out' : 'Add'}</>}
           </button>
         </div>
-        <small className="view-details-hint">{p.stock > 0 ? 'In stock · View details' : 'Currently unavailable'}</small>
+        <small className="view-details-hint">
+          {socialSummary
+            ? `${getSocialListingTypeLabel(p.socialMediaDetails?.listingType)} · View proof & link`
+            : (p.isDigital || (p.digitalAssetsMeta && p.digitalAssetsMeta.length > 0))
+              ? `${getDigitalProductSummaryLine(resolveDigitalProductType(p), p.digitalAssetsMeta?.length || 0)} · View details`
+              : (p.stock > 0 ? 'In stock · View details' : 'Currently unavailable')}
+        </small>
       </div>
     </article>;
   }
@@ -3946,13 +4382,26 @@ function App() {
         </div>
 
         {homeTrendingProducts.length ? <>
-          <div className="product-grid">{homeTrendingProducts.map(renderProductCard)}</div>
+          <div className="product-grid">{homeTrendingProducts.map((product, index) => renderProductCard(product, index))}</div>
           <div className="trending-footer-cta">
             <button type="button" className="secondary-btn" onClick={() => navigateCatalog()}>
               Browse Complete Catalog ({approvedProducts.length}) <ArrowRight size={16}/>
             </button>
           </div>
-        </> : <div className="empty-box"><Package size={36}/><h3>No products match your search</h3><p>Clear your search query or explore our complete catalog page.</p><button className="secondary-btn" onClick={() => { setSearch(''); navigateCatalog(); }}>Browse Complete Catalog</button></div>}
+        </> : !catalogReady && !search.trim() ? (
+          <div className="product-grid" aria-busy="true" aria-label="Preparing marketplace listings">
+            {[0, 1, 2, 3].map(slot => (
+              <div className="product-card product-card-skeleton" key={slot}>
+                <div className="product-media" />
+                <div className="product-body">
+                  <div className="skeleton-line short" />
+                  <div className="skeleton-line" />
+                  <div className="skeleton-line mid" />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : <div className="empty-box"><Package size={36}/><h3>No products match your search</h3><p>Clear your search query or explore our complete catalog page.</p><button className="secondary-btn" onClick={() => { setSearch(''); navigateCatalog(); }}>Browse Complete Catalog</button></div>}
       </section>
 
       {shops.length > 0 && (
@@ -4200,7 +4649,20 @@ function App() {
         </div>
       </div>
 
-      {visibleProducts.length ? <div className="product-grid">{visibleProducts.map(renderProductCard)}</div> : <div className="empty-box"><Package size={36}/><h3>No products match these filters</h3><p>Try clearing your search or category filter to view the complete catalog.</p><button className="secondary-btn" onClick={() => { setCategory('All'); setSearch(''); setShowFavoritesOnly(false); }}>Show all products</button></div>}
+      {visibleProducts.length ? <div className="product-grid">{visibleProducts.map((product, index) => renderProductCard(product, index))}</div> : !catalogReady && !search.trim() && category === 'All' ? (
+        <div className="product-grid" aria-busy="true" aria-label="Preparing catalog listings">
+          {[0, 1, 2, 3].map(slot => (
+            <div className="product-card product-card-skeleton" key={slot}>
+              <div className="product-media" />
+              <div className="product-body">
+                <div className="skeleton-line short" />
+                <div className="skeleton-line" />
+                <div className="skeleton-line mid" />
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : <div className="empty-box"><Package size={36}/><h3>No products match these filters</h3><p>Try clearing your search or category filter to view the complete catalog.</p><button className="secondary-btn" onClick={() => { setCategory('All'); setSearch(''); setShowFavoritesOnly(false); }}>Show all products</button></div>}
     </main>}
 
     {page === 'category' && <main className="ydh-container">
@@ -4265,6 +4727,30 @@ function App() {
         </button>)}
       </div>
 
+      {activeCategorySlug === 'social-media' && (
+        <div className="social-filter-bar" role="group" aria-label="Filter by social media platform">
+          <button
+            type="button"
+            className={socialPlatformFilter === 'all' ? 'social-filter-btn is-selected' : 'social-filter-btn'}
+            onClick={() => setSocialPlatformFilter('all')}
+          >
+            <Globe size={14} />
+            <span>All Platforms</span>
+          </button>
+          {POPULAR_SOCIAL_PLATFORMS.filter((pl) => pl.id !== 'other').map((pl) => (
+            <button
+              key={pl.id}
+              type="button"
+              className={socialPlatformFilter === pl.id ? 'social-filter-btn is-selected' : 'social-filter-btn'}
+              onClick={() => setSocialPlatformFilter(pl.id)}
+            >
+              <SocialPlatformIcon platform={pl.id} size="sm" />
+              <span>{pl.name}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
       <div className="catalog-toolbar">
         <span>{visibleProducts.length} {visibleProducts.length === 1 ? 'product' : 'products'} in {activeCategoryMeta.title}</span>
         <div className="catalog-toolbar-controls">
@@ -4283,7 +4769,7 @@ function App() {
         </div>
       </div>
 
-      {visibleProducts.length ? <div className="product-grid">{visibleProducts.map(renderProductCard)}</div> : <div className="empty-box"><Package size={36}/><h3>No listings in {activeCategoryMeta.title} yet</h3><p>Explore the complete marketplace catalog or choose another category above.</p><button className="primary-btn" onClick={() => navigateCatalog()}>Browse Complete Catalog <ArrowRight size={15}/></button></div>}
+      {visibleProducts.length ? <div className="product-grid">{visibleProducts.map((product, index) => renderProductCard(product, index))}</div> : <div className="empty-box"><Package size={36}/><h3>No listings in {activeCategoryMeta.title} yet</h3><p>Explore the complete marketplace catalog or choose another category above.</p><button className="primary-btn" onClick={() => navigateCatalog()}>Browse Complete Catalog <ArrowRight size={15}/></button></div>}
     </main>}
 
     {page === 'affiliate' && (
@@ -4309,6 +4795,13 @@ function App() {
         shareAffiliateProduct={shareAffiliateProduct}
         shareProductToNetwork={shareProductToNetwork}
         money={money}
+        activeCryptoWallets={activeCryptoWallets}
+        activeUsdtRate={activeUsdtRate}
+        cryptoTransferFeeUsdt={activeCryptoFeeUsdt}
+        affiliateCryptoDetails={affiliateCryptoDetails}
+        affiliateCryptoTxHash={affiliateCryptoTxHash}
+        setAffiliateCryptoTxHash={setAffiliateCryptoTxHash}
+        submitAffiliateCryptoTx={submitAffiliateCryptoTx}
       />
     )}
     {page === 'support' && <main className="workspace">
@@ -4336,7 +4829,7 @@ function App() {
     </main>}
     {page === 'orders' && <main className="workspace">
       <button className="back-link" onClick={navigateHome}><ArrowLeft size={16}/> Back to marketplace</button>
-      <div className="workspace-heading"><div><span className="eyebrow">YOUR PURCHASES</span><h1>My Orders & History</h1><p>Every order, item, payment, delivery and refund detail in one place.</p></div><button className="secondary-btn" onClick={loadCustomerOrders} disabled={customerOrdersLoading}>{customerOrdersLoading ? 'Refreshing...' : 'Refresh history'}</button></div>
+      <div className="workspace-heading"><div><span className="eyebrow">YOUR PURCHASES &amp; DIGITAL LIBRARY</span><h1>My Orders &amp; Downloads</h1><p>Track deliveries, open instant eBook and course downloads, or email an extra copy anytime.</p></div><button className="secondary-btn" onClick={loadCustomerOrders} disabled={customerOrdersLoading}>{customerOrdersLoading ? 'Refreshing...' : 'Refresh history'}</button></div>
       {!user ? <div className="panel centered"><h2>Sign in to view your order history</h2><button className="primary-btn" onClick={signIn}>Sign in</button></div> :
       customerOrdersLoading && !customerOrders.length ? <div className="panel centered"><p>Loading your order history...</p></div> :
       customerOrders.length ? customerOrders.map(order => {
@@ -4347,6 +4840,16 @@ function App() {
         return <section className={'panel order-history-card' + (highlightedOrderId === order.id ? ' is-highlighted' : '')} id={'customer-order-' + order.id} key={order.id}>
           <div className="panel-title"><div><span className="eyebrow">ORDER DETAILS</span><h2>{order.orderNumber}</h2><p>Placed {new Date(order.createdAt).toLocaleString()}</p></div><div><span className="status">{order.status}</span><p><span className={'status '+(order.paymentStatus === 'completed' ? 'approved' : order.paymentStatus === 'rejected' ? 'rejected' : 'pending')}>{paymentStatusLabel(order.paymentStatus)}</span></p></div></div>
           <div className="order-history-items"><h3>Items ordered</h3>{order.items.map((item, index) => <div className="manage-row" key={item.productId + '-' + index}><div className="manage-main"><b>{item.name}</b><small>Quantity: {item.quantity}{item.option ? ' · Option: ' + item.option : ''} · Unit price: {money(item.price)}</small></div><b>{money(item.price * item.quantity)}</b></div>)}</div>
+          {order.paymentStatus === 'completed' && Array.isArray(order.digitalDownloads) && order.digitalDownloads.length > 0 && (
+            <CustomerDigitalDownloadsBlock
+              orderId={order.id}
+              orderNumber={order.orderNumber}
+              defaultEmail={order.email || user.email}
+              digitalDownloads={order.digitalDownloads}
+              digitalAccessToken={order.digitalAccessToken}
+              onToast={flash}
+            />
+          )}
           <div className="panel-title"><h3>Order progress</h3><b>{order.status}</b></div>
           {['Cancelled', 'Refunded', 'Returned'].includes(order.status) ? <p className="checkout-note">This order is {order.status.toLowerCase()}.{order.refundStatus ? ' Refund: ' + order.refundStatus + '.' : ''}</p> : <div className="order-progress">{stages.map((stage, index) => <div className={'order-progress-step ' + (currentStage >= index ? 'is-complete' : '')} key={stage}><span>{index + 1}</span><small>{stage}</small></div>)}</div>}
           {order.paymentMethod === 'Crypto' && (
@@ -4532,10 +5035,389 @@ function App() {
         onCancelVendorAnnouncement={cancelVendorAnnouncement}
         onRefreshVendorAnnouncements={loadVendorAnnouncements}
         onOpenMessages={() => void openChatInbox()}
+        activeUsdtRate={activeUsdtRate}
       />
     )}
 
-        {page === 'wallet' && <main className="workspace"><button className="back-link" onClick={navigateHome}><ArrowLeft size={16}/> Back to marketplace</button><div className="workspace-heading"><div><span className="eyebrow">YOUR MONEY</span><h1>My wallet</h1><p>Add money, request a bank withdrawal, or use your balance to pay for marketplace products.</p></div><span className="role-pill">Wallet account</span></div>{!user ? <div className="panel centered"><h2>Sign in to access your wallet</h2><button className="primary-btn" onClick={signIn}>Sign in</button></div> : <><div className="stats-row"><div><small>Available wallet balance</small><b>{money(walletSummary?.balance || 0)}</b></div><div><small>Wallet funding fee</small><b>{money(walletSummary?.topupFee ?? 100)}</b></div><div><small>Withdrawal transfer fee</small><b>{money(settings?.withdrawalFee ?? 100)}</b></div></div><section className="panel"><div className="panel-title"><div><h2>Wallet actions</h2><p>Fund your wallet, request a withdrawal, or refresh the latest balance.</p></div><button className="secondary-btn" onClick={refreshWallet}>Refresh wallet</button></div><div className="hero-buttons"><a className="primary-btn" href="#wallet-fund">Add money</a><a className="secondary-btn" href="#wallet-withdraw">Withdraw money</a></div></section><section className="panel" id="wallet-fund"><h2>Add money to wallet</h2><p className="muted">Enter the exact amount you want credited. Paystack uses a secure hosted checkout and credits your wallet only after server verification. Manual bank transfers remain pending until the owner confirms receipt. The wallet funding fee is fixed at ₦100 for every wallet top-up.</p><form className="product-form" onSubmit={startWalletTopup}><label>Amount to add (₦)<input type="number" min="100" max="5000000" step="1" required value={walletTopupAmount} onChange={e=>setWalletTopupAmount(e.target.value)} placeholder="e.g. 5000"/></label><label>Payment method<select value={walletTopupMethod} onChange={e=>setWalletTopupMethod(e.target.value)}><option value="Paystack" disabled={!paystackReady}>Paystack {paystackReady ? '(Card / Bank / USSD)' : '(not connected — add Paystack Secret Key)'}</option><option value="Bank transfer">Manual bank transfer</option></select></label>{walletTopupMethod==='Paystack' && <label>Email address for Paystack<input type="email" required value={walletTopupEmail || user?.email || ''} onChange={e=>setWalletTopupEmail(e.target.value)} placeholder="name@example.com"/></label>}<div className="full-field checkout-note">Wallet credit: {money(Number(walletTopupAmount)||0)} · Fixed fee: {money(walletSummary?.topupFee ?? 100)} · Total payment: {money((Number(walletTopupAmount)||0)+(walletSummary?.topupFee ?? 100))}</div><button type="submit" className="primary-btn" disabled={walletTopupBusy || !walletTopupAmount || (walletTopupMethod==='Paystack' && !paystackReady)}>{walletTopupBusy ? 'Preparing wallet funding...' : walletTopupMethod==='Paystack' ? 'Continue to Paystack funding' : 'Continue to manual bank funding'}</button></form></section><section className="panel"><div className="panel-title"><div><h2>My wallet top-up requests</h2><p>Pending transfers are not spendable. Completed payments are credited to your wallet.</p></div><button className="secondary-btn" onClick={refreshWallet}>Refresh status</button></div>{walletSummary?.topups?.length ? walletSummary.topups.map((t:any)=><div className="manage-row" key={t.id}><div className="manage-main"><b>{money(t.amount)} wallet credit</b><small>{t.paymentMethod} · Fee {money(t.fee)} · Total paid {money(t.total)} · {new Date(t.createdAt).toLocaleString()}</small><small>Reference: {t.id}{t.paystackReference ? ' · Paystack: '+t.paystackReference : ''}</small></div><span className={'status '+(t.status==='completed'?'approved':'')}>{t.status}</span></div>) : <p className="muted">No wallet top-up requests yet.</p>}</section><section className="panel" id="wallet-withdraw"><h2>Withdraw money to your bank</h2><p className="muted">Enter your bank details and amount. The requested amount plus the displayed transfer fee is reserved from your wallet. The marketplace owner reviews the request and completes the bank transfer manually. If rejected, the full reserved amount and fee are returned to your wallet.</p><form className="product-form" onSubmit={requestCustomerWithdrawal}><label>Amount to receive (₦)<input type="number" min="1000" max="5000000" step="1" required value={customerWithdrawalForm.amount} onChange={e=>setCustomerWithdrawalForm({...customerWithdrawalForm,amount:e.target.value})}/></label><label>Bank name<input required value={customerWithdrawalForm.bankName} onChange={e=>setCustomerWithdrawalForm({...customerWithdrawalForm,bankName:e.target.value})} placeholder="e.g. Moniepoint"/></label><label>10-digit account number<input required inputMode="numeric" pattern="[0-9]{10}" maxLength={10} value={customerWithdrawalForm.accountNumber} onChange={e=>setCustomerWithdrawalForm({...customerWithdrawalForm,accountNumber:e.target.value.replace(/\D/g,'').slice(0,10)})}/></label><label>Account name<input required value={customerWithdrawalForm.accountName} onChange={e=>setCustomerWithdrawalForm({...customerWithdrawalForm,accountName:e.target.value})}/></label><div className="full-field checkout-note">Amount to receive: {money(Number(customerWithdrawalForm.amount)||0)} · Fee: {money(settings?.withdrawalFee ?? 100)} · Total wallet debit: {money((Number(customerWithdrawalForm.amount)||0)+(settings?.withdrawalFee ?? 100))}</div><button type="submit" className="primary-btn" disabled={customerWithdrawalBusy || !customerWithdrawalForm.amount}>{customerWithdrawalBusy ? 'Submitting withdrawal request...' : 'Submit withdrawal request'}</button></form><h3>My withdrawal requests</h3>{customerWithdrawals.length ? customerWithdrawals.map((w:any)=><div className="manage-row" key={w.id}><div className="manage-main"><b>{money(w.amount)} requested · Fee {money(w.fee)}</b><small>{w.bankName} · {w.accountNumber} · {w.accountName}</small><small>{new Date(w.createdAt).toLocaleString()}</small></div><span className={'status '+(w.status==='paid'?'approved':w.status)}>{w.status}</span></div>) : <p className="muted">No withdrawal requests yet.</p>}</section><section className="panel"><h2>Wallet transaction history</h2>{walletSummary?.transactions?.length ? walletSummary.transactions.map((t:any)=><div className="manage-row" key={t.id}><div className="manage-main"><b>{t.description}</b><small>{new Date(t.createdAt).toLocaleString()} · {t.type} · Ref: {t.reference}</small></div><b>{t.amount>0?'+':''}{money(t.amount)}</b></div>) : <p className="muted">No wallet transactions yet.</p>}</section></>}</main>}
+        {page === 'wallet' && (() => {
+          const selectedTopupWallet = activeCryptoWallets.find(w => w.id === walletTopupCryptoWalletId) || activeCryptoWallets[0] || null;
+          const topupBreakdown = calculateCryptoWalletTopupBreakdown({
+            ngnAmount: Number(walletTopupAmount) || 0,
+            usdtNgnRate: activeUsdtRate,
+            feeUsdt: CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT,
+          });
+          const custWithdrawMethod = customerWithdrawalForm.withdrawMethod === 'crypto' ? 'crypto' : 'bank';
+          const custQuote = resolveCustomerWithdrawalQuote({
+            method: custWithdrawMethod,
+            amountNgn: customerWithdrawalForm.amount,
+            amountUsdt: customerWithdrawalForm.amountUsdt,
+            usdtNgnRate: activeUsdtRate,
+          });
+          const custCryptoNetworks = PRESET_CRYPTO_NETWORKS.filter(p => p.symbol === 'USDT' || p.symbol === 'USDC');
+          return (
+            <main className="workspace">
+              <button className="back-link" onClick={navigateHome}><ArrowLeft size={16}/> Back to marketplace</button>
+              <div className="workspace-heading">
+                <div>
+                  <span className="eyebrow">YOUR MONEY</span>
+                  <h1>My wallet</h1>
+                  <p>Fund your wallet with Naira or USDT Crypto, pay for marketplace products, or withdraw to your bank or crypto wallet.</p>
+                </div>
+                <span className="role-pill">Wallet account</span>
+              </div>
+              {!user ? (
+                <div className="panel centered"><h2>Sign in to access your wallet</h2><button className="primary-btn" onClick={signIn}>Sign in</button></div>
+              ) : (
+                <>
+                  <div className="stats-row tabular-nums">
+                    <div><small>Available wallet balance</small><b>{money(walletSummary?.balance || 0)}</b><small className="muted">≈ {usdtText(walletSummary?.balance || 0)}</small></div>
+                    <div><small>Wallet funding fee</small><b>{money(walletSummary?.topupFee ?? 100)} Bank · {CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT} USDT Crypto</b></div>
+                    <div><small>Customer withdrawal limits &amp; fees</small><b>{money(CUSTOMER_NGN_WITHDRAWAL_FEE)} Bank (max {money(CUSTOMER_NGN_WITHDRAWAL_MAX)}) · {CUSTOMER_CRYPTO_WITHDRAWAL_FEE_USDT} USDT Crypto (max {CRYPTO_WITHDRAWAL_MAX_USDT} USDT)</b></div>
+                  </div>
+                  <section className="panel">
+                    <div className="panel-title">
+                      <div><h2>Wallet actions</h2><p>Fund your wallet, request a Naira or Crypto withdrawal, or refresh your live balance.</p></div>
+                      <button className="secondary-btn" onClick={refreshWallet}>Refresh wallet</button>
+                    </div>
+                    <div className="hero-buttons">
+                      <a className="primary-btn" href="#wallet-fund">Add money</a>
+                      <a className="secondary-btn" href="#wallet-withdraw">Withdraw money</a>
+                    </div>
+                  </section>
+
+                  <section className="panel" id="wallet-fund">
+                    <h2>Add money to wallet</h2>
+                    <p className="muted">
+                      Choose Paystack, manual bank transfer (₦100 fee), or Cryptocurrency ({CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT}.00 USDT fee).
+                      Manual transfers and crypto deposits credit after admin confirmation.
+                    </p>
+                    <form className="product-form" onSubmit={startWalletTopup}>
+                      <label>
+                        Amount to credit (₦)
+                        <input type="number" min="100" max="5000000" step="1" required value={walletTopupAmount} onChange={e=>setWalletTopupAmount(e.target.value)} placeholder="e.g. 5000"/>
+                      </label>
+                      <label>
+                        Payment method
+                        <select value={walletTopupMethod} onChange={e=>setWalletTopupMethod(e.target.value)}>
+                          <option value="Paystack" disabled={!paystackReady}>Paystack {paystackReady ? '(Card / Bank / USSD)' : '(not connected — add Paystack Secret Key)'}</option>
+                          <option value="Bank transfer">Manual bank transfer (₦100 fee)</option>
+                          {activeCryptoWallets.length > 0 ? (
+                            <option value="Crypto">Cryptocurrency ({[...new Set(activeCryptoWallets.map((w) => w.symbol))].join(' / ')}) · +{CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT}.00 USDT fee</option>
+                          ) : (
+                            <option value="Crypto" disabled>Cryptocurrency — awaiting admin wallet setup</option>
+                          )}
+                        </select>
+                      </label>
+                      {walletTopupMethod === 'Paystack' && (
+                        <label>
+                          Email address for Paystack
+                          <input type="email" required value={walletTopupEmail || user?.email || ''} onChange={e=>setWalletTopupEmail(e.target.value)} placeholder="name@example.com"/>
+                        </label>
+                      )}
+                      {walletTopupMethod === 'Crypto' && activeCryptoWallets.length > 0 && (
+                        <div className="full-field checkout-crypto-box">
+                          <div className="checkout-crypto-rate-summary tabular-nums">
+                            <div>
+                              <span>Exchange rate: 1 USDT = ₦{topupBreakdown.usdtNgnRate.toLocaleString('en-NG')}</span>
+                              <span>Wallet credit: {formatUsdt(topupBreakdown.depositUsdt)} + Crypto fee: {formatUsdt(topupBreakdown.feeUsdt)}</span>
+                            </div>
+                            <div className="checkout-crypto-due-row">
+                              <strong>Exact total to send: {formatUsdt(topupBreakdown.totalUsdt)}</strong>
+                            </div>
+                          </div>
+                          <div className="checkout-crypto-head"><b><Coins size={15}/> Choose receiving network</b></div>
+                          <div className="checkout-crypto-grid">
+                            {activeCryptoWallets.map((w) => (
+                              <button
+                                type="button"
+                                key={w.id}
+                                className={'checkout-crypto-option' + (selectedTopupWallet?.id === w.id ? ' selected' : '')}
+                                onClick={() => setWalletTopupCryptoWalletId(w.id)}
+                              >
+                                <b>{w.symbol}</b>
+                                <span>{w.network}</span>
+                              </button>
+                            ))}
+                          </div>
+                          {selectedTopupWallet && (
+                            <CryptoWalletQrPanel
+                              address={selectedTopupWallet.address}
+                              coin={selectedTopupWallet.coin}
+                              symbol={selectedTopupWallet.symbol}
+                              network={selectedTopupWallet.network}
+                              amountUsdt={topupBreakdown.totalUsdt > 0 ? topupBreakdown.totalUsdt : undefined}
+                              instructions={selectedTopupWallet.instructions}
+                              defaultMode="qr"
+                              compact
+                              onCopied={flash}
+                            />
+                          )}
+                          <label className="checkout-crypto-hash-field">
+                            Transaction hash / TXID (optional — you can paste after sending)
+                            <input
+                              maxLength={140}
+                              value={walletTopupCryptoTxHash}
+                              onChange={e => setWalletTopupCryptoTxHash(e.target.value)}
+                              placeholder="Paste TXID if you have already transferred"
+                            />
+                          </label>
+                        </div>
+                      )}
+                      <div className="full-field checkout-note tabular-nums">
+                        {walletTopupMethod === 'Crypto' ? (
+                          <>
+                            Wallet credit: <b>{money(Number(walletTopupAmount)||0)}</b> ({formatUsdt(topupBreakdown.depositUsdt)}) · Fixed crypto fee: <b>{formatUsdt(CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT)}</b> · Total to send: <strong>{formatUsdt(topupBreakdown.totalUsdt)}</strong>
+                          </>
+                        ) : (
+                          <>
+                            Wallet credit: {money(Number(walletTopupAmount)||0)} · Fixed fee: {money(walletSummary?.topupFee ?? 100)} · Total payment: {money((Number(walletTopupAmount)||0)+(walletSummary?.topupFee ?? 100))}
+                          </>
+                        )}
+                      </div>
+                      <button type="submit" className="primary-btn" disabled={walletTopupBusy || !walletTopupAmount || (walletTopupMethod==='Paystack' && !paystackReady)}>
+                        {walletTopupBusy
+                          ? 'Preparing wallet funding...'
+                          : walletTopupMethod === 'Paystack'
+                            ? 'Continue to Paystack funding'
+                            : walletTopupMethod === 'Crypto'
+                              ? 'Continue to crypto wallet funding'
+                              : 'Continue to manual bank funding'}
+                      </button>
+                    </form>
+                  </section>
+
+                  <section className="panel">
+                    <div className="panel-title">
+                      <div><h2>My wallet top-up requests</h2><p>Pending transfers and crypto deposits credit automatically after verification.</p></div>
+                      <button className="secondary-btn" onClick={refreshWallet}>Refresh status</button>
+                    </div>
+                    {walletSummary?.topups?.length ? walletSummary.topups.map((t:any)=>(
+                      <div className="manage-row-stack" key={t.id}>
+                        <div className="manage-row tabular-nums">
+                          <div className="manage-main">
+                            <b>{money(t.amount)} wallet credit{t.paymentMethod === 'Crypto' && t.totalUsdt ? ` · ${formatUsdt(Number(t.totalUsdt))}` : ''}</b>
+                            <small>
+                              {t.paymentMethod}
+                              {t.paymentMethod === 'Crypto'
+                                ? ` · ${t.cryptoSymbol || 'USDT'} (${t.cryptoNetwork || ''}) · Fee ${formatUsdt(Number(t.feeUsdt ?? CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT))} · Deposit ${formatUsdt(Number(t.depositUsdt || 0))}`
+                                : ` · Fee ${money(t.fee)} · Total paid ${money(t.total)}`}
+                              {' · '}{new Date(t.createdAt).toLocaleString()}
+                            </small>
+                            <small>
+                              Reference: {t.id}
+                              {t.paystackReference ? ' · Paystack: ' + t.paystackReference : ''}
+                              {t.cryptoTxHash ? ' · TX hash: ' + t.cryptoTxHash : ''}
+                            </small>
+                          </div>
+                          <span className={'status '+(t.status==='completed'?'approved':t.status==='rejected'?'rejected':'pending')}>{t.status}</span>
+                        </div>
+                        {t.paymentMethod === 'Crypto' && t.status === 'pending' && (
+                          <div className="wallet-crypto-tx-inline">
+                            <input
+                              type="text"
+                              maxLength={140}
+                              aria-label={`Transaction hash for top-up ${t.id}`}
+                              value={walletCryptoTxDrafts[t.id] ?? ''}
+                              onChange={e => setWalletCryptoTxDrafts(prev => ({ ...prev, [t.id]: e.target.value }))}
+                              placeholder={t.cryptoTxHash ? `Update TX hash (current: ${t.cryptoTxHash})` : 'Paste your blockchain TX hash / TXID'}
+                            />
+                            <button
+                              type="button"
+                              className="secondary-btn"
+                              disabled={walletCryptoTxBusyId === t.id}
+                              onClick={() => void submitWalletTopupCryptoTx(t.id)}
+                            >
+                              {walletCryptoTxBusyId === t.id ? 'Saving...' : t.cryptoTxHash ? 'Update TX hash' : 'Submit TX hash'}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )) : <p className="muted">No wallet top-up requests yet.</p>}
+                  </section>
+
+                  <section className="panel" id="wallet-withdraw">
+                    <h2>Withdraw money from wallet</h2>
+                    <p className="muted">
+                      Choose Naira bank transfer (₦{CUSTOMER_NGN_WITHDRAWAL_FEE} fee, max {money(CUSTOMER_NGN_WITHDRAWAL_MAX)} per request) or USDT cryptocurrency ({CUSTOMER_CRYPTO_WITHDRAWAL_FEE_USDT} USDT fee, max {CRYPTO_WITHDRAWAL_MAX_USDT} USDT per request). Reserved funds return to your wallet if rejected.
+                    </p>
+                    <div className="withdraw-method-tabs" role="tablist" aria-label="Customer withdrawal method">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={custWithdrawMethod === 'bank'}
+                        className={'withdraw-method-tab' + (custWithdrawMethod === 'bank' ? ' is-active' : '')}
+                        onClick={() => setCustomerWithdrawalForm({ ...customerWithdrawalForm, withdrawMethod: 'bank' })}
+                      >
+                        <b>Naira Bank Transfer</b>
+                        <small>Fee {money(CUSTOMER_NGN_WITHDRAWAL_FEE)} · Max {money(CUSTOMER_NGN_WITHDRAWAL_MAX)}</small>
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={custWithdrawMethod === 'crypto'}
+                        className={'withdraw-method-tab' + (custWithdrawMethod === 'crypto' ? ' is-active' : '')}
+                        onClick={() => setCustomerWithdrawalForm({ ...customerWithdrawalForm, withdrawMethod: 'crypto' })}
+                      >
+                        <b>USDT Cryptocurrency</b>
+                        <small>Fee {CUSTOMER_CRYPTO_WITHDRAWAL_FEE_USDT} USDT · Max {CRYPTO_WITHDRAWAL_MAX_USDT} USDT</small>
+                      </button>
+                    </div>
+
+                    <form className="product-form" onSubmit={requestCustomerWithdrawal}>
+                      {custWithdrawMethod === 'bank' ? (
+                        <>
+                          <label>
+                            Amount to receive (₦)
+                            <input
+                              type="number"
+                              min={CUSTOMER_NGN_WITHDRAWAL_MIN}
+                              max={CUSTOMER_NGN_WITHDRAWAL_MAX}
+                              step="1"
+                              required
+                              value={customerWithdrawalForm.amount}
+                              onChange={e => setCustomerWithdrawalForm({ ...customerWithdrawalForm, amount: e.target.value })}
+                              placeholder={`${CUSTOMER_NGN_WITHDRAWAL_MIN} – ${CUSTOMER_NGN_WITHDRAWAL_MAX}`}
+                            />
+                            <small>Min {money(CUSTOMER_NGN_WITHDRAWAL_MIN)} · Max {money(CUSTOMER_NGN_WITHDRAWAL_MAX)} per request</small>
+                          </label>
+                          <label>
+                            Bank name
+                            <input required value={customerWithdrawalForm.bankName} onChange={e => setCustomerWithdrawalForm({ ...customerWithdrawalForm, bankName: e.target.value })} placeholder="e.g. Moniepoint"/>
+                          </label>
+                          <label>
+                            10-digit account number
+                            <input required inputMode="numeric" pattern="[0-9]{10}" maxLength={10} value={customerWithdrawalForm.accountNumber} onChange={e => setCustomerWithdrawalForm({ ...customerWithdrawalForm, accountNumber: e.target.value.replace(/\D/g, '').slice(0, 10) })} placeholder="0123456789"/>
+                          </label>
+                          <label>
+                            Account name
+                            <input required value={customerWithdrawalForm.accountName} onChange={e => setCustomerWithdrawalForm({ ...customerWithdrawalForm, accountName: e.target.value })} placeholder="Account holder name"/>
+                          </label>
+                          <div className="full-field checkout-note tabular-nums">
+                            {custQuote.ok ? (
+                              <>
+                                Amount to receive: <b>{money(custQuote.quote.amountNgn)}</b> · Customer Naira fee: <b>{money(CUSTOMER_NGN_WITHDRAWAL_FEE)}</b> · Total wallet debit: <strong>{money(custQuote.quote.totalDebitedNgn)}</strong>
+                              </>
+                            ) : (
+                              <>Enter between {money(CUSTOMER_NGN_WITHDRAWAL_MIN)} and {money(CUSTOMER_NGN_WITHDRAWAL_MAX)}. Customer Naira withdrawal fee: <b>{money(CUSTOMER_NGN_WITHDRAWAL_FEE)}</b>.</>
+                            )}
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <label>
+                            Amount to receive (USDT)
+                            <input
+                              type="number"
+                              min={CUSTOMER_CRYPTO_WITHDRAWAL_MIN_USDT}
+                              max={CRYPTO_WITHDRAWAL_MAX_USDT}
+                              step="0.01"
+                              required
+                              value={customerWithdrawalForm.amountUsdt}
+                              onChange={e => setCustomerWithdrawalForm({ ...customerWithdrawalForm, amountUsdt: e.target.value })}
+                              placeholder={`${CUSTOMER_CRYPTO_WITHDRAWAL_MIN_USDT}.00 – ${CRYPTO_WITHDRAWAL_MAX_USDT}.00`}
+                            />
+                            <small>Min {CUSTOMER_CRYPTO_WITHDRAWAL_MIN_USDT} USDT · Max {CRYPTO_WITHDRAWAL_MAX_USDT} USDT per request</small>
+                          </label>
+                          <label>
+                            Receiving coin &amp; network
+                            <select
+                              required
+                              value={`${customerWithdrawalForm.cryptoSymbol || 'USDT'}::${customerWithdrawalForm.cryptoNetwork || 'TRC-20 (Tron)'}`}
+                              onChange={e => {
+                                const [sym, net] = e.target.value.split('::');
+                                const preset = custCryptoNetworks.find(p => p.symbol === sym && p.network === net);
+                                setCustomerWithdrawalForm({
+                                  ...customerWithdrawalForm,
+                                  cryptoCoin: preset?.coin || 'Tether USD',
+                                  cryptoSymbol: sym || 'USDT',
+                                  cryptoNetwork: net || 'TRC-20 (Tron)',
+                                });
+                              }}
+                            >
+                              {custCryptoNetworks.map(opt => (
+                                <option key={`${opt.symbol}-${opt.network}`} value={`${opt.symbol}::${opt.network}`}>
+                                  {opt.symbol} · {opt.network}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="full-field">
+                            Destination wallet address ({customerWithdrawalForm.cryptoSymbol || 'USDT'} · {customerWithdrawalForm.cryptoNetwork || 'TRC-20 (Tron)'})
+                            <input
+                              required
+                              minLength={16}
+                              maxLength={160}
+                              value={customerWithdrawalForm.cryptoAddress}
+                              onChange={e => setCustomerWithdrawalForm({ ...customerWithdrawalForm, cryptoAddress: e.target.value.trim() })}
+                              placeholder="Paste your receiving USDT wallet address carefully"
+                            />
+                          </label>
+                          <label className="full-field">
+                            Tag / Memo (optional)
+                            <input
+                              maxLength={64}
+                              value={customerWithdrawalForm.cryptoMemo}
+                              onChange={e => setCustomerWithdrawalForm({ ...customerWithdrawalForm, cryptoMemo: e.target.value })}
+                              placeholder="Optional network tag"
+                            />
+                          </label>
+                          <div className="full-field crypto-withdraw-summary tabular-nums">
+                            {custQuote.ok ? (
+                              <>
+                                <div><span>Amount you receive</span><b>{formatUsdt(custQuote.quote.amountUsdt)} (≈ {money(custQuote.quote.amountNgn)})</b></div>
+                                <div><span>Customer crypto withdrawal fee</span><b>+{formatUsdt(custQuote.quote.feeUsdt)} (≈ {money(custQuote.quote.feeNgn)})</b></div>
+                                <div className="crypto-withdraw-net"><span>Total wallet debit</span><strong>{formatUsdt(custQuote.quote.totalDebitedUsdt)} ({money(custQuote.quote.totalDebitedNgn)})</strong></div>
+                                <small>Rate: 1 USDT = ₦{activeUsdtRate.toLocaleString('en-NG')} · Max {CRYPTO_WITHDRAWAL_MAX_USDT} USDT per request.</small>
+                              </>
+                            ) : (
+                              <small>Enter between {CUSTOMER_CRYPTO_WITHDRAWAL_MIN_USDT} and {CRYPTO_WITHDRAWAL_MAX_USDT} USDT. Customer crypto withdrawal fee is {CUSTOMER_CRYPTO_WITHDRAWAL_FEE_USDT} USDT.</small>
+                            )}
+                          </div>
+                        </>
+                      )}
+                      <button
+                        type="submit"
+                        className="primary-btn"
+                        disabled={customerWithdrawalBusy || (custWithdrawMethod === 'bank' ? !customerWithdrawalForm.amount : !customerWithdrawalForm.amountUsdt)}
+                      >
+                        {customerWithdrawalBusy ? 'Submitting withdrawal request...' : custWithdrawMethod === 'crypto' ? 'Submit crypto withdrawal' : 'Submit bank withdrawal'}
+                      </button>
+                    </form>
+
+                    <h3>My withdrawal requests</h3>
+                    {customerWithdrawals.length ? customerWithdrawals.map((w:any) => {
+                      const isCryptoW = String(w.withdrawMethod || 'bank') === 'crypto';
+                      return (
+                        <div className="manage-row tabular-nums" key={w.id}>
+                          <div className="manage-main">
+                            {isCryptoW ? (
+                              <>
+                                <b>{formatUsdt(Number(w.amountUsdt || 0))} requested · Fee {formatUsdt(Number(w.feeUsdt || CUSTOMER_CRYPTO_WITHDRAWAL_FEE_USDT))}</b>
+                                <small>CRYPTO ({w.cryptoSymbol || 'USDT'} · {w.cryptoNetwork}) · {w.cryptoAddress} · Debited {money(w.totalDebited || w.amount)}</small>
+                              </>
+                            ) : (
+                              <>
+                                <b>{money(w.amount)} requested · Fee {money(w.fee)}</b>
+                                <small>{w.bankName} · {w.accountNumber} · {w.accountName}</small>
+                              </>
+                            )}
+                            <small>{new Date(w.createdAt).toLocaleString()}</small>
+                          </div>
+                          <span className={'status '+(w.status==='paid'?'approved':w.status==='rejected'?'rejected':'pending')}>{w.status}</span>
+                        </div>
+                      );
+                    }) : <p className="muted">No withdrawal requests yet.</p>}
+                  </section>
+
+                  <section className="panel">
+                    <h2>Wallet transaction history</h2>
+                    {walletSummary?.transactions?.length ? walletSummary.transactions.map((t:any)=><div className="manage-row tabular-nums" key={t.id}><div className="manage-main"><b>{t.description}</b><small>{new Date(t.createdAt).toLocaleString()} · {t.type} · Ref: {t.reference}</small></div><b>{t.amount>0?'+':''}{money(t.amount)}</b></div>) : <p className="muted">No wallet transactions yet.</p>}
+                  </section>
+                </>
+              )}
+            </main>
+          );
+        })()}
 
     {page === 'admin' && <main className="workspace">
       <button className="back-link" onClick={navigateHome}><ArrowLeft size={16}/> Back to marketplace</button>
@@ -5157,7 +6039,7 @@ function App() {
         </div>
         <h3>Affiliate registration applicants</h3>
         <p className="muted">Review applicant details and approve, reject or suspend affiliate accounts. Registration payment status is shown when supplied by the registration system.</p>
-        {affiliateData.affiliates?.length ? affiliateData.affiliates.map((a:any)=><div className="manage-row" key={a.id}><div className="manage-main"><b>{a.fullName || a.name || a.email || 'Affiliate applicant'}</b><small>{a.email || 'No email'} · {a.phone || 'No phone'} · WhatsApp {a.whatsapp || 'Not provided'}</small><small>{a.address || ''} {a.city || ''} {a.state || ''} · Promotion: {a.promotionMethod || 'Not supplied'}</small><small>Applied {a.createdAt ? new Date(a.createdAt).toLocaleString() : 'Date not recorded'} · Payment: {a.registrationPaymentStatus || a.paymentStatus || 'Not recorded'} · Method: {a.registrationPaymentMethod || 'Not selected'} · Fee {money(Number(a.registrationFee || 2000))}</small></div><span className={'status '+(a.status==='approved'?'approved':a.status==='rejected'?'rejected':a.status==='suspended'?'suspended':'pending')}>{a.status || 'pending'}</span>{a.registrationPaymentMethod==='Bank transfer' && a.registrationPaymentStatus==='pending_confirmation' && <button className="primary-btn" onClick={async()=>{try{await api.post('/api/admin/affiliates/'+a.id+'/confirm-transfer',{});await loadAdmin();flash('Affiliate transfer confirmed.');}catch(e){setError(errorText(e));}}}>Confirm received transfer</button>}<select aria-label={'Affiliate status for '+(a.email||a.id)} value={a.status || 'pending'} onChange={e=>updateAffiliateStatus(a.id,e.target.value)}><option value="pending">Pending review</option><option value="approved" disabled={a.registrationPaymentStatus!=='paid'}>Approve affiliate</option><option value="rejected">Reject application</option><option value="suspended">Suspend affiliate</option></select></div>) : <div className="chart-empty compact"><Users size={27}/><b>No affiliate applications yet</b><small>New applications will appear here when the affiliate registration form is connected.</small></div>}
+        {affiliateData.affiliates?.length ? affiliateData.affiliates.map((a:any)=><div className="manage-row" key={a.id}><div className="manage-main"><b>{a.fullName || a.name || a.email || 'Affiliate applicant'}</b><small>{a.email || 'No email'} · {a.phone || 'No phone'} · WhatsApp {a.whatsapp || 'Not provided'}</small><small>{a.address || ''} {a.city || ''} {a.state || ''} · Promotion: {a.promotionMethod || 'Not supplied'}</small><small>Applied {a.createdAt ? new Date(a.createdAt).toLocaleString() : 'Date not recorded'} · Payment: {a.registrationPaymentStatus || a.paymentStatus || 'Not recorded'} · Method: {a.registrationPaymentMethod || 'Not selected'} · Fee {money(Number(a.registrationFee || 2000))}{a.registrationPaymentMethod==='Crypto' && a.cryptoTotalUsdt ? ` · ${formatUsdt(Number(a.cryptoTotalUsdt))} (${a.cryptoSymbol || 'USDT'} · ${a.cryptoNetwork || ''})` : ''}</small>{a.cryptoTxHash && <small>Crypto TX hash: <b className="word-break-all">{a.cryptoTxHash}</b></small>}</div><span className={'status '+(a.status==='approved'?'approved':a.status==='rejected'?'rejected':a.status==='suspended'?'suspended':'pending')}>{a.status || 'pending'}</span>{['Bank transfer','Crypto'].includes(a.registrationPaymentMethod) && a.registrationPaymentStatus==='pending_confirmation' && <button className="primary-btn" onClick={async()=>{try{await api.post('/api/admin/affiliates/'+a.id+'/confirm-transfer',{});await loadAdmin();flash(a.registrationPaymentMethod==='Crypto' ? 'Affiliate crypto payment confirmed.' : 'Affiliate transfer confirmed.');}catch(e){setError(errorText(e));}}}>{a.registrationPaymentMethod==='Crypto' ? 'Confirm crypto payment' : 'Confirm received transfer'}</button>}<select aria-label={'Affiliate status for '+(a.email||a.id)} value={a.status || 'pending'} onChange={e=>updateAffiliateStatus(a.id,e.target.value)}><option value="pending">Pending review</option><option value="approved" disabled={a.registrationPaymentStatus!=='paid'}>Approve affiliate</option><option value="rejected">Reject application</option><option value="suspended">Suspend affiliate</option></select></div>) : <div className="chart-empty compact"><Users size={27}/><b>No affiliate applications yet</b><small>New applications will appear here when the affiliate registration form is connected.</small></div>}
         <h3>Affiliate sales &amp; commission records</h3>
         {affiliateData.commissions?.length ? affiliateData.commissions.map((c:any)=><div className="manage-row" key={c.id}><div className="manage-main"><b>{c.affiliateName || c.affiliateEmail || 'Affiliate'} · {c.productName || 'Product sale'}</b><small>Order {c.orderNumber || c.orderId || 'Not recorded'} · Sale {money(Number(c.saleAmount||0))} · Rate {Number(c.commissionPercent||0)}% · {c.createdAt ? new Date(c.createdAt).toLocaleString() : ''}</small></div><b>{money(Number(c.commissionAmount||0))}</b><span className={'status '+(c.status==='paid'?'approved':'pending')}>{c.status || 'pending'}</span></div>) : <p className="muted">No affiliate-attributed sales or commission records yet.</p>}
         <h3>Affiliate withdrawal requests</h3>
@@ -5169,14 +6051,14 @@ function App() {
       {canAdmin('products', 'view') && (
       <>
       {(canAdmin('products', 'create') || (editing && canAdmin('products', 'edit'))) && (
-      <section className="panel" id="admin-products"><div className="panel-title" id="product-editor"><div><h2>{editing ? 'Edit marketplace product' : 'Add a product to Yakaji Digital Hub'}</h2><p>Publish products directly to the marketplace. Add photos, videos, options and stock.</p></div>{editing && <button className="secondary-btn" onClick={startNewProduct}>Cancel edit</button>}</div><form className="product-form" onSubmit={saveProduct}><label>Product name<input required value={draft.name} onChange={e => setDraft({...draft,name:e.target.value})} placeholder="Enter product name"/></label><label>Category<select value={draft.category} onChange={e => setDraft({...draft,category:e.target.value})}>{categories.map(x=><option key={x}>{x}</option>)}</select></label><label>Standard price (₦)<input required type="number" min="1" value={draft.price} onChange={e => setDraft({...draft,price:e.target.value})}/></label>
+      <section className="panel" id="admin-products"><div className="panel-title" id="product-editor"><div><h2>{editing ? 'Edit marketplace product' : 'Add a product to Yakaji Digital Hub'}</h2><p>Publish products directly to the marketplace. Add photos, videos, social media profiles, category specs, eBooks, course files, options and stock.</p></div>{editing && <button className="secondary-btn" onClick={startNewProduct}>Cancel edit</button>}</div><form className="product-form" onSubmit={saveProduct}><label>Product name<input required value={draft.name} onChange={e => setDraft({...draft,name:e.target.value})} placeholder="Enter product name"/></label><label>Category<select value={draft.category} onChange={e => { const nextCategory = e.target.value; setDraft(current => ({ ...current, category: nextCategory, ...(nextCategory === 'Social Media' && !current.socialMediaDetails ? { socialMediaDetails: createDefaultSocialMediaDetails() } : {}), ...(!editing && current.digitalAssets.length === 0 ? { digitalProductType: getDefaultDigitalProductType(nextCategory) } : {}) })); }}>{categories.map(x=><option key={x}>{x}</option>)}</select></label><label>Standard price (₦)<input required type="number" min="1" value={draft.price} onChange={e => setDraft({...draft,price:e.target.value})}/></label>
         <label>Discount method<select value={draft.discountMode} onChange={e=>setDraft({...draft,discountMode:e.target.value,discountValue:''})}><option value="none">No discount</option><option value="manual">Enter discount price</option><option value="percentage">Enter discount percentage</option></select></label>
         {draft.discountMode !== 'none' && <label>{draft.discountMode === 'manual' ? 'Discount price (₦)' : 'Discount percentage (%)'}<input required type="number" min="1" max={draft.discountMode === 'percentage' ? 99 : undefined} step="1" value={draft.discountValue} onChange={e=>setDraft({...draft,discountValue:e.target.value})}/><small>{draft.discountMode === 'manual' ? 'Enter the exact sale price. It must be lower than the standard price.' : 'The sale price will be calculated automatically from the standard price.'}</small></label>}
-        {draft.discountMode !== 'none' && <><label>Discount starts (optional)<input type="datetime-local" value={draft.discountStartAt} onChange={e=>setDraft({...draft,discountStartAt:e.target.value})}/></label><label>Discount ends (optional)<input type="datetime-local" value={draft.discountEndAt} onChange={e=>setDraft({...draft,discountEndAt:e.target.value})}/></label></>}<label>Available stock<input required type="number" min="0" value={draft.stock} onChange={e => setDraft({...draft,stock:e.target.value})}/></label><label>Product label<input value={draft.tag} onChange={e => setDraft({...draft,tag:e.target.value})} placeholder="New / Popular / Sale"/></label><label>Options / variations<input value={draft.options} onChange={e => setDraft({...draft,options:e.target.value})} placeholder="Small, Medium, Large or Basic, Pro"/></label><label>Affiliate commission (%)<input type="number" required min="0" max="25" step="1" value={draft.affiliateCommissionPercent} onChange={e => setDraft({...draft,affiliateCommissionPercent:e.target.value})}/><small>Choose 0% to disable affiliate earnings, or 5%–25% to pay an affiliate on verified sales.</small></label>{isPrimaryOwner && <label>Marketplace commission (%)<input type="number" min="0" max="100" step="0.1" value={draft.marketplaceCommissionPercent} onChange={e=>setDraft({...draft,marketplaceCommissionPercent:e.target.value})} placeholder={'Use marketplace default: '+(settings?.commissionPercent ?? 8)+'%'}/><small>Owner only. Leave blank to use the current marketplace default of {settings?.commissionPercent ?? 8}%.</small></label>}<label className="full-field">Description<textarea required rows={3} value={draft.description} onChange={e => setDraft({...draft,description:e.target.value})} placeholder="Describe the product clearly"/></label><label className="full-field upload-field"><span><ImagePlus/> Product images and videos (optional when editing)</span><input type="file" multiple accept="image/*,video/mp4,video/webm,video/quicktime" onChange={e => setSelectedFiles(Array.from(e.target.files || []))}/><small>Choose new photos or videos to add. Existing media stays unless you remove it below. Images up to 8MB and videos up to 30MB each.</small>{selectedFiles.length > 0 && <b>{selectedFiles.length} new file(s) selected</b>}{(draft.images.length + draft.videos.length > 0) && <small>{draft.images.length} saved image(s), {draft.videos.length} saved video(s)</small>}</label>{editing && draft.id && <div className="full-field product-media-editor"><b>Current product photos</b><div className="product-media-edit-grid">{(products.find(p=>p.id===draft.id)?.images || []).map((src,index)=><div className="product-media-edit-item" key={draft.images[index] || index}><img src={src} alt={'Product photo '+(index+1)}/><button type="button" className="danger-icon" onClick={()=>setDraft(current=>({...current,images:current.images.filter((_,i)=>i!==index)}))}>Remove photo</button></div>)}</div><small>Photo changes are optional. Removing a photo updates the product gallery when you save.</small></div>}<button className="primary-btn" disabled={busy}>{busy ? 'Saving product...' : editing ? 'Save changes' : 'Publish product'} <UploadCloud size={17}/></button></form>
+        {draft.discountMode !== 'none' && <><label>Discount starts (optional)<input type="datetime-local" value={draft.discountStartAt} onChange={e=>setDraft({...draft,discountStartAt:e.target.value})}/></label><label>Discount ends (optional)<input type="datetime-local" value={draft.discountEndAt} onChange={e=>setDraft({...draft,discountEndAt:e.target.value})}/></label></>}<label>Available stock<input required type="number" min="0" value={draft.stock} onChange={e => setDraft({...draft,stock:e.target.value})}/></label><label>Product label<input value={draft.tag} onChange={e => setDraft({...draft,tag:e.target.value})} placeholder="New / Popular / Sale"/></label><label>Options / variations<input value={draft.options} onChange={e => setDraft({...draft,options:e.target.value})} placeholder="Small, Medium, Large or Basic, Pro"/></label><label>Affiliate commission (%)<input type="number" required min="0" max="25" step="1" value={draft.affiliateCommissionPercent} onChange={e => setDraft({...draft,affiliateCommissionPercent:e.target.value})}/><small>Choose 0% to disable affiliate earnings, or 5%–25% to pay an affiliate on verified sales.</small></label>{isPrimaryOwner && <label>Marketplace commission (%)<input type="number" min="0" max="100" step="0.1" value={draft.marketplaceCommissionPercent} onChange={e=>setDraft({...draft,marketplaceCommissionPercent:e.target.value})} placeholder={'Use marketplace default: '+(settings?.commissionPercent ?? 8)+'%'}/><small>Owner only. Leave blank to use the current marketplace default of {settings?.commissionPercent ?? 8}%.</small></label>}<label className="full-field">Description<textarea required rows={3} value={draft.description} onChange={e => setDraft({...draft,description:e.target.value})} placeholder="Describe the product clearly"/></label><label className="full-field upload-field"><span><ImagePlus/> Product images and videos (optional when editing)</span><input type="file" multiple accept="image/*,video/mp4,video/webm,video/quicktime" onChange={e => setSelectedFiles(Array.from(e.target.files || []))}/><small>Choose new photos or videos to add. Existing media stays unless you remove it below. Images up to 8MB and videos up to 30MB each.</small>{selectedFiles.length > 0 && <b>{selectedFiles.length} new file(s) selected</b>}{(draft.images.length + draft.videos.length > 0) && <small>{draft.images.length} saved image(s), {draft.videos.length} saved video(s)</small>}</label>{editing && draft.id && <div className="full-field product-media-editor"><b>Current product photos</b><div className="product-media-edit-grid">{(products.find(p=>p.id===draft.id)?.images || []).map((src,index)=><div className="product-media-edit-item" key={draft.images[index] || index}><img src={src} alt={'Product photo '+(index+1)}/><button type="button" className="danger-icon" onClick={()=>setDraft(current=>({...current,images:current.images.filter((_,i)=>i!==index)}))}>Remove photo</button></div>)}</div><small>Photo changes are optional. Removing a photo updates the product gallery when you save.</small></div>}{draft.category === 'Social Media' ? <SocialMediaListingEditor value={draft.socialMediaDetails} disabled={busy} onChange={(nextSocial) => setDraft(current => ({ ...current, socialMediaDetails: nextSocial }))}/> : <CategorySpecsEditor category={draft.category} value={draft.categorySpecs} disabled={busy} onChange={(nextSpecs) => setDraft(current => ({ ...current, categorySpecs: nextSpecs }))}/>}<DigitalAssetsEditor productId={editing ? draft.id : undefined} category={draft.category} digitalProductType={draft.digitalProductType} digitalAssets={draft.digitalAssets} digitalDeliveryNote={draft.digitalDeliveryNote} disabled={busy} onChangeType={(nextType) => setDraft(current => ({ ...current, digitalProductType: nextType }))} onChangeAssets={(nextAssets) => setDraft(current => ({ ...current, digitalAssets: nextAssets }))} onChangeNote={(nextNote) => setDraft(current => ({ ...current, digitalDeliveryNote: nextNote }))}/><button className="primary-btn" disabled={busy}>{busy ? 'Saving product...' : editing ? 'Save changes' : 'Publish product'} <UploadCloud size={17}/></button></form>
       </section>
       )}
 
-      <section className="panel" id={!canAdmin('products', 'create') ? 'admin-products' : undefined}><div className="panel-title"><div><h2>All marketplace products ({products.length})</h2><p>Review, edit product details, photos, pricing, stock and affiliate commission.</p></div>{isPrimaryOwner && <button className="secondary-btn" onClick={setDefaultAffiliateRates} disabled={busy}>Set missing affiliate rates to 5%</button>}</div><div className="admin-scroll-list">{products.map(p=><div className="manage-row" key={p.id}><div className="mini-product">{p.images?.[0]?<img src={p.images[0]} alt=""/>:<Package/>}</div><div className="manage-main"><b>{p.name}</b><small>{p.vendorName} · {money(p.price)} · Affiliate {Number(p.affiliateCommissionPercent ?? 0)}% · {p.status}</small></div>{canAdmin('products', 'edit') && <button onClick={()=>startEdit(p)}>Edit</button>}{canAdmin('products', 'approve') && p.status !== 'approved' && <button onClick={()=>approveProduct(p.id,'approved')}>Approve</button>}{(canAdmin('products', 'approve') || canAdmin('products', 'manage')) && <select aria-label={'Product status for '+p.name} value={p.status} onChange={e=>approveProduct(p.id,e.target.value)}><option value="pending">Pending</option><option value="approved">Approved</option><option value="rejected">Rejected</option></select>}{canAdmin('products', 'delete') && <button className="danger-icon" onClick={()=>deleteProduct(p.id)}><Trash2 size={17}/></button>}</div>)}</div></section>
+      <section className="panel" id={!canAdmin('products', 'create') ? 'admin-products' : undefined}><div className="panel-title"><div><h2>All marketplace products ({products.length})</h2><p>Review, edit product details, photos, pricing, stock and affiliate commission.</p></div>{isPrimaryOwner && <button className="secondary-btn" onClick={setDefaultAffiliateRates} disabled={busy}>Set missing affiliate rates to 5%</button>}</div><div className="admin-scroll-list">{products.map(p=><div className="manage-row" key={p.id}><div className="mini-product">{(p.images?.[0] || p.socialMediaDetails?.screenshots?.[0])?<img src={p.images?.[0] || p.socialMediaDetails?.screenshots?.[0]} alt=""/>:<Package/>}</div><div className="manage-main"><b>{p.name}</b><small>{p.vendorName} · {money(p.price)} · Affiliate {Number(p.affiliateCommissionPercent ?? 0)}% · {p.status}{p.category === 'Social Media' && p.socialMediaDetails ? ' · ' + summarizeSocialMediaBadge(p.socialMediaDetails) : (p.categorySpecs && summarizeCategorySpecsLine(p.category, p.categorySpecs, 2) ? ' · ' + summarizeCategorySpecsLine(p.category, p.categorySpecs, 2) : '')}{(p.digitalAssetsMeta?.length || p.digitalAssets?.length || (p.digitalProductType && p.digitalProductType !== 'physical')) ? ' · ' + getDigitalProductSummaryLine(p.digitalProductType || 'digital_file', p.digitalAssets?.length ?? p.digitalAssetsMeta?.length ?? 0) : ''}</small></div>{canAdmin('products', 'edit') && <button onClick={()=>startEdit(p)}>Edit</button>}{canAdmin('products', 'approve') && p.status !== 'approved' && <button onClick={()=>approveProduct(p.id,'approved')}>Approve</button>}{(canAdmin('products', 'approve') || canAdmin('products', 'manage')) && <select aria-label={'Product status for '+p.name} value={p.status} onChange={e=>approveProduct(p.id,e.target.value)}><option value="pending">Pending</option><option value="approved">Approved</option><option value="rejected">Rejected</option></select>}{canAdmin('products', 'delete') && <button className="danger-icon" onClick={()=>deleteProduct(p.id)}><Trash2 size={17}/></button>}</div>)}</div></section>
       </>
       )}
 
@@ -5241,7 +6123,20 @@ function App() {
       )}
 
       {canAdmin('settings', 'view') && (
-        <section className="panel" id="admin-finance"><h2>Marketplace fees &amp; earnings settings</h2><div className="product-form"><label>Customer transfer fee (₦)<input type="number" min="0" value={settings?.customerTransferFee ?? 100} onChange={e=>setSettings(current => ({...normalizeMarketSettings(current),customerTransferFee:Number(e.target.value)}))}/></label><label>Vendor withdrawal fee (₦)<input type="number" min="0" value={settings?.withdrawalFee ?? 100} onChange={e=>setSettings(current => ({...normalizeMarketSettings(current),withdrawalFee:Number(e.target.value)}))}/></label><label>Default marketplace commission (%)<input type="number" min="0" max="100" step="0.1" value={settings?.commissionPercent ?? 8} onChange={e=>setSettings(current => ({...normalizeMarketSettings(current),commissionPercent:Number(e.target.value)}))}/><small>Default is 8%. The owner can override this percentage on individual products.</small></label><label>Wallet funding fee (₦)<input type="number" value="100" readOnly/><small>Fixed at ₦100 for every wallet funding request.</small></label><label>Customer cashback (%)<input type="number" min="0" max="100" step="0.1" value={settings?.cashbackPercent ?? 1} onChange={e=>setSettings(current => ({...normalizeMarketSettings(current),cashbackPercent:Number(e.target.value)}))}/></label><button className="primary-btn" onClick={saveSettings}>Save marketplace settings</button></div><p className="muted">Cashback percentage is stored as a setting; customer wallet crediting is not enabled in this release.</p></section>
+        <section className="panel" id="admin-finance">
+          <h2>Marketplace fees &amp; earnings settings</h2>
+          <div className="product-form">
+            <label>Customer transfer fee (₦)<input type="number" min="0" value={settings?.customerTransferFee ?? 100} onChange={e=>setSettings(current => ({...normalizeMarketSettings(current),customerTransferFee:Number(e.target.value)}))}/></label>
+            <label>Vendor Naira withdrawal fee (₦)<input type="number" value={VENDOR_NGN_WITHDRAWAL_FEE} readOnly/><small>Fixed at {money(VENDOR_NGN_WITHDRAWAL_FEE)} for vendor Naira withdrawals.</small></label>
+            <label>Customer Naira withdrawal fee &amp; cap<input type="text" value={`${money(CUSTOMER_NGN_WITHDRAWAL_FEE)} fee · Max ${money(CUSTOMER_NGN_WITHDRAWAL_MAX)}`} readOnly/><small>Fixed customer Naira fee and max per request.</small></label>
+            <label>Crypto withdrawal fees &amp; cap<input type="text" value={`Vendor ${VENDOR_CRYPTO_WITHDRAWAL_FEE_USDT} USDT · Customer ${CUSTOMER_CRYPTO_WITHDRAWAL_FEE_USDT} USDT · Max ${CRYPTO_WITHDRAWAL_MAX_USDT} USDT`} readOnly/><small>Enforced on all vendor and customer USDT withdrawals.</small></label>
+            <label>Default marketplace commission (%)<input type="number" min="0" max="100" step="0.1" value={settings?.commissionPercent ?? 8} onChange={e=>setSettings(current => ({...normalizeMarketSettings(current),commissionPercent:Number(e.target.value)}))}/><small>Default is 8%. The owner can override this percentage on individual products.</small></label>
+            <label>Wallet funding fee<input type="text" value={`₦100 Bank/Paystack · ${CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT} USDT Crypto`} readOnly/><small>Fixed fees for wallet top-ups.</small></label>
+            <label>Customer cashback (%)<input type="number" min="0" max="100" step="0.1" value={settings?.cashbackPercent ?? 1} onChange={e=>setSettings(current => ({...normalizeMarketSettings(current),cashbackPercent:Number(e.target.value)}))}/></label>
+            <button className="primary-btn" onClick={saveSettings}>Save marketplace settings</button>
+          </div>
+          <p className="muted">Cashback percentage is stored as a setting; customer wallet crediting is not enabled in this release.</p>
+        </section>
       )}
       {canAdmin('settings', 'view') && (
         <AdminCryptoPanel
@@ -5257,13 +6152,83 @@ function App() {
         <section className="panel" id="admin-vendor-funding"><h2>Fund a vendor wallet</h2><p className="muted">Manually add funds to an approved vendor&apos;s spendable wallet balance.</p><form className="product-form" onSubmit={fundVendorWallet}><label>Vendor<select required value={vendorCreditForm.vendorId} onChange={e=>setVendorCreditForm({...vendorCreditForm,vendorId:e.target.value})}><option value="">Select approved vendor</option>{vendors.filter(v=>v.status==='approved').map(v=><option key={v.id} value={v.id}>{v.shopName} — {v.email}</option>)}</select></label><label>Amount to add (₦)<input type="number" min="1" max="10000000" required value={vendorCreditForm.amount} onChange={e=>setVendorCreditForm({...vendorCreditForm,amount:e.target.value})}/></label><button className="primary-btn" disabled={busy || !vendorCreditForm.vendorId}>Add money to vendor wallet</button></form></section>
       )}
       {(canAdmin('deposits', 'view') || canAdmin('financial', 'view')) && (
-        <section className="panel" id="admin-topups"><h2>Customer wallet top-up requests</h2><p className="muted">Review all incoming wallet funding. For manual bank transfers, confirm only after the money is received in your bank account. For Paystack, use server-side verification: the wallet is credited only when Paystack confirms success and the amount, currency and reference match. If Paystack still reports pending or failed, the request stays pending and no credit is made. Rejecting a request never credits the wallet.</p>{walletTopups.length ? walletTopups.map(t=><div className="manage-row" key={t.id}><div className="manage-main"><b>{t.userName || t.email || 'Customer'} · {money(t.amount)} wallet credit</b><small>{t.role} · {t.email || 'No email'} · {t.paymentMethod} · Fee {money(t.fee)} · Total received {money(t.total)} · {new Date(t.createdAt).toLocaleString()}</small><small>Reference: {t.id}{t.paystackReference ? ' · Paystack reference: '+t.paystackReference : ''} · Status: {t.status}</small></div>{t.status==='pending' && <>{t.paymentMethod==='Bank transfer' ? <button className="primary-btn" onClick={()=>confirmWalletTopup(t.id)}>Confirm received transfer &amp; credit</button> : t.paymentMethod==='Paystack' ? <button className="primary-btn" onClick={()=>confirmWalletTopup(t.id)}>Verify Paystack &amp; credit if successful</button> : null}<button className="secondary-btn" onClick={()=>rejectWalletTopup(t.id)}>Reject request</button></>}<span className={'status '+(t.status==='completed'?'approved':t.status)}>{t.status}</span></div>) : <p className="muted">No customer wallet top-up requests.</p>}</section>
+        <section className="panel" id="admin-topups">
+          <h2>Customer wallet top-up requests</h2>
+          <p className="muted">Review all incoming wallet funding (Paystack, manual bank transfers, and USDT cryptocurrency deposits). Crypto and bank transfers credit only after confirmation.</p>
+          {walletTopups.length ? walletTopups.map(t=>(
+            <div className="manage-row tabular-nums" key={t.id}>
+              <div className="manage-main">
+                <b>{t.userName || t.email || 'Customer'} · {money(t.amount)} wallet credit{t.paymentMethod==='Crypto' && t.totalUsdt ? ` · ${formatUsdt(Number(t.totalUsdt))}` : ''}</b>
+                <small>
+                  {t.role} · {t.email || 'No email'} · {t.paymentMethod}
+                  {t.paymentMethod === 'Crypto'
+                    ? ` · ${t.cryptoSymbol || 'USDT'} (${t.cryptoNetwork || ''}) · Deposit ${formatUsdt(Number(t.depositUsdt || 0))} + Fee ${formatUsdt(Number(t.feeUsdt ?? CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT))}`
+                    : ` · Fee ${money(t.fee)} · Total received ${money(t.total)}`}
+                  {' · '}{new Date(t.createdAt).toLocaleString()}
+                </small>
+                <small>
+                  Reference: {t.id}
+                  {t.paystackReference ? ' · Paystack reference: '+t.paystackReference : ''}
+                  {t.cryptoTxHash ? ' · TX hash: '+t.cryptoTxHash : ''}
+                  {' · '}Status: {t.status}
+                </small>
+              </div>
+              {t.status==='pending' && (
+                <>
+                  {t.paymentMethod==='Bank transfer' ? (
+                    <button className="primary-btn" onClick={()=>confirmWalletTopup(t.id)}>Confirm received transfer &amp; credit</button>
+                  ) : t.paymentMethod==='Crypto' ? (
+                    <button className="primary-btn" onClick={()=>confirmWalletTopup(t.id)}>Confirm crypto receipt &amp; credit</button>
+                  ) : t.paymentMethod==='Paystack' ? (
+                    <button className="primary-btn" onClick={()=>confirmWalletTopup(t.id)}>Verify Paystack &amp; credit if successful</button>
+                  ) : null}
+                  <button className="secondary-btn" onClick={()=>rejectWalletTopup(t.id)}>Reject request</button>
+                </>
+              )}
+              <span className={'status '+(t.status==='completed'?'approved':t.status==='rejected'?'rejected':'pending')}>{t.status}</span>
+            </div>
+          )) : <p className="muted">No customer wallet top-up requests.</p>}
+        </section>
       )}
       {(canAdmin('wallet', 'create') || canAdmin('wallet', 'manage')) && (
         <section className="panel" id="admin-customer-funding"><h2>Manually fund a customer wallet</h2><p className="muted">Select a customer and add funds directly to their spendable wallet balance. This is separate from vendor wallet funding and customer top-up requests.</p><form className="product-form" onSubmit={fundCustomerWallet}><label>Customer<select required value={customerCreditForm.customerId} onChange={e=>setCustomerCreditForm({...customerCreditForm,customerId:e.target.value})}><option value="">Select customer account</option>{adminUsers.filter(u=>u.vendorStatus==='customer').map(u=><option key={u.id} value={u.id}>{u.fullName || 'Customer'} — {u.email || u.id}</option>)}</select></label><label>Amount to add (₦)<input type="number" min="1" max="10000000" required value={customerCreditForm.amount} onChange={e=>setCustomerCreditForm({...customerCreditForm,amount:e.target.value})} placeholder="Enter amount"/></label><button type="submit" className="primary-btn" disabled={busy || !customerCreditForm.customerId || !customerCreditForm.amount}>Manually add money to customer wallet</button></form><p className="checkout-note">Customer accounts appear after they sign in and open their profile. Manual credits are recorded in wallet transaction history.</p></section>
       )}
       {(canAdmin('withdrawals', 'view') || canAdmin('financial', 'view')) && (
-        <section className="panel" id="admin-withdrawals"><h2>Customer &amp; vendor bank withdrawals</h2><p className="muted">Review customer wallet withdrawals and vendor sales withdrawals separately. Approve a pending request before marking it paid. Rejecting a customer request automatically returns the reserved amount and fee to the customer&apos;s wallet. Bank transfers are completed manually by the owner.</p>{withdrawals.length?withdrawals.map(w=><div className="manage-row" key={w.id}><div className="manage-main"><b>{w.withdrawalType==='customer' ? (w.customerName || w.email || 'Customer') : (w.shopName || 'Vendor')} · {money(w.amount)}</b><small>{w.withdrawalType==='customer' ? 'CUSTOMER WALLET' : 'VENDOR SALES'} · {w.bankName} · {w.accountNumber} · {w.accountName}</small><small>Fee {money(w.fee)} · {w.withdrawalType==='customer' ? 'Customer receives' : 'Vendor receives'} {money(w.netAmount ?? Math.max(0,Number(w.amount)-Number(w.fee)))}</small></div><span className={'status '+(w.status==='paid'?'approved':w.status)}>{w.status}</span><select value={w.status} onChange={e=>updateWithdrawal(w.id,e.target.value)}><option value="pending">Pending</option><option value="approved" disabled={w.status!=='pending'}>Approve</option><option value="rejected" disabled={!['pending','approved'].includes(w.status)}>Reject</option><option value="paid" disabled={w.status!=='approved'}>Mark paid</option></select></div>):<p className="muted">No withdrawal requests.</p>}</section>
+        <section className="panel" id="admin-withdrawals">
+          <h2>Customer &amp; vendor withdrawals (Naira &amp; Crypto)</h2>
+          <p className="muted">Review customer wallet withdrawals and vendor sales withdrawals (both Bank transfer and USDT Crypto payouts). Rejecting a customer request returns the reserved Naira amount and fee to their wallet.</p>
+          {withdrawals.length ? withdrawals.map(w => {
+            const isCryptoW = String(w.withdrawMethod || 'bank') === 'crypto';
+            return (
+              <div className="manage-row tabular-nums" key={w.id}>
+                <div className="manage-main">
+                  <b>
+                    {w.withdrawalType==='customer' ? (w.customerName || w.email || 'Customer') : (w.shopName || 'Vendor')} ·{' '}
+                    {isCryptoW ? formatUsdt(Number(w.amountUsdt || 0)) : money(w.amount)}
+                  </b>
+                  <small>
+                    {w.withdrawalType==='customer' ? 'CUSTOMER WALLET' : 'VENDOR SALES'} ·{' '}
+                    {isCryptoW
+                      ? `CRYPTO (${w.cryptoSymbol || 'USDT'} · ${w.cryptoNetwork || ''}) · ${w.cryptoAddress || ''}${w.cryptoMemo ? ` · Memo: ${w.cryptoMemo}` : ''}`
+                      : `BANK · ${w.bankName} · ${w.accountNumber} · ${w.accountName}`}
+                  </small>
+                  <small>
+                    {isCryptoW
+                      ? `Fee ${formatUsdt(Number(w.feeUsdt || 0))} · Net ${formatUsdt(Number(w.netUsdt || 0))} · NGN reserved ${money(w.totalDebited ?? w.amount)}`
+                      : `Fee ${money(w.fee)} · ${w.withdrawalType==='customer' ? 'Customer receives' : 'Vendor receives'} ${money(w.netAmount ?? Math.max(0,Number(w.amount)-Number(w.fee)))}`}
+                  </small>
+                </div>
+                <span className={'status '+(w.status==='paid'?'approved':w.status==='rejected'?'rejected':'pending')}>{w.status}</span>
+                <select value={w.status} onChange={e=>updateWithdrawal(w.id,e.target.value)}>
+                  <option value="pending">Pending</option>
+                  <option value="approved" disabled={w.status!=='pending'}>Approve</option>
+                  <option value="rejected" disabled={!['pending','approved'].includes(w.status)}>Reject</option>
+                  <option value="paid" disabled={w.status!=='approved'}>Mark paid</option>
+                </select>
+              </div>
+            );
+          }) : <p className="muted">No withdrawal requests.</p>}
+        </section>
       )}
       {canAdmin('customers', 'view') && (
       <section className="panel" id="admin-users">
@@ -5750,7 +6715,199 @@ function App() {
       )}
     </main>}
 
-    {selectedProduct && <div className="overlay product-detail-overlay" onClick={closeProduct}><section className="product-detail-panel temu-detail" onClick={e=>e.stopPropagation()}><div className="checkout-head"><div><span className="eyebrow">YAKAJI MARKETPLACE · PRODUCT</span><h2>{selectedProduct.name}</h2></div><button className="icon-btn" aria-label="Close product details" onClick={closeProduct}><X/></button></div><div className="detail-gallery"><button className="detail-main-image" onClick={()=>photoCount && !failedImages['detail:' + selectedProduct.id + ':' + selectedImageIndex] && setPhotoViewerOpen(true)} aria-label="Open full size product photos">{selectedProduct.images?.length && !failedImages['detail:' + selectedProduct.id + ':' + selectedImageIndex] ? <img src={selectedProduct.images[Math.min(selectedImageIndex,selectedProduct.images.length-1)]} alt={selectedProduct.name} referrerPolicy="no-referrer" onError={() => markImageFailed('detail:' + selectedProduct.id + ':' + selectedImageIndex)}/> : <div className="media-placeholder"><Package size={54}/><span>{selectedProduct.category}</span></div>}<span className="photo-open-hint">{photoCount ? 'Tap photo to view full size' : 'No product photos'}</span></button>{(selectedProduct.images?.length || 0)>1 && <div className="detail-thumbnails">{selectedProduct.images.map((url,index)=><button className={selectedImageIndex===index?'active':''} key={url+index} onClick={()=>setSelectedImageIndex(index)}><img src={url} alt={'Product view '+(index+1)} referrerPolicy="no-referrer"/></button>)}</div>}{selectedProduct.videos?.length>0 && <div className="detail-video-list">{selectedProduct.videos.map((url,index)=><video key={index} src={url} controls playsInline/> )}</div>}</div><div className="detail-product-info"><span className="product-meta-cat">{selectedProduct.category}</span><h2 className="detail-title">{selectedProduct.name}</h2><div className="detail-price-row"><div className="detail-price-stack tabular-nums"><b>{selectedProduct.discountActive ? <span className="sale-prices"><del>{money(selectedProduct.standardPrice || selectedProduct.price)}</del><strong>{money(selectedProduct.price)}</strong><small>-{selectedProduct.discountPercent}%</small></span> : money(selectedProduct.price)}</b><span className="detail-usdt-price">≈ {usdtText(selectedProduct.price)} <small>(1 USDT = ₦{activeUsdtRate.toLocaleString('en-NG')})</small></span></div><span className={selectedProduct.stock>0?'stock-live':'stock-out'}>{selectedProduct.stock>0?'In stock · '+selectedProduct.stock+' available':'Out of stock'}</span></div><p className="detail-description">{selectedProduct.description}</p>{(() => {
+    {selectedProduct && <div className="overlay product-detail-overlay" onClick={closeProduct}><section className="product-detail-panel temu-detail" onClick={e=>e.stopPropagation()}><div className="checkout-head"><div><span className="eyebrow">YAKAJI MARKETPLACE · PRODUCT</span><h2>{selectedProduct.name}</h2></div><button className="icon-btn" aria-label="Close product details" onClick={closeProduct}><X/></button></div><div className="detail-gallery"><button className="detail-main-image" onClick={()=>photoCount && !failedImages['detail:' + selectedProduct.id + ':' + selectedImageIndex] && setPhotoViewerOpen(true)} aria-label="Open full size product photos">{detailGalleryImages.length && !failedImages['detail:' + selectedProduct.id + ':' + selectedImageIndex] ? <img src={detailGalleryImages[Math.min(selectedImageIndex,detailGalleryImages.length-1)]} alt={selectedProduct.name} referrerPolicy="no-referrer" onError={() => markImageFailed('detail:' + selectedProduct.id + ':' + selectedImageIndex)}/> : <div className="media-placeholder"><Package size={54}/><span>{selectedProduct.category}</span></div>}<span className="photo-open-hint">{photoCount ? 'Tap photo to view full size' : 'No product photos'}</span></button>{detailGalleryImages.length>1 && <div className="detail-thumbnails">{detailGalleryImages.map((url,index)=><button className={selectedImageIndex===index?'active':''} key={url+index} onClick={()=>setSelectedImageIndex(index)}><img src={url} alt={'Product view '+(index+1)} referrerPolicy="no-referrer"/></button>)}</div>}{selectedProduct.videos?.length>0 && <div className="detail-video-list">{selectedProduct.videos.map((url,index)=><video key={index} src={url} controls playsInline/> )}</div>}</div><div className="detail-product-info"><span className="product-meta-cat">{selectedProduct.category}</span><h2 className="detail-title">{selectedProduct.name}</h2><div className="detail-price-row"><div className="detail-price-stack tabular-nums"><b>{selectedProduct.discountActive ? <span className="sale-prices"><del>{money(selectedProduct.standardPrice || selectedProduct.price)}</del><strong>{money(selectedProduct.price)}</strong><small>-{selectedProduct.discountPercent}%</small></span> : money(selectedProduct.price)}</b><span className="detail-usdt-price">≈ {usdtText(selectedProduct.price)} <small>(1 USDT = ₦{activeUsdtRate.toLocaleString('en-NG')})</small></span></div><span className={selectedProduct.stock>0?'stock-live':'stock-out'}>{selectedProduct.stock>0?'In stock · '+selectedProduct.stock+' available':'Out of stock'}</span></div><p className="detail-description">{selectedProduct.description}</p>
+      {selectedProduct.category === 'Social Media' && selectedProduct.socialMediaDetails && (() => {
+        const sm = selectedProduct.socialMediaDetails!;
+        const meta = getSocialPlatformMeta(sm.platform, sm.customPlatformName);
+        const safeLiveUrl = sanitizeSocialAccountUrl(sm.accountLink);
+        return (
+          <div className="detail-social-dossier">
+            <div className="detail-social-head">
+              <div className="detail-social-identity">
+                <SocialPlatformIcon platform={sm.platform} size="lg" customName={sm.customPlatformName} />
+                <div>
+                  <span className="digital-eyebrow">{getSocialListingTypeLabel(sm.listingType).toUpperCase()}</span>
+                  <h3>
+                    {meta.name}
+                    {sm.handleOrUsername ? ` · ${sm.handleOrUsername}` : ''}
+                  </h3>
+                </div>
+              </div>
+              {safeLiveUrl && (
+                <a
+                  href={safeLiveUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="secondary-btn detail-social-link-btn"
+                >
+                  <ExternalLink size={14} /> Inspect Live Link
+                </a>
+              )}
+            </div>
+
+            <div className="detail-social-metrics tabular-nums">
+              {sm.followersCount && (
+                <div>
+                  <small>{meta.audienceLabel}</small>
+                  <strong>{sm.followersCount}</strong>
+                </div>
+              )}
+              {sm.monthlyReachOrViews && (
+                <div>
+                  <small>Reach / Views</small>
+                  <strong>{sm.monthlyReachOrViews}</strong>
+                </div>
+              )}
+              {sm.niche && (
+                <div>
+                  <small>Niche</small>
+                  <strong>{sm.niche}</strong>
+                </div>
+              )}
+              {sm.accountAge && (
+                <div>
+                  <small>Account Age</small>
+                  <strong>{sm.accountAge}</strong>
+                </div>
+              )}
+              {sm.audienceCountry && (
+                <div>
+                  <small>Audience Regions</small>
+                  <strong>{sm.audienceCountry}</strong>
+                </div>
+              )}
+              <div>
+                <small>Account Standing</small>
+                <strong>{getSocialHealthLabel(sm.accountHealth)}</strong>
+              </div>
+            </div>
+
+            {(sm.monetized || sm.ogEmailIncluded || sm.transferFeatures.length > 0) && (
+              <div className="detail-social-features">
+                {sm.monetized && (
+                  <span className="detail-social-feature-item">
+                    <CheckCircle2 size={14} /> Monetization Enabled
+                  </span>
+                )}
+                {sm.ogEmailIncluded && (
+                  <span className="detail-social-feature-item">
+                    <CheckCircle2 size={14} /> Original Email (OG) Included
+                  </span>
+                )}
+                {sm.transferFeatures.map((feat) => (
+                  <span className="detail-social-feature-item" key={feat}>
+                    <CheckCircle2 size={14} /> {feat}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {sm.screenshots.length > 0 && (
+              <div className="detail-social-shots">
+                <b>Analytics &amp; Proof Screenshots ({sm.screenshots.length})</b>
+                <div className="detail-social-shots-grid">
+                  {sm.screenshots.map((shotUrl, sIdx) => {
+                    const viewerIdx = detailGalleryImages.indexOf(shotUrl);
+                    return (
+                      <button
+                        type="button"
+                        key={shotUrl + sIdx}
+                        className="detail-social-shot-thumb"
+                        aria-label={`View proof screenshot ${sIdx + 1}`}
+                        onClick={() => {
+                          setSelectedImageIndex(viewerIdx >= 0 ? viewerIdx : 0);
+                          setPhotoViewerOpen(true);
+                        }}
+                      >
+                        <img src={shotUrl} alt={`${meta.name} proof screenshot ${sIdx + 1}`} referrerPolicy="no-referrer" />
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {sm.handoverInstructions && (
+              <p className="detail-digital-note">
+                <strong>Handover process:</strong> {sm.handoverInstructions}
+              </p>
+            )}
+          </div>
+        );
+      })()}
+      {selectedProduct.category !== 'Social Media' && (() => {
+        const specEntries = formatCategorySpecEntries(selectedProduct.category, selectedProduct.categorySpecs);
+        if (!specEntries.length) return null;
+        return (
+          <div className="detail-category-specs">
+            <span className="digital-eyebrow">{selectedProduct.category.toUpperCase()} SPECIFICATIONS</span>
+            <div className="detail-category-specs-grid">
+              {specEntries.map(entry => (
+                <div className="detail-category-spec-item" key={entry.key}>
+                  <small>{entry.label}</small>
+                  <strong>{entry.value}</strong>
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
+      {(selectedProduct.isDigital || (selectedProduct.digitalAssetsMeta && selectedProduct.digitalAssetsMeta.length > 0)) && (
+        <div className="detail-digital-curriculum">
+          <div className="detail-digital-head">
+            <div>
+              <span className="digital-eyebrow">INSTANT DIGITAL DELIVERY</span>
+              <h3>
+                {resolveDigitalProductType(selectedProduct) === 'course'
+                  ? 'Included Course Lessons & Files'
+                  : resolveDigitalProductType(selectedProduct) === 'ebook'
+                    ? 'Included eBook & Reading Files'
+                    : 'Included Digital Downloads'}
+              </h3>
+            </div>
+            <span className="detail-digital-count tabular-nums">
+              {selectedProduct.digitalAssetsMeta?.length
+                ? `${selectedProduct.digitalAssetsMeta.length} file${selectedProduct.digitalAssetsMeta.length === 1 ? '' : 's'} unlocked on payment`
+                : 'Digital delivery on payment'}
+            </span>
+          </div>
+          {selectedProduct.digitalAssetsMeta && selectedProduct.digitalAssetsMeta.length > 0 ? (
+            <div className="detail-curriculum-list">
+              {selectedProduct.digitalAssetsMeta.map((asset, index) => (
+                <div className="detail-curriculum-row" key={asset.id}>
+                  <span className="detail-curriculum-num tabular-nums">{String(index + 1).padStart(2, '0')}</span>
+                  <div className="detail-curriculum-main">
+                    <b>{asset.title}</b>
+                    <small>
+                      {asset.kind === 'video' ? <Film size={13} /> : asset.kind === 'audio' ? <Headphones size={13} /> : asset.kind === 'ebook' ? <BookOpen size={13} /> : asset.kind === 'archive' ? <FileArchive size={13} /> : <FileText size={13} />}
+                      <span>{getDigitalKindLabel(asset.kind)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="tabular-nums">{formatDigitalFileSize(asset.sizeBytes)}</span>
+                      {asset.durationOrPages && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>{asset.durationOrPages}</span>
+                        </>
+                      )}
+                    </small>
+                  </div>
+                  <span className="detail-curriculum-lock">
+                    <Lock size={13} /> Included
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="detail-digital-note">
+              Delivered digitally right after payment is confirmed — download anytime from your Orders &amp; Library or send a copy to your email.
+            </p>
+          )}
+          {selectedProduct.digitalDeliveryNote && (
+            <p className="detail-digital-note">{selectedProduct.digitalDeliveryNote}</p>
+          )}
+        </div>
+      )}
+      {(() => {
         const productShop = shops.find(s => s.id === selectedProduct.vendorId);
         const isShopFollowed = productShop ? (followedShopIds.includes(productShop.id) || productShop.isFollowed) : false;
         return (
@@ -5889,7 +7046,7 @@ function App() {
         )}
       </section>
       <button className="primary-btn full-btn detail-add-btn" disabled={selectedProduct.stock<1} onClick={()=>{addToCart(selectedProduct,selectedProductOption,detailQuantity);setSelectedProduct(null);}}><ShoppingBag size={17}/> Add {detailQuantity} to cart · {money(selectedProduct.price*detailQuantity)} · {usdtText(selectedProduct.price*detailQuantity)}</button></div></section></div>}
-    {photoViewerOpen && selectedProduct && photoCount>0 && <div className="photo-viewer-overlay" onClick={()=>setPhotoViewerOpen(false)}><div className="photo-viewer" onClick={e=>e.stopPropagation()} onTouchStart={e=>setTouchStartX(e.touches[0].clientX)} onTouchEnd={e=>{if(touchStartX!==null){const delta=e.changedTouches[0].clientX-touchStartX;if(Math.abs(delta)>45)changePhoto(delta<0?1:-1);}setTouchStartX(null);}}><div className="photo-viewer-toolbar"><span>{selectedProduct.name} · {selectedImageIndex+1} / {photoCount}</span><button className="photo-viewer-close" aria-label="Close photo viewer" onClick={()=>setPhotoViewerOpen(false)}><X/></button></div><button className="photo-viewer-arrow previous" aria-label="Previous photo" onClick={()=>changePhoto(-1)} disabled={photoCount<2}><ChevronLeft/></button><img className="photo-viewer-image" src={activePhoto} alt={selectedProduct.name+' full size photo '+(selectedImageIndex+1)} referrerPolicy="no-referrer"/><button className="photo-viewer-arrow next" aria-label="Next photo" onClick={()=>changePhoto(1)} disabled={photoCount<2}><ChevronRight/></button><div className="photo-viewer-thumbnails">{selectedProduct.images.map((url,index)=><button key={url+index} className={selectedImageIndex===index?'active':''} onClick={()=>setSelectedImageIndex(index)}><img src={url} alt={'Select photo '+(index+1)} referrerPolicy="no-referrer"/></button>)}</div><small>Swipe left or right to browse photos · Use arrow keys on desktop</small></div></div>}
+    {photoViewerOpen && selectedProduct && photoCount>0 && <div className="photo-viewer-overlay" onClick={()=>setPhotoViewerOpen(false)}><div className="photo-viewer" onClick={e=>e.stopPropagation()} onTouchStart={e=>setTouchStartX(e.touches[0].clientX)} onTouchEnd={e=>{if(touchStartX!==null){const delta=e.changedTouches[0].clientX-touchStartX;if(Math.abs(delta)>45)changePhoto(delta<0?1:-1);}setTouchStartX(null);}}><div className="photo-viewer-toolbar"><span>{selectedProduct.name} · {selectedImageIndex+1} / {photoCount}</span><button className="photo-viewer-close" aria-label="Close photo viewer" onClick={()=>setPhotoViewerOpen(false)}><X/></button></div><button className="photo-viewer-arrow previous" aria-label="Previous photo" onClick={()=>changePhoto(-1)} disabled={photoCount<2}><ChevronLeft/></button><img className="photo-viewer-image" src={activePhoto} alt={selectedProduct.name+' full size photo '+(selectedImageIndex+1)} referrerPolicy="no-referrer"/><button className="photo-viewer-arrow next" aria-label="Next photo" onClick={()=>changePhoto(1)} disabled={photoCount<2}><ChevronRight/></button><div className="photo-viewer-thumbnails">{detailGalleryImages.map((url,index)=><button key={url+index} className={selectedImageIndex===index?'active':''} onClick={()=>setSelectedImageIndex(index)}><img src={url} alt={'Select photo '+(index+1)} referrerPolicy="no-referrer"/></button>)}</div><small>Swipe left or right to browse photos · Use arrow keys on desktop</small></div></div>}
     {checkoutOpen && <div className="overlay" onClick={()=>setCheckoutOpen(false)}><section className="checkout" onClick={e=>e.stopPropagation()}><div className="checkout-head"><div><span className="eyebrow">YOUR SHOPPING CART</span><h2>Checkout</h2></div><button className="icon-btn" onClick={()=>setCheckoutOpen(false)}><X/></button></div>{cart.length ? <><div className="cart-lines">{cart.map(line=><div className="cart-line" key={line.product.id}><div><b>{line.product.name}</b><small className="tabular-nums">{line.product.discountActive ? <><del>{money(line.product.standardPrice || line.product.price)}</del> {money(line.product.price)} sale price</> : money(line.product.price)} · ≈ {usdtText(line.product.price)} each</small>{line.product.options.length>0&&<select value={line.option} onChange={e=>setCart(items=>items.map(x=>x.product.id===line.product.id?{...x,option:e.target.value}:x))}>{line.product.options.map(o=><option key={o}>{o}</option>)}</select>}</div><div className="qty"><button onClick={()=>setCart(items=>items.map(x=>x.product.id===line.product.id?{...x,quantity:Math.max(1,x.quantity-1)}:x))}>−</button><b>{line.quantity}</b><button onClick={()=>setCart(items=>items.map(x=>x.product.id===line.product.id?{...x,quantity:Math.min(x.product.stock,x.quantity+1)}:x))}>+</button><button className="remove" onClick={()=>setCart(items=>items.filter(x=>x.product.id!==line.product.id))}><Trash2 size={15}/></button></div></div>)}</div><div className="total-line tabular-nums"><span>Products subtotal</span><b>{money(cartSubtotal)} · ≈ {usdtText(cartSubtotal)}</b></div>
       <div className="coupon-entry"><label>Have a coupon code?</label><div><input value={couponCode} onChange={e=>{setCouponCode(e.target.value.toUpperCase());setAppliedCoupon(null);}} placeholder="Enter coupon code"/><button type="button" className="secondary-btn" onClick={applyCoupon} disabled={couponBusy || !couponCode.trim()}>{couponBusy?'Checking...':'Apply'}</button></div>{appliedCoupon && <small className="coupon-success">✓ {appliedCoupon.code} applied — you save {money(couponSavings)} ({usdtText(couponSavings)})</small>}</div>
       {couponSavings>0 && <div className="total-line coupon-saving tabular-nums"><span>Coupon discount</span><b>−{money(couponSavings)} · −{usdtText(couponSavings)}</b></div>}
@@ -5961,6 +7118,50 @@ function App() {
       )}
       <p className="checkout-note">You can order as a guest without creating an account. Email is optional for manual bank transfer or crypto checkout, but required for Paystack receipts. Create an account or sign in if you want to use your wallet, save your profile and manage your account when you return. Manual bank &amp; cryptocurrency transfers are verified by the marketplace admin. {paystackMode === 'test' ? 'Paystack is currently in TEST MODE: test payments are simulations and cannot collect real customer money.' : paystackMode === 'live' ? 'Paystack is connected in LIVE MODE.' : ''}</p><button className="primary-btn full-btn" disabled={busy}>{busy?'Placing order...':'Place order'} <ArrowRight size={17}/></button></form></> : <div className="empty-box"><ShoppingBag size={40}/><h3>Your cart is empty</h3><p>Add products from the marketplace to begin.</p><button className="primary-btn" onClick={()=>setCheckoutOpen(false)}>Continue shopping</button></div>}</section></div>}
     {walletTransferDetails && <div className="overlay" onClick={()=>setWalletTransferDetails(null)}><section className="checkout transfer-instructions" onClick={e=>e.stopPropagation()}><div className="checkout-head"><div><span className="eyebrow">WALLET FUNDING · MANUAL BANK TRANSFER</span><h2>Continue funding your wallet</h2></div><button className="icon-btn" onClick={()=>setWalletTransferDetails(null)}><X/></button></div><div className="transfer-card"><p>Wallet funding reference: <b>{walletTransferDetails.reference}</b></p><p>Wallet amount to credit: <b>{money(walletTransferDetails.amount)}</b> · Fee: {money(walletTransferDetails.fee)}</p><p>Amount to transfer: <strong>{money(walletTransferDetails.total)}</strong></p><hr/><p>Account name</p><h3>Yakaji Digital Hub</h3><p>Account number</p><h2>3005758913</h2><p>Bank</p><h3>Moniepoint MFB</h3><p className="checkout-note">Use the wallet funding reference above as your transfer narration so the owner can identify your payment.</p><button className="secondary-btn full-btn" onClick={()=>navigator.clipboard?.writeText('3005758913').then(()=>flash('Account number copied.'))}>Copy account number</button></div><p className="checkout-note">Your wallet will be credited only after Yakaji Digital Hub confirms the transfer. This is a wallet funding action only; it does not submit or change any withdrawal request.</p><button className="primary-btn full-btn" onClick={()=>setWalletTransferDetails(null)}>I understand</button></section></div>}
+    {walletCryptoDetails && (
+      <div className="overlay" onClick={() => setWalletCryptoDetails(null)}>
+        <section className="checkout transfer-instructions" onClick={(e) => e.stopPropagation()}>
+          <div className="checkout-head">
+            <div>
+              <span className="eyebrow">WALLET FUNDING · CRYPTOCURRENCY DEPOSIT</span>
+              <h2>Send {formatUsdt(walletCryptoDetails.totalUsdt)} to fund wallet</h2>
+            </div>
+            <button className="icon-btn" onClick={() => setWalletCryptoDetails(null)} aria-label="Close crypto funding instructions">
+              <X />
+            </button>
+          </div>
+          <div className="transfer-card tabular-nums">
+            <p>Reference: <b>{walletCryptoDetails.reference}</b></p>
+            <p>Wallet credit: <b>{money(walletCryptoDetails.amount)}</b> ({formatUsdt(walletCryptoDetails.depositUsdt)})</p>
+            <p>Crypto funding fee: <b>+{formatUsdt(walletCryptoDetails.feeUsdt)}</b> ({money(walletCryptoDetails.feeNgn)})</p>
+            <p>Rate: <b>1 USDT = ₦{walletCryptoDetails.usdtNgnRate.toLocaleString('en-NG')}</b></p>
+            <p>Exact amount to send: <strong>{formatUsdt(walletCryptoDetails.totalUsdt)}</strong></p>
+            <hr />
+            <p>Selected coin &amp; network</p>
+            <h3>{walletCryptoDetails.coin} ({walletCryptoDetails.symbol}) · {walletCryptoDetails.network}</h3>
+            <CryptoWalletQrPanel
+              address={walletCryptoDetails.address}
+              coin={walletCryptoDetails.coin}
+              symbol={walletCryptoDetails.symbol}
+              network={walletCryptoDetails.network}
+              amountUsdt={walletCryptoDetails.totalUsdt}
+              instructions={walletCryptoDetails.instructions}
+              defaultMode="qr"
+              onCopied={flash}
+            />
+            {walletCryptoDetails.txHash && (
+              <p className="crypto-modal-tx">
+                Submitted TX hash: <b>{walletCryptoDetails.txHash}</b>
+              </p>
+            )}
+          </div>
+          <p className="checkout-note">
+            Your wallet will be credited with {money(walletCryptoDetails.amount)} after the marketplace owner verifies your crypto transfer. You can submit or update your TX hash anytime in My Wallet.
+          </p>
+          <button className="primary-btn full-btn" onClick={() => setWalletCryptoDetails(null)}>Done</button>
+        </section>
+      </div>
+    )}
     {manualTransferOrder && <div className="overlay" onClick={()=>setManualTransferOrder(null)}><section className="checkout transfer-instructions" onClick={e=>e.stopPropagation()}><div className="checkout-head"><div><span className="eyebrow">MANUAL BANK TRANSFER</span><h2>{manualTransferOrder.creditAmount ? 'Fund your wallet' : 'Complete your payment'}</h2></div><button className="icon-btn" onClick={()=>setManualTransferOrder(null)}><X/></button></div><div className="transfer-card"><p>{manualTransferOrder.creditAmount ? 'Top-up reference:' : 'Order number:'} <b>{manualTransferOrder.orderNumber}</b></p>{manualTransferOrder.creditAmount && <p>Wallet amount to credit: <b>{money(manualTransferOrder.creditAmount)}</b> · Fee: {money(manualTransferOrder.fee || 0)}</p>}<p>Amount to transfer: <strong>{money(manualTransferOrder.total)}</strong></p><hr/><p>Account name</p><h3>Yakaji Digital Hub</h3><p>Account number</p><h2>3005758913</h2><p>Bank</p><h3>Moniepoint MFB</h3>{manualTransferOrder.creditAmount && <p className="checkout-note">Use the top-up reference above as your transfer narration so the owner can identify your payment.</p>}<button className="secondary-btn full-btn" onClick={()=>navigator.clipboard?.writeText('3005758913').then(()=>flash('Account number copied.'))}>Copy account number</button></div><p className="checkout-note">After making the transfer, keep your receipt. Your order or wallet top-up will remain pending until Yakaji Digital Hub confirms the money received. Do not make a second payment for the same reference.</p><button className="primary-btn full-btn" onClick={()=>setManualTransferOrder(null)}>I understand</button></section></div>}
     {cryptoPaymentOrder && (
       <div className="overlay" onClick={() => setCryptoPaymentOrder(null)}>
@@ -6024,6 +7225,17 @@ function App() {
       const icon = kind === 'order' ? <Package size={16}/> : kind === 'chat' ? <MessageSquare size={16}/> : kind === 'support' ? <Headphones size={16}/> : kind === 'announcement' ? <Megaphone size={16}/> : kind === 'wallet' || kind === 'topup' || kind === 'withdrawal' ? <Wallet size={16}/> : kind === 'vendor_verification' ? <ShieldCheck size={16}/> : kind === 'vendor' || kind === 'shop' ? <Store size={16}/> : kind === 'affiliate' ? <TrendingUp size={16}/> : kind === 'product' ? <ShoppingBag size={16}/> : kind === 'profile' || kind === 'security' ? <UserRound size={16}/> : <Bell size={16}/>;
       return <article className={'notification-item '+(n.read?'read':'unread')} key={n.id} onClick={()=>void openNotificationTarget(n)} role="button" tabIndex={0} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void openNotificationTarget(n); } }}><span className="notification-dot">{icon}</span><div className="notification-copy"><b>{n.title}</b><p>{n.message}</p><div className="notification-footer-row"><small>{new Date(n.createdAt).toLocaleString()}</small><span className="notification-item-cta">View details <ArrowRight size={12}/></span></div>{!n.read && <button type="button" className="notification-mark-read" onClick={e => { e.stopPropagation(); void markNotificationRead(String(n.id)); }}>Mark as read</button>}</div></article>;
     }) : <div className="empty-box"><Bell size={34}/><h3>You're all caught up</h3><p>Order updates, wallet activity, approvals, messages, and announcements will appear here.</p></div>}</div></section></div>}
+    <DigitalPurchaseSuccessModal
+      payload={digitalSuccessOrder}
+      onClose={() => setDigitalSuccessOrder(null)}
+      onOpenLibrary={user ? () => {
+        setDigitalSuccessOrder(null);
+        setHighlightedOrderId(digitalSuccessOrder?.orderId || '');
+        setPage('orders');
+        void loadCustomerOrders();
+      } : undefined}
+      onToast={flash}
+    />
     <DirectChatModal
       open={chatOpen}
       currentUserId={user?.userId}

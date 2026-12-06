@@ -1,9 +1,20 @@
 export type VerificationTierId = 'starter' | 'plus' | 'premium' | 'pro_max';
 export type VendorPlanId = 'free' | VerificationTierId;
-export type VerificationBillingCycle = 'monthly' | 'quarterly' | 'annual';
+export type VerificationDurationUnit = 'months' | 'years';
+export type VerificationBillingCycle = 'monthly' | 'quarterly' | 'annual' | 'custom_months' | 'custom_years';
 export type VerificationPaymentMethod = 'Paystack' | 'Wallet' | 'Bank transfer';
 export type VendorAnalyticsPeriod = 'day' | 'week' | 'month' | 'year';
 export type VendorBadgeScope = 'none' | 'shop' | 'shop_and_products' | 'directory_priority' | 'top_spotlight';
+
+export const VERIFICATION_YEAR_DISCOUNT_PERCENT = 10;
+export const VERIFICATION_MAX_MONTHS = 12;
+export const VERIFICATION_MAX_YEARS = 5;
+
+export interface VerificationDurationInput {
+  billingCycle?: string | null;
+  durationUnit?: string | null;
+  durationCount?: number | string | null;
+}
 
 export type VendorVerificationWorkflowStatus =
   | 'unverified'
@@ -51,6 +62,8 @@ export interface VerificationCycleConfig {
   id: VerificationBillingCycle;
   label: string;
   shortLabel: string;
+  durationUnit: VerificationDurationUnit;
+  durationCount: number;
   months: number;
   durationDays: number;
   discountPercent: number;
@@ -230,34 +243,44 @@ export const VERIFICATION_TIERS: ReadonlyArray<VerificationTierConfig> = [
 export const VERIFICATION_CYCLES: ReadonlyArray<VerificationCycleConfig> = [
   {
     id: 'monthly',
-    label: 'Monthly (30 days)',
-    shortLabel: '30 days',
+    label: '1 Month (30 days)',
+    shortLabel: '1 month (30 days)',
+    durationUnit: 'months',
+    durationCount: 1,
     months: 1,
     durationDays: 30,
     discountPercent: 0,
   },
   {
     id: 'quarterly',
-    label: 'Quarterly (90 days)',
-    shortLabel: '90 days',
+    label: '3 Months (90 days)',
+    shortLabel: '3 months (90 days)',
+    durationUnit: 'months',
+    durationCount: 3,
     months: 3,
     durationDays: 90,
     discountPercent: 0,
   },
   {
     id: 'annual',
-    label: '1 Year · Save 20%',
+    label: '1 Year · Save 10%',
     shortLabel: '1 year (365 days)',
+    durationUnit: 'years',
+    durationCount: 1,
     months: 12,
     durationDays: 365,
-    discountPercent: 20,
-    badgeText: 'Save 20%',
+    discountPercent: VERIFICATION_YEAR_DISCOUNT_PERCENT,
+    badgeText: 'Save 10%',
   },
 ] as const;
 
 export interface VerificationFeeBreakdown {
   tier: VerificationTierConfig;
   cycle: VerificationCycleConfig;
+  durationUnit: VerificationDurationUnit;
+  durationCount: number;
+  durationLabel: string;
+  shortLabel: string;
   monthlyRate: number;
   months: number;
   durationDays: number;
@@ -382,6 +405,69 @@ export function getVerificationCycle(cycleId?: string | null): VerificationCycle
   return VERIFICATION_CYCLES.find((c) => c.id === normalized) || VERIFICATION_CYCLES[0];
 }
 
+export function resolveVerificationDuration(
+  cycleOrDuration?: string | VerificationDurationInput | null
+): VerificationCycleConfig {
+  if (typeof cycleOrDuration === 'string' || !cycleOrDuration) {
+    return getVerificationCycle(cycleOrDuration || 'monthly');
+  }
+
+  const rawUnit = String(cycleOrDuration.durationUnit || '').trim().toLowerCase();
+  const hasCount =
+    cycleOrDuration.durationCount !== undefined &&
+    cycleOrDuration.durationCount !== null &&
+    String(cycleOrDuration.durationCount).trim() !== '';
+
+  if (rawUnit === 'years' || rawUnit === 'year' || rawUnit === 'annual') {
+    const parsed = Math.floor(Number(cycleOrDuration.durationCount));
+    const count = Number.isFinite(parsed)
+      ? Math.max(1, Math.min(VERIFICATION_MAX_YEARS, parsed))
+      : 1;
+    const months = count * 12;
+    const durationDays = count * 365;
+    const shortLabel = `${count} ${count === 1 ? 'year' : 'years'} (${durationDays} days)`;
+    return {
+      id: count === 1 ? 'annual' : 'custom_years',
+      label: `${count} ${count === 1 ? 'Year' : 'Years'} · Save ${VERIFICATION_YEAR_DISCOUNT_PERCENT}%`,
+      shortLabel,
+      durationUnit: 'years',
+      durationCount: count,
+      months,
+      durationDays,
+      discountPercent: VERIFICATION_YEAR_DISCOUNT_PERCENT,
+      badgeText: `Save ${VERIFICATION_YEAR_DISCOUNT_PERCENT}%`,
+    };
+  }
+
+  if (rawUnit === 'months' || rawUnit === 'month' || (hasCount && !cycleOrDuration.billingCycle)) {
+    const parsed = Math.floor(Number(cycleOrDuration.durationCount));
+    const count = Number.isFinite(parsed)
+      ? Math.max(1, Math.min(VERIFICATION_MAX_MONTHS, parsed))
+      : 1;
+    const durationDays = count * 30;
+    const shortLabel = `${count} ${count === 1 ? 'month' : 'months'} (${durationDays} days)`;
+    return {
+      id: count === 1 ? 'monthly' : count === 3 ? 'quarterly' : 'custom_months',
+      label: `${count} ${count === 1 ? 'Month' : 'Months'} (${durationDays} days)`,
+      shortLabel,
+      durationUnit: 'months',
+      durationCount: count,
+      months: count,
+      durationDays,
+      discountPercent: 0,
+    };
+  }
+
+  const fallbackCycle = String(cycleOrDuration.billingCycle || '').trim().toLowerCase();
+  if (fallbackCycle === 'custom_years' && hasCount) {
+    return resolveVerificationDuration({ durationUnit: 'years', durationCount: cycleOrDuration.durationCount });
+  }
+  if (fallbackCycle === 'custom_months' && hasCount) {
+    return resolveVerificationDuration({ durationUnit: 'months', durationCount: cycleOrDuration.durationCount });
+  }
+  return getVerificationCycle(fallbackCycle || 'monthly');
+}
+
 export function getEntitlementsForPlan(planId?: string | null): VendorEntitlements {
   const normalized = String(planId || '').trim().toLowerCase();
   if (!normalized || normalized === 'free') return FREE_VENDOR_ENTITLEMENTS;
@@ -407,10 +493,10 @@ export function getVendorEntitlements(
 
 export function computeVerificationFee(
   tierId?: string | null,
-  cycleId?: string | null
+  cycleOrDuration?: string | VerificationDurationInput | null
 ): VerificationFeeBreakdown {
   const tier = getVerificationTier(tierId);
-  const cycle = getVerificationCycle(cycleId);
+  const cycle = resolveVerificationDuration(cycleOrDuration);
   const baseAmount = tier.monthlyPrice * cycle.months;
   const discountAmount = Math.round((baseAmount * cycle.discountPercent) / 100);
   const totalAmount = Math.max(0, baseAmount - discountAmount);
@@ -418,6 +504,18 @@ export function computeVerificationFee(
   return {
     tier,
     cycle,
+    durationUnit: cycle.durationUnit,
+    durationCount: cycle.durationCount,
+    durationLabel: `${cycle.durationCount} ${
+      cycle.durationUnit === 'years'
+        ? cycle.durationCount === 1
+          ? 'Year'
+          : 'Years'
+        : cycle.durationCount === 1
+          ? 'Month'
+          : 'Months'
+    }`,
+    shortLabel: cycle.shortLabel,
     monthlyRate: tier.monthlyPrice,
     months: cycle.months,
     durationDays: cycle.durationDays,
@@ -546,7 +644,7 @@ export function validateVendorCouponCreation(
   if (entitlements.maxActiveCoupons === 0) {
     return {
       ok: false,
-      error: `Checkout promo coupons are unavailable on Free Shop. Upgrade to Starter (₦3,000/month or ₦28,800/year) or higher to create coupons.`,
+      error: `Checkout promo coupons are unavailable on Free Shop. Upgrade to Starter (₦3,000/month or ₦32,400/year with 10% yearly discount) or higher to create coupons.`,
     };
   }
   if (
@@ -588,6 +686,9 @@ export interface VendorVerificationRecord extends Partial<VendorVerificationKycP
   tierId: VerificationTierId;
   tierName: string;
   billingCycle: VerificationBillingCycle;
+  durationUnit?: VerificationDurationUnit;
+  durationCount?: number;
+  months?: number;
   durationDays: number;
   monthlyRate: number;
   baseAmount?: number;

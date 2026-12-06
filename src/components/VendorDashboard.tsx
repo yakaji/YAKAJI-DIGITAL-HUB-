@@ -32,13 +32,45 @@ import { ShopAvatar, ShopCoverBanner } from './ShopDirectoryView';
 import { VerifiedShopBadge } from './VerifiedShopBadge';
 import { VendorAnnouncementPanel } from './VendorAnnouncementPanel';
 import { VendorVerificationWizard } from './VendorVerificationWizard';
+import { DigitalAssetsEditor } from './DigitalAssetsEditor';
+import { SocialMediaListingEditor } from './SocialMediaListingEditor';
+import { CategorySpecsEditor } from './CategorySpecsEditor';
 import { isAnnouncementActive } from '../utils/announcements';
 import { formatPaymentStatusLabel } from '../utils/cryptoQrAndEmail';
+import {
+  summarizeCategorySpecsLine,
+  type CategorySpecsRecord,
+} from '../utils/categoryListingDetails';
+import {
+  DEFAULT_USDT_NGN_RATE,
+  PRESET_CRYPTO_NETWORKS,
+  formatUsdt,
+} from '../utils/cryptoPayments';
+import {
+  CRYPTO_WITHDRAWAL_MAX_USDT,
+  VENDOR_CRYPTO_WITHDRAWAL_FEE_USDT,
+  VENDOR_CRYPTO_WITHDRAWAL_MIN_USDT,
+  VENDOR_NGN_WITHDRAWAL_FEE,
+  resolveVendorWithdrawalQuote,
+} from '../utils/withdrawalRules';
+import {
+  getDefaultDigitalProductType,
+  getDigitalProductSummaryLine,
+  type DigitalAssetRecord,
+  type DigitalProductType,
+  type PublicDigitalAssetMeta,
+} from '../utils/digitalDelivery';
+import {
+  createDefaultSocialMediaDetails,
+  summarizeSocialMediaBadge,
+  type SocialMediaListingDetails,
+} from '../utils/socialMediaListing';
 import {
   getVendorEntitlements,
   type VendorVerificationKycPayload,
   type VendorVerificationRecord,
   type VerificationBillingCycle,
+  type VerificationDurationUnit,
   type VerificationPaymentMethod,
   type VerificationTierId,
 } from '../utils/vendorVerification';
@@ -110,6 +142,13 @@ export type VendorProduct = {
   discountActive?: boolean;
   discountStartAt?: string;
   discountEndAt?: string;
+  isDigital?: boolean;
+  digitalProductType?: DigitalProductType;
+  digitalDeliveryNote?: string;
+  digitalAssets?: DigitalAssetRecord[];
+  digitalAssetsMeta?: PublicDigitalAssetMeta[];
+  socialMediaDetails?: SocialMediaListingDetails;
+  categorySpecs?: CategorySpecsRecord;
 };
 export type VendorOrder = {
   id: string;
@@ -143,6 +182,24 @@ export type VendorProductDraft = {
   discountValue: string;
   discountStartAt: string;
   discountEndAt: string;
+  digitalProductType: DigitalProductType;
+  digitalAssets: DigitalAssetRecord[];
+  digitalDeliveryNote: string;
+  socialMediaDetails?: SocialMediaListingDetails;
+  categorySpecs?: CategorySpecsRecord;
+};
+export type VendorWithdrawFormState = {
+  withdrawMethod: 'bank' | 'crypto';
+  amount: string;
+  amountUsdt: string;
+  bankName: string;
+  accountNumber: string;
+  accountName: string;
+  cryptoCoin: string;
+  cryptoSymbol: string;
+  cryptoNetwork: string;
+  cryptoAddress: string;
+  cryptoMemo: string;
 };
 
 export function VendorDashboard({
@@ -212,6 +269,7 @@ export function VendorDashboard({
   onCancelVendorAnnouncement,
   onRefreshVendorAnnouncements,
   onOpenMessages,
+  activeUsdtRate = DEFAULT_USDT_NGN_RATE,
 }: {
   user: VendorUser | null;
   vendor: VendorAccount | null;
@@ -225,9 +283,10 @@ export function VendorDashboard({
   isAdmin: boolean;
   wallet: any;
   settings: { withdrawalFee: number; commissionPercent: number };
-  withdrawForm: { amount: string; bankName: string; accountNumber: string; accountName: string };
-  setWithdrawForm: (next: { amount: string; bankName: string; accountNumber: string; accountName: string }) => void;
+  withdrawForm: VendorWithdrawFormState;
+  setWithdrawForm: (next: VendorWithdrawFormState) => void;
   requestWithdrawal: (e: FormEvent) => Promise<void>;
+  activeUsdtRate?: number;
   vendorReports: any;
   analyticsPeriod: 'day' | 'week' | 'month' | 'year';
   setAnalyticsPeriod: (p: 'day' | 'week' | 'month' | 'year') => void;
@@ -277,6 +336,8 @@ export function VendorDashboard({
   onStartVerificationPayment: (payload: {
     tierId: VerificationTierId;
     billingCycle: VerificationBillingCycle;
+    durationUnit: VerificationDurationUnit;
+    durationCount: number;
     paymentMethod: VerificationPaymentMethod;
   }) => Promise<any>;
   onVerifyVerificationPaystack: (reference: string) => Promise<void>;
@@ -706,7 +767,7 @@ export function VendorDashboard({
                 </b>
               </div>
               <button type="button" className="secondary-btn" onClick={() => setActiveTab('verification')}>
-                <ShieldCheck size={14} /> {entitlements.isPaidTier ? 'Compare / Upgrade Plan (Save 20% Yearly)' : 'Upgrade Plan · From ₦3,000/mo'}
+                <ShieldCheck size={14} /> {entitlements.isPaidTier ? 'Compare / Upgrade Plan (Save 10% Yearly)' : 'Upgrade Plan · From ₦3,000/mo'}
               </button>
             </div>
             <div className="vendor-plan-quotas">
@@ -751,9 +812,9 @@ export function VendorDashboard({
                 <section className="panel verify-overview-callout">
                   <div className="verify-overview-copy">
                     <span className="eyebrow">UNLOCK PAID VENDOR TOOLS &amp; BLUE TICK</span>
-                    <h3>Verify {vendor.shopName} — Starter from ₦3,000/month (₦28,800/year · Save 20%)</h3>
+                    <h3>Verify {vendor.shopName} — Starter from ₦3,000/month (₦32,400/year · Save 10%)</h3>
                     <p>
-                      Free shops are limited to 5 products with no coupons, discounts, or cover banner. Upgrade to <b>Starter</b> (₦3,000/mo), <b>Plus</b>, <b>Premium</b>, or <b>Pro Max</b>, attach your CAC &amp; National ID, and unlock full seller tools plus your blue verified tick.
+                      Free shops are limited to 5 products with no coupons, discounts, or cover banner. Choose how many months or years you want (10% discount on years), upgrade to <b>Starter</b>, <b>Plus</b>, <b>Premium</b>, or <b>Pro Max</b>, attach your CAC &amp; National ID, and unlock full seller tools plus your blue verified tick.
                     </p>
                   </div>
                   <button
@@ -1047,7 +1108,23 @@ export function VendorDashboard({
                   </label>
                   <label>
                     Category
-                    <select disabled={productLimitReached} value={draft.category} onChange={e => setDraft({ ...draft, category: e.target.value })}>
+                    <select
+                      disabled={productLimitReached}
+                      value={draft.category}
+                      onChange={e => {
+                        const nextCategory = e.target.value;
+                        setDraft(current => ({
+                          ...current,
+                          category: nextCategory,
+                          ...(nextCategory === 'Social Media' && !current.socialMediaDetails
+                            ? { socialMediaDetails: createDefaultSocialMediaDetails() }
+                            : {}),
+                          ...(!editing && current.digitalAssets.length === 0
+                            ? { digitalProductType: getDefaultDigitalProductType(nextCategory) }
+                            : {}),
+                        }));
+                      }}
+                    >
                       {categories.filter(x => x !== 'All').map(x => <option key={x}>{x}</option>)}
                     </select>
                   </label>
@@ -1242,6 +1319,35 @@ export function VendorDashboard({
                       </div>
                     </div>
                   )}
+                  {draft.category === 'Social Media' ? (
+                    <SocialMediaListingEditor
+                      value={draft.socialMediaDetails}
+                      disabled={productLimitReached || busy}
+                      onChange={(nextSocial) =>
+                        setDraft(current => ({ ...current, socialMediaDetails: nextSocial }))
+                      }
+                    />
+                  ) : (
+                    <CategorySpecsEditor
+                      category={draft.category}
+                      value={draft.categorySpecs}
+                      disabled={productLimitReached || busy}
+                      onChange={(nextSpecs) =>
+                        setDraft(current => ({ ...current, categorySpecs: nextSpecs }))
+                      }
+                    />
+                  )}
+                  <DigitalAssetsEditor
+                    productId={editing ? draft.id : undefined}
+                    category={draft.category}
+                    digitalProductType={draft.digitalProductType}
+                    digitalAssets={draft.digitalAssets}
+                    digitalDeliveryNote={draft.digitalDeliveryNote}
+                    disabled={productLimitReached || busy}
+                    onChangeType={(nextType) => setDraft(current => ({ ...current, digitalProductType: nextType }))}
+                    onChangeAssets={(nextAssets) => setDraft(current => ({ ...current, digitalAssets: nextAssets }))}
+                    onChangeNote={(nextNote) => setDraft(current => ({ ...current, digitalDeliveryNote: nextNote }))}
+                  />
                   <button className="primary-btn" disabled={busy || productLimitReached}>
                     {busy ? 'Saving product...' : editing ? 'Save changes' : 'Publish product'}{' '}
                     <UploadCloud size={17} />
@@ -1296,7 +1402,7 @@ export function VendorDashboard({
                     {filteredProducts.map(p => (
                       <div className="manage-row tabular-nums" key={p.id}>
                         <div className="mini-product">
-                          {p.images?.[0] ? <img src={p.images[0]} alt={p.name} /> : <Package size={18} />}
+                          {(p.images?.[0] || p.socialMediaDetails?.screenshots?.[0]) ? <img src={p.images?.[0] || p.socialMediaDetails?.screenshots?.[0]} alt={p.name} /> : <Package size={18} />}
                         </div>
                         <div className="manage-main">
                           <b>{p.name}</b>
@@ -1306,6 +1412,27 @@ export function VendorDashboard({
                               ? `${money(p.price)} sale (was ${money(p.standardPrice || p.price)})`
                               : money(p.price)}{' '}
                             · Stock {p.stock} · Affiliate {Number(p.affiliateCommissionPercent ?? 0)}%
+                            {p.category === 'Social Media' && p.socialMediaDetails && (
+                              <>
+                                {' · '}
+                                {summarizeSocialMediaBadge(p.socialMediaDetails)}
+                              </>
+                            )}
+                            {p.category !== 'Social Media' && p.categorySpecs && summarizeCategorySpecsLine(p.category, p.categorySpecs, 2) && (
+                              <>
+                                {' · '}
+                                {summarizeCategorySpecsLine(p.category, p.categorySpecs, 2)}
+                              </>
+                            )}
+                            {(p.digitalAssetsMeta?.length || p.digitalAssets?.length || (p.digitalProductType && p.digitalProductType !== 'physical')) && (
+                              <>
+                                {' · '}
+                                {getDigitalProductSummaryLine(
+                                  p.digitalProductType || 'digital_file',
+                                  p.digitalAssets?.length ?? p.digitalAssetsMeta?.length ?? 0
+                                )}
+                              </>
+                            )}
                           </small>
                         </div>
                         <span className={'status ' + (p.status === 'approved' ? 'approved' : p.status === 'rejected' ? 'rejected' : 'pending')}>
@@ -1692,109 +1819,286 @@ export function VendorDashboard({
             </section>
           )}
 
-          {activeTab === 'payouts' && (
-            <div className="seller-overview-grid">
-              <section className="panel">
-                <div className="panel-title">
-                  <div>
-                    <span className="eyebrow">BANK SETTLEMENT</span>
-                    <h2>Request sales withdrawal</h2>
-                    <p>Available earnings: <b className="tabular-nums">{money(wallet?.available || 0)}</b></p>
+          {activeTab === 'payouts' && (() => {
+            const payoutMethod = withdrawForm.withdrawMethod === 'crypto' ? 'crypto' : 'bank';
+            const usdtRate = Number(activeUsdtRate || DEFAULT_USDT_NGN_RATE);
+            const liveQuote = resolveVendorWithdrawalQuote({
+              method: payoutMethod,
+              amountNgn: withdrawForm.amount,
+              amountUsdt: withdrawForm.amountUsdt,
+              usdtNgnRate: usdtRate,
+            });
+            const usdtNetworks = PRESET_CRYPTO_NETWORKS.filter(p => p.symbol === 'USDT' || p.symbol === 'USDC');
+            return (
+              <div className="seller-overview-grid">
+                <section className="panel">
+                  <div className="panel-title">
+                    <div>
+                      <span className="eyebrow">NAIRA &amp; CRYPTO SETTLEMENT</span>
+                      <h2>Request sales withdrawal</h2>
+                      <p>
+                        Available earnings: <b className="tabular-nums">{money(wallet?.available || 0)}</b>
+                      </p>
+                    </div>
+                    <button type="button" className="secondary-btn" onClick={() => void openWallet()}>
+                      Open Wallet
+                    </button>
                   </div>
-                  <button type="button" className="secondary-btn" onClick={() => void openWallet()}>
-                    Open Wallet
-                  </button>
-                </div>
 
-                <div className="seller-ledger-rows tabular-nums">
-                  <div><span>Spendable wallet balance</span><b>{money(wallet?.walletBalance || 0)}</b></div>
-                  <div><span>Completed gross sales</span><b>{money(wallet?.gross || 0)}</b></div>
-                  <div><span>Marketplace commission</span><b className="ledger-deduction">−{money(wallet?.marketplaceCommission || 0)}</b></div>
-                  <div><span>Affiliate commission</span><b className="ledger-deduction">−{money(wallet?.affiliateCommission || 0)}</b></div>
-                  <div><span>Payment gateway fees</span><b className="ledger-deduction">−{money(wallet?.paymentGatewayFees || 0)}</b></div>
-                  <div className="ledger-net-row"><span>Available to withdraw</span><strong>{money(wallet?.available || 0)}</strong></div>
-                </div>
-
-                <form className="product-form" onSubmit={requestWithdrawal}>
-                  <label>
-                    Withdrawal amount (₦)
-                    <input
-                      type="number"
-                      min="1"
-                      required
-                      value={withdrawForm.amount}
-                      onChange={e => setWithdrawForm({ ...withdrawForm, amount: e.target.value })}
-                    />
-                  </label>
-                  <label>
-                    Bank name
-                    <input
-                      required
-                      value={withdrawForm.bankName}
-                      onChange={e => setWithdrawForm({ ...withdrawForm, bankName: e.target.value })}
-                    />
-                  </label>
-                  <label>
-                    10-digit account number
-                    <input
-                      required
-                      inputMode="numeric"
-                      maxLength={10}
-                      value={withdrawForm.accountNumber}
-                      onChange={e => setWithdrawForm({ ...withdrawForm, accountNumber: e.target.value })}
-                    />
-                  </label>
-                  <label>
-                    Account name
-                    <input
-                      required
-                      value={withdrawForm.accountName}
-                      onChange={e => setWithdrawForm({ ...withdrawForm, accountName: e.target.value })}
-                    />
-                  </label>
-                  <div className="full-field checkout-note">
-                    Net earnings exclude marketplace commission, affiliate payouts, and Paystack processing fees. Withdrawal fee:{' '}
-                    <b className="tabular-nums">{money(wallet?.withdrawalFee ?? settings?.withdrawalFee ?? 100)}</b>. Owner approval required.
+                  <div className="seller-ledger-rows tabular-nums">
+                    <div><span>Spendable wallet balance</span><b>{money(wallet?.walletBalance || 0)}</b></div>
+                    <div><span>Completed gross sales</span><b>{money(wallet?.gross || 0)}</b></div>
+                    <div><span>Marketplace commission</span><b className="ledger-deduction">−{money(wallet?.marketplaceCommission || 0)}</b></div>
+                    <div><span>Affiliate commission</span><b className="ledger-deduction">−{money(wallet?.affiliateCommission || 0)}</b></div>
+                    <div><span>Payment gateway fees</span><b className="ledger-deduction">−{money(wallet?.paymentGatewayFees || 0)}</b></div>
+                    <div className="ledger-net-row"><span>Available to withdraw</span><strong>{money(wallet?.available || 0)}</strong></div>
                   </div>
-                  <button className="primary-btn">Request withdrawal</button>
-                </form>
-              </section>
 
-              <section className="panel">
-                <div className="panel-title">
-                  <div>
-                    <span className="eyebrow">PAYOUT LEDGER</span>
-                    <h2>Withdrawal history ({(wallet?.withdrawals || []).length})</h2>
-                    <p>Track all submitted bank transfer requests from your store sales.</p>
+                  <div className="withdraw-method-tabs" role="tablist" aria-label="Vendor payout method">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={payoutMethod === 'bank'}
+                      className={'withdraw-method-tab' + (payoutMethod === 'bank' ? ' is-active' : '')}
+                      onClick={() => setWithdrawForm({ ...withdrawForm, withdrawMethod: 'bank' })}
+                    >
+                      <b>Naira Bank Transfer</b>
+                      <small>Fee {money(VENDOR_NGN_WITHDRAWAL_FEE)}</small>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={payoutMethod === 'crypto'}
+                      className={'withdraw-method-tab' + (payoutMethod === 'crypto' ? ' is-active' : '')}
+                      onClick={() => setWithdrawForm({ ...withdrawForm, withdrawMethod: 'crypto' })}
+                    >
+                      <b>USDT Cryptocurrency</b>
+                      <small>Fee {VENDOR_CRYPTO_WITHDRAWAL_FEE_USDT} USDT · Max {CRYPTO_WITHDRAWAL_MAX_USDT} USDT</small>
+                    </button>
                   </div>
-                </div>
-                {(wallet?.withdrawals || []).length ? (
-                  <div className="seller-scroll-panel">
-                    {(wallet?.withdrawals || []).map((w: any) => (
-                      <div className="manage-row tabular-nums" key={w.id}>
-                        <div className="manage-main">
-                          <b>{money(w.amount)} requested · Net {money(w.netAmount)}</b>
-                          <small>
-                            {w.bankName} · {w.accountNumber} · Fee {money(w.fee)}
-                            {w.createdAt ? ` · ${new Date(w.createdAt).toLocaleString()}` : ''}
-                          </small>
+
+                  <form className="product-form" onSubmit={requestWithdrawal}>
+                    {payoutMethod === 'bank' ? (
+                      <>
+                        <label>
+                          Withdrawal amount (₦)
+                          <input
+                            type="number"
+                            min={VENDOR_NGN_WITHDRAWAL_FEE + 1}
+                            step="1"
+                            required
+                            value={withdrawForm.amount}
+                            onChange={e => setWithdrawForm({ ...withdrawForm, amount: e.target.value })}
+                            placeholder={`Must exceed ₦${VENDOR_NGN_WITHDRAWAL_FEE.toLocaleString('en-NG')}`}
+                          />
+                        </label>
+                        <label>
+                          Bank name
+                          <input
+                            required
+                            value={withdrawForm.bankName}
+                            onChange={e => setWithdrawForm({ ...withdrawForm, bankName: e.target.value })}
+                            placeholder="e.g. Moniepoint MFB"
+                          />
+                        </label>
+                        <label>
+                          10-digit account number
+                          <input
+                            required
+                            inputMode="numeric"
+                            pattern="[0-9]{10}"
+                            maxLength={10}
+                            value={withdrawForm.accountNumber}
+                            onChange={e =>
+                              setWithdrawForm({
+                                ...withdrawForm,
+                                accountNumber: e.target.value.replace(/\D/g, '').slice(0, 10),
+                              })
+                            }
+                            placeholder="0123456789"
+                          />
+                        </label>
+                        <label>
+                          Account name
+                          <input
+                            required
+                            value={withdrawForm.accountName}
+                            onChange={e => setWithdrawForm({ ...withdrawForm, accountName: e.target.value })}
+                            placeholder="Full bank account name"
+                          />
+                        </label>
+                        <div className="full-field checkout-note tabular-nums">
+                          {liveQuote.ok ? (
+                            <>
+                              Requested: <b>{money(liveQuote.quote.reservedNgn)}</b> · Vendor Naira withdrawal fee:{' '}
+                              <b>{money(VENDOR_NGN_WITHDRAWAL_FEE)}</b> · You receive:{' '}
+                              <strong>{money(liveQuote.quote.netNgn)}</strong>. Owner approval required.
+                            </>
+                          ) : (
+                            <>
+                              Vendor Naira withdrawal fee: <b>{money(VENDOR_NGN_WITHDRAWAL_FEE)}</b>. Enter an amount
+                              above ₦{VENDOR_NGN_WITHDRAWAL_FEE.toLocaleString('en-NG')} (owner approval required).
+                            </>
+                          )}
                         </div>
-                        <span className={'status ' + (w.status === 'paid' ? 'approved' : w.status === 'rejected' ? 'rejected' : 'pending')}>
-                          {w.status}
-                        </span>
-                      </div>
-                    ))}
+                      </>
+                    ) : (
+                      <>
+                        <label>
+                          Crypto withdrawal amount (USDT)
+                          <input
+                            type="number"
+                            min={VENDOR_CRYPTO_WITHDRAWAL_MIN_USDT}
+                            max={CRYPTO_WITHDRAWAL_MAX_USDT}
+                            step="0.01"
+                            required
+                            value={withdrawForm.amountUsdt}
+                            onChange={e => setWithdrawForm({ ...withdrawForm, amountUsdt: e.target.value })}
+                            placeholder={`${VENDOR_CRYPTO_WITHDRAWAL_MIN_USDT}.00 – ${CRYPTO_WITHDRAWAL_MAX_USDT}.00`}
+                          />
+                          <small>
+                            Min {VENDOR_CRYPTO_WITHDRAWAL_MIN_USDT} USDT · Max {CRYPTO_WITHDRAWAL_MAX_USDT} USDT per request
+                          </small>
+                        </label>
+                        <label>
+                          Receiving coin &amp; network
+                          <select
+                            required
+                            value={`${withdrawForm.cryptoSymbol || 'USDT'}::${withdrawForm.cryptoNetwork || 'TRC-20 (Tron)'}`}
+                            onChange={e => {
+                              const [sym, net] = e.target.value.split('::');
+                              const preset = usdtNetworks.find(p => p.symbol === sym && p.network === net);
+                              setWithdrawForm({
+                                ...withdrawForm,
+                                cryptoCoin: preset?.coin || 'Tether USD',
+                                cryptoSymbol: sym || 'USDT',
+                                cryptoNetwork: net || 'TRC-20 (Tron)',
+                              });
+                            }}
+                          >
+                            {usdtNetworks.map(opt => (
+                              <option key={`${opt.symbol}-${opt.network}`} value={`${opt.symbol}::${opt.network}`}>
+                                {opt.symbol} · {opt.network}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <label className="full-field">
+                          Destination wallet address ({withdrawForm.cryptoSymbol || 'USDT'} · {withdrawForm.cryptoNetwork || 'TRC-20 (Tron)'})
+                          <input
+                            required
+                            minLength={16}
+                            maxLength={160}
+                            value={withdrawForm.cryptoAddress}
+                            onChange={e => setWithdrawForm({ ...withdrawForm, cryptoAddress: e.target.value.trim() })}
+                            placeholder="Paste your receiving USDT wallet address carefully"
+                          />
+                        </label>
+                        <label className="full-field">
+                          Tag / Memo (optional)
+                          <input
+                            maxLength={64}
+                            value={withdrawForm.cryptoMemo}
+                            onChange={e => setWithdrawForm({ ...withdrawForm, cryptoMemo: e.target.value })}
+                            placeholder="Optional network tag or note"
+                          />
+                        </label>
+                        <div className="full-field crypto-withdraw-summary tabular-nums">
+                          {liveQuote.ok ? (
+                            <>
+                              <div>
+                                <span>Requested payout</span>
+                                <b>
+                                  {formatUsdt(liveQuote.quote.amountUsdt)} ({money(liveQuote.quote.reservedNgn)} deducted from earnings)
+                                </b>
+                              </div>
+                              <div>
+                                <span>Vendor crypto withdrawal fee</span>
+                                <b className="ledger-deduction">−{formatUsdt(liveQuote.quote.feeUsdt)}</b>
+                              </div>
+                              <div className="crypto-withdraw-net">
+                                <span>Net crypto you receive</span>
+                                <strong>{formatUsdt(liveQuote.quote.netUsdt)}</strong>
+                              </div>
+                              <small>Rate: 1 USDT = ₦{usdtRate.toLocaleString('en-NG')} · Max {CRYPTO_WITHDRAWAL_MAX_USDT} USDT per request.</small>
+                            </>
+                          ) : (
+                            <small>
+                              Enter between {VENDOR_CRYPTO_WITHDRAWAL_MIN_USDT} and {CRYPTO_WITHDRAWAL_MAX_USDT} USDT.
+                              Vendor crypto fee is fixed at {VENDOR_CRYPTO_WITHDRAWAL_FEE_USDT} USDT.
+                            </small>
+                          )}
+                        </div>
+                      </>
+                    )}
+                    <button className="primary-btn" disabled={busy}>
+                      {payoutMethod === 'crypto' ? 'Request crypto withdrawal' : 'Request bank withdrawal'}
+                    </button>
+                  </form>
+                </section>
+
+                <section className="panel">
+                  <div className="panel-title">
+                    <div>
+                      <span className="eyebrow">PAYOUT LEDGER</span>
+                      <h2>Withdrawal history ({(wallet?.withdrawals || []).length})</h2>
+                      <p>Track all submitted Naira bank and USDT crypto payout requests from your store sales.</p>
+                    </div>
                   </div>
-                ) : (
-                  <div className="chart-empty compact">
-                    <CheckCircle2 size={26} />
-                    <b>No withdrawal requests yet</b>
-                    <small>Your submitted sales payout requests will appear here with status updates.</small>
-                  </div>
-                )}
-              </section>
-            </div>
-          )}
+                  {(wallet?.withdrawals || []).length ? (
+                    <div className="seller-scroll-panel">
+                      {(wallet?.withdrawals || []).map((w: any) => {
+                        const isCrypto = String(w.withdrawMethod || 'bank') === 'crypto';
+                        return (
+                          <div className="manage-row tabular-nums" key={w.id}>
+                            <div className="manage-main">
+                              {isCrypto ? (
+                                <>
+                                  <b>
+                                    {formatUsdt(Number(w.amountUsdt || 0))} requested · Net{' '}
+                                    {formatUsdt(Number(w.netUsdt || 0))}
+                                  </b>
+                                  <small>
+                                    CRYPTO ({w.cryptoSymbol || 'USDT'} · {w.cryptoNetwork}) · {w.cryptoAddress} · Fee{' '}
+                                    {formatUsdt(Number(w.feeUsdt || VENDOR_CRYPTO_WITHDRAWAL_FEE_USDT))} ({money(w.amount)} earnings)
+                                    {w.createdAt ? ` · ${new Date(w.createdAt).toLocaleString()}` : ''}
+                                  </small>
+                                </>
+                              ) : (
+                                <>
+                                  <b>
+                                    {money(w.amount)} requested · Net {money(w.netAmount)}
+                                  </b>
+                                  <small>
+                                    {w.bankName} · {w.accountNumber} · Fee {money(w.fee)}
+                                    {w.createdAt ? ` · ${new Date(w.createdAt).toLocaleString()}` : ''}
+                                  </small>
+                                </>
+                              )}
+                            </div>
+                            <span
+                              className={
+                                'status ' +
+                                (w.status === 'paid' ? 'approved' : w.status === 'rejected' ? 'rejected' : 'pending')
+                              }
+                            >
+                              {w.status}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="chart-empty compact">
+                      <CheckCircle2 size={26} />
+                      <b>No withdrawal requests yet</b>
+                      <small>Your submitted sales payout requests will appear here with status updates.</small>
+                    </div>
+                  )}
+                </section>
+              </div>
+            );
+          })()}
           {activeTab === 'shop' && (
             <section className="panel shop-profile-editor-panel" id="vendor-shop-profile">
               <div className="panel-title">
@@ -1835,7 +2139,7 @@ export function VendorDashboard({
                   {!isAdmin && !entitlements.allowCoverBanner ? (
                     <div className="vendor-gate-inline">
                       <Lock size={14} />
-                      <span>Custom cover banners unlock on Starter (₦3,000/mo or ₦28,800/yr). Shop icon uploads are free.</span>
+                      <span>Custom cover banners unlock on Starter (₦3,000/mo or ₦32,400/yr). Shop icon uploads are free.</span>
                       <button type="button" className="secondary-btn" onClick={() => setActiveTab('verification')}>
                         Unlock on Starter
                       </button>

@@ -1,9 +1,12 @@
 import express from 'express';
+import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
+import { getInitialCatalogHtmlBootstrap } from './index';
 import { createApiExpressApp } from './server/express-app';
 import { registerWsBroadcaster } from './server/appdeploy-sdk';
+import { injectCatalogBootstrapIntoHtml } from './src/utils/catalogBootstrap';
 import {
   readCookieValue,
   SESSION_COOKIE_NAME,
@@ -70,21 +73,85 @@ async function startServer() {
     }
   );
 
+  async function loadBootstrapPayloadSafe() {
+    try {
+      return await Promise.race([
+        getInitialCatalogHtmlBootstrap(),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+      ]);
+    } catch {
+      return null;
+    }
+  }
+
+  function isHtmlPageNavigation(req: express.Request): boolean {
+    if (req.method !== 'GET') return false;
+    const reqPath = req.path || '/';
+    if (
+      reqPath.startsWith('/api/') ||
+      reqPath.startsWith('/share/') ||
+      reqPath.startsWith('/_storage/') ||
+      reqPath.startsWith('/assets/') ||
+      reqPath.startsWith('/src/') ||
+      reqPath.startsWith('/node_modules/') ||
+      reqPath.startsWith('/@')
+    ) {
+      return false;
+    }
+    if (/\.[a-zA-Z0-9]{1,8}$/.test(reqPath) && !reqPath.endsWith('.html')) {
+      return false;
+    }
+    const accept = String(req.headers.accept || '');
+    return accept.includes('text/html') || accept === '*/*' || !accept;
+  }
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
-      appType: 'spa',
+      appType: 'custom',
     });
     app.use(vite.middlewares);
+    app.use(async (req, res, next) => {
+      if (!isHtmlPageNavigation(req)) {
+        next();
+        return;
+      }
+      try {
+        const indexPath = path.resolve(process.cwd(), 'index.html');
+        const template = await fs.readFile(indexPath, 'utf8');
+        const transformed = await vite.transformIndexHtml(req.originalUrl, template);
+        const bootstrap = await loadBootstrapPayloadSafe();
+        const html = injectCatalogBootstrapIntoHtml(transformed, bootstrap);
+        res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').end(html);
+      } catch (err) {
+        vite.ssrFixStacktrace(err as Error);
+        next(err);
+      }
+    });
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     const assetsDir = path.join(distDir, 'assets');
+    let cachedProdHtml: string | null = null;
+    const readProdHtml = async () => {
+      if (!cachedProdHtml) {
+        cachedProdHtml = await fs.readFile(path.join(distDir, 'index.html'), 'utf8');
+      }
+      return cachedProdHtml;
+    };
     app.use('/assets', express.static(assetsDir, { maxAge: '1y', immutable: true, etag: true }));
-    app.use(express.static(distDir, { maxAge: '5m', etag: true }));
-    app.use((_req, res) => {
-      res.setHeader('Cache-Control', 'no-cache');
-      res.sendFile(path.join(distDir, 'index.html'));
+    app.use(express.static(distDir, { index: false, maxAge: '5m', etag: true }));
+    app.use(async (req, res) => {
+      try {
+        const template = await readProdHtml();
+        const bootstrap = await loadBootstrapPayloadSafe();
+        const html = injectCatalogBootstrapIntoHtml(template, bootstrap);
+        res.setHeader('Cache-Control', 'no-cache');
+        res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').end(html);
+      } catch {
+        res.setHeader('Cache-Control', 'no-cache');
+        res.sendFile(path.join(distDir, 'index.html'));
+      }
     });
   }
 

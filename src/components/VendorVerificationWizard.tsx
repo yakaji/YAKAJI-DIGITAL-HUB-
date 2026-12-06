@@ -20,15 +20,19 @@ import { fetchProtectedBlobUrl } from '../lib/appdeploy-client';
 import { VerifiedShopBadge } from './VerifiedShopBadge';
 import {
   VENDOR_FEATURE_MATRIX,
-  VERIFICATION_CYCLES,
+  VERIFICATION_MAX_MONTHS,
+  VERIFICATION_MAX_YEARS,
   VERIFICATION_TIERS,
+  VERIFICATION_YEAR_DISCOUNT_PERCENT,
   computeVerificationFee,
   getVendorEntitlements,
   getVerificationStepSummary,
   isVendorVerificationActive,
+  resolveVerificationDuration,
   type VendorVerificationKycPayload,
   type VendorVerificationRecord,
   type VerificationBillingCycle,
+  type VerificationDurationUnit,
   type VerificationPaymentMethod,
   type VerificationTierId,
 } from '../utils/vendorVerification';
@@ -168,6 +172,8 @@ export function VendorVerificationWizard({
   onStartPayment: (payload: {
     tierId: VerificationTierId;
     billingCycle: VerificationBillingCycle;
+    durationUnit: VerificationDurationUnit;
+    durationCount: number;
     paymentMethod: VerificationPaymentMethod;
   }) => Promise<{
     authorizationUrl?: string;
@@ -186,8 +192,18 @@ export function VendorVerificationWizard({
   busy: boolean;
   docUploadBusy: '' | 'cac' | 'national_id';
 }) {
+  const initialDuration = resolveVerificationDuration(
+    verification
+      ? {
+          billingCycle: verification.billingCycle,
+          durationUnit: verification.durationUnit,
+          durationCount: verification.durationCount,
+        }
+      : 'monthly'
+  );
   const [selectedTier, setSelectedTier] = useState<VerificationTierId>(verification?.tierId || 'starter');
-  const [selectedCycle, setSelectedCycle] = useState<VerificationBillingCycle>(verification?.billingCycle || 'monthly');
+  const [durationUnit, setDurationUnit] = useState<VerificationDurationUnit>(initialDuration.durationUnit);
+  const [durationCount, setDurationCount] = useState<number>(initialDuration.durationCount);
   const [paymentMethod, setPaymentMethod] = useState<VerificationPaymentMethod>(
     paystackConfigured ? 'Paystack' : 'Wallet'
   );
@@ -223,7 +239,15 @@ export function VendorVerificationWizard({
 
   useEffect(() => {
     if (verification?.tierId) setSelectedTier(verification.tierId);
-    if (verification?.billingCycle) setSelectedCycle(verification.billingCycle);
+    if (verification?.durationUnit || verification?.billingCycle) {
+      const resolved = resolveVerificationDuration({
+        billingCycle: verification.billingCycle,
+        durationUnit: verification.durationUnit,
+        durationCount: verification.durationCount,
+      });
+      setDurationUnit(resolved.durationUnit);
+      setDurationCount(resolved.durationCount);
+    }
     if (verification) {
       setKycForm((curr) => ({
         legalBusinessName: verification.legalBusinessName || curr.legalBusinessName || vendor.shopName || '',
@@ -250,18 +274,29 @@ export function VendorVerificationWizard({
   const summary = getVerificationStepSummary(verification);
   const activeVerified = isVendorVerificationActive(vendor) || summary.isVerified;
   const currentEntitlements = getVendorEntitlements(vendor);
-  const feeBreakdown = computeVerificationFee(selectedTier, selectedCycle);
+  const feeBreakdown = computeVerificationFee(selectedTier, { durationUnit, durationCount });
   const canEditKyc = summary.paymentPaid && verification?.status !== 'pending_review';
   const showStep1Plans =
     !summary.paymentPaid &&
     verification?.status !== 'pending_review' &&
     (!activeVerified || showRenewalPlans);
 
+  function switchDurationUnit(nextUnit: VerificationDurationUnit) {
+    setDurationUnit(nextUnit);
+    if (nextUnit === 'years') {
+      setDurationCount((curr) => Math.max(1, Math.min(VERIFICATION_MAX_YEARS, curr > VERIFICATION_MAX_YEARS ? 1 : curr)));
+    } else {
+      setDurationCount((curr) => Math.max(1, Math.min(VERIFICATION_MAX_MONTHS, curr)));
+    }
+  }
+
   async function handleStartPayment(e: FormEvent) {
     e.preventDefault();
     const res = await onStartPayment({
       tierId: selectedTier,
-      billingCycle: selectedCycle,
+      billingCycle: feeBreakdown.cycle.id,
+      durationUnit: feeBreakdown.durationUnit,
+      durationCount: feeBreakdown.durationCount,
       paymentMethod,
     });
     if (res?.bankTransfer) {
@@ -297,8 +332,7 @@ export function VendorVerificationWizard({
               />
             </h2>
             <p>
-              Verify your shop step by step: choose a verification plan starting at ₦3,000/month (₦9,000 for 90 days, or ₦28,800 for 1 full year with 20% off),
-              confirm payment, then attach your Business CAC certificate, National ID card, and full owner details for admin approval.
+              Verify your shop step by step: choose a verification plan starting at ₦3,000/month, select how many <b>months</b> or <b>years</b> you want (with an automatic <b>10% yearly discount</b> on multi-year or 1-year plans), confirm payment, then attach your Business CAC certificate, National ID card, and full owner details for admin approval.
             </p>
           </div>
           <button type="button" className="secondary-btn" onClick={() => void onRefresh()} disabled={busy}>
@@ -504,31 +538,122 @@ export function VendorVerificationWizard({
           <div className="panel-title">
             <div>
               <span className="eyebrow">STEP 1 · VERIFICATION TIER &amp; PAYMENT</span>
-              <h2>Choose your verification tier (Starter ₦3,000/month · Save 20% on 1 Year)</h2>
+              <h2>Choose your verification tier &amp; duration (Save {VERIFICATION_YEAR_DISCOUNT_PERCENT}% on Years)</h2>
               <p>
-                Free shops are limited to 5 products with no coupons, discounts, or cover banner. Upgrade to Starter (₦3,000/mo), Plus, Premium, or Pro Max — and save 20% when paying for 1 full year (365 days).
+                Free shops are limited to 5 products with no coupons, discounts, or cover banner. Pick <b>Months</b> (1–{VERIFICATION_MAX_MONTHS}) or <b>Years</b> (1–{VERIFICATION_MAX_YEARS}) to calculate your exact fee — yearly selections get an automatic {VERIFICATION_YEAR_DISCOUNT_PERCENT}% discount.
               </p>
             </div>
+          </div>
 
-            <div className="profit-cal-tabs verify-cycle-toggle" role="tablist" aria-label="Verification billing cadence">
-              {VERIFICATION_CYCLES.map((cycle) => (
+          <div className="verify-duration-bar" aria-label="Verification duration calculator">
+            <div className="verify-duration-unit-wrap">
+              <span className="verify-duration-label">Billing unit</span>
+              <div className="profit-cal-tabs verify-cycle-toggle" role="tablist" aria-label="Choose months or years">
                 <button
-                  key={cycle.id}
                   type="button"
                   role="tab"
-                  aria-selected={selectedCycle === cycle.id}
-                  className={selectedCycle === cycle.id ? 'active' : ''}
-                  onClick={() => setSelectedCycle(cycle.id)}
+                  aria-selected={durationUnit === 'months'}
+                  className={durationUnit === 'months' ? 'active' : ''}
+                  onClick={() => switchDurationUnit('months')}
                 >
-                  {cycle.label}
+                  Months
                 </button>
-              ))}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={durationUnit === 'years'}
+                  className={durationUnit === 'years' ? 'active' : ''}
+                  onClick={() => switchDurationUnit('years')}
+                >
+                  Years · Save {VERIFICATION_YEAR_DISCOUNT_PERCENT}%
+                </button>
+              </div>
+            </div>
+
+            <div className="verify-duration-count-wrap">
+              <label className="verify-duration-label" htmlFor="verify-duration-select">
+                {durationUnit === 'years' ? 'Select number of years' : 'Select number of months'}
+              </label>
+              <div className="verify-duration-controls">
+                <div className="verify-quick-counts" role="group" aria-label="Quick duration presets">
+                  {(durationUnit === 'years' ? [1, 2, 3, 5] : [1, 3, 6, 9, 12]).map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      className={'verify-count-chip' + (durationCount === preset ? ' is-active' : '')}
+                      onClick={() => setDurationCount(preset)}
+                    >
+                      {preset} {durationUnit === 'years' ? (preset === 1 ? 'yr' : 'yrs') : preset === 1 ? 'mo' : 'mos'}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="verify-duration-select-wrap">
+                  <button
+                    type="button"
+                    className="secondary-btn verify-step-count-btn"
+                    aria-label={durationUnit === 'years' ? 'Decrease years' : 'Decrease months'}
+                    disabled={durationCount <= 1}
+                    onClick={() => setDurationCount((c) => Math.max(1, c - 1))}
+                  >
+                    -
+                  </button>
+                  <select
+                    id="verify-duration-select"
+                    className="verify-duration-select tabular-nums"
+                    aria-label={durationUnit === 'years' ? 'Number of years' : 'Number of months'}
+                    value={durationCount}
+                    onChange={(e) => setDurationCount(Math.max(1, Number(e.target.value) || 1))}
+                  >
+                    {Array.from(
+                      { length: durationUnit === 'years' ? VERIFICATION_MAX_YEARS : VERIFICATION_MAX_MONTHS },
+                      (_, i) => i + 1
+                    ).map((val) => (
+                      <option key={val} value={val}>
+                        {val}{' '}
+                        {durationUnit === 'years'
+                          ? val === 1
+                            ? 'Year (12 mos · -10%)'
+                            : `Years (${val * 12} mos · -10%)`
+                          : val === 1
+                            ? 'Month (30 days)'
+                            : `Months (${val * 30} days)`}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="secondary-btn verify-step-count-btn"
+                    aria-label={durationUnit === 'years' ? 'Increase years' : 'Increase months'}
+                    disabled={durationCount >= (durationUnit === 'years' ? VERIFICATION_MAX_YEARS : VERIFICATION_MAX_MONTHS)}
+                    onClick={() =>
+                      setDurationCount((c) =>
+                        Math.min(durationUnit === 'years' ? VERIFICATION_MAX_YEARS : VERIFICATION_MAX_MONTHS, c + 1)
+                      )
+                    }
+                  >
+                    +
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="verify-duration-callout tabular-nums">
+              {durationUnit === 'years' ? (
+                <span className="verify-discount-tag is-large">
+                  10% Year Discount Applied · {feeBreakdown.months} months ({feeBreakdown.durationDays} days)
+                </span>
+              ) : (
+                <span className="verify-duration-meta">
+                  Coverage: <b>{feeBreakdown.shortLabel}</b> · Switch to <b>Years</b> for 10% off
+                </span>
+              )}
             </div>
           </div>
 
           <div className="verify-tier-grid">
             {VERIFICATION_TIERS.map((tier) => {
-              const tierFee = computeVerificationFee(tier.id, selectedCycle);
+              const tierFee = computeVerificationFee(tier.id, { durationUnit, durationCount });
               const isSelected = selectedTier === tier.id;
               const isCurrentPlan = activeVerified && currentEntitlements.planId === tier.id;
               return (
@@ -556,14 +681,14 @@ export function VendorVerificationWizard({
                     {tierFee.discountPercent > 0 && (
                       <div className="verify-tier-discount-row">
                         <del>{money(tierFee.baseAmount)}</del>
-                        <span className="verify-discount-tag">-{tierFee.discountPercent}% 1-Year</span>
+                        <span className="verify-discount-tag">-{tierFee.discountPercent}% Yearly</span>
                       </div>
                     )}
                     <strong>{money(tierFee.totalAmount)}</strong>
                     <span>
-                      / {tierFee.cycle.shortLabel}
-                      {selectedCycle === 'quarterly' && ` (${money(tier.monthlyPrice)}/mo × 3)`}
-                      {selectedCycle === 'annual' && ` (${money(tierFee.effectiveMonthlyRate)}/mo · Save ${money(tierFee.discountAmount)})`}
+                      / {tierFee.shortLabel}
+                      {tierFee.durationUnit === 'months' && tierFee.durationCount > 1 && ` (${money(tier.monthlyPrice)}/mo × ${tierFee.durationCount})`}
+                      {tierFee.durationUnit === 'years' && ` (${money(tierFee.effectiveMonthlyRate)}/mo · Save ${money(tierFee.discountAmount)})`}
                     </span>
                   </div>
 
@@ -584,17 +709,21 @@ export function VendorVerificationWizard({
           <form className="verify-payment-box" onSubmit={handleStartPayment}>
             <div className="verify-payment-summary tabular-nums">
               <div>
-                <small>Selected plan</small>
+                <small>Selected plan &amp; duration</small>
                 <b>
-                  {feeBreakdown.tier.name} · {feeBreakdown.cycle.shortLabel}
+                  {feeBreakdown.tier.name} · {feeBreakdown.shortLabel}
                 </b>
               </div>
               <div>
-                <small>{feeBreakdown.discountAmount > 0 ? '1-Year discount (20% off)' : 'Monthly rate'}</small>
+                <small>
+                  {feeBreakdown.discountAmount > 0
+                    ? `Yearly discount (${feeBreakdown.discountPercent}% off)`
+                    : 'Duration calculation'}
+                </small>
                 <b>
                   {feeBreakdown.discountAmount > 0
                     ? `Save ${money(feeBreakdown.discountAmount)} (was ${money(feeBreakdown.baseAmount)})`
-                    : `${money(feeBreakdown.monthlyRate)} / month`}
+                    : `${money(feeBreakdown.monthlyRate)}/mo × ${feeBreakdown.months} ${feeBreakdown.months === 1 ? 'month' : 'months'}`}
                 </b>
               </div>
               <div>
@@ -686,7 +815,7 @@ export function VendorVerificationWizard({
               >
                 {busy
                   ? 'Processing verification payment...'
-                  : `Pay ${money(feeBreakdown.totalAmount)} (${feeBreakdown.tier.name} · ${feeBreakdown.cycle.shortLabel})`}
+                  : `Pay ${money(feeBreakdown.totalAmount)} (${feeBreakdown.tier.name} · ${feeBreakdown.durationLabel})`}
               </button>
               {paymentMethod === 'Wallet' && walletBalance < feeBreakdown.totalAmount && (
                 <small className="verify-inline-warn">
@@ -704,7 +833,7 @@ export function VendorVerificationWizard({
             <span className="eyebrow">TIER FEATURE COMPARISON</span>
             <h2>Free Shop vs. Starter, Plus, Premium &amp; Pro Max tools</h2>
             <p>
-              Every paid tier unlocks real seller capabilities inside your dashboard and storefront. Pay annually for 1 full year (365 days) to save 20%.
+              Every paid tier unlocks real seller capabilities inside your dashboard and storefront. Select Years (1–{VERIFICATION_MAX_YEARS} years) to save {VERIFICATION_YEAR_DISCOUNT_PERCENT}% automatically.
             </p>
           </div>
           <span className="verify-paid-callout tabular-nums">
@@ -723,19 +852,19 @@ export function VendorVerificationWizard({
                 </th>
                 <th className={currentEntitlements.planId === 'starter' ? 'is-current-col' : ''}>
                   <span>Starter</span>
-                  <small>₦3,000/mo · ₦28,800/yr</small>
+                  <small>₦3,000/mo · ₦32,400/yr</small>
                 </th>
                 <th className={currentEntitlements.planId === 'plus' ? 'is-current-col' : ''}>
                   <span>Plus</span>
-                  <small>₦5,000/mo · ₦48,000/yr</small>
+                  <small>₦5,000/mo · ₦54,000/yr</small>
                 </th>
                 <th className={currentEntitlements.planId === 'premium' ? 'is-current-col' : ''}>
                   <span>Premium</span>
-                  <small>₦8,500/mo · ₦81,600/yr</small>
+                  <small>₦8,500/mo · ₦91,800/yr</small>
                 </th>
                 <th className={currentEntitlements.planId === 'pro_max' ? 'is-current-col' : ''}>
                   <span>Pro Max</span>
-                  <small>₦15,000/mo · ₦144,000/yr</small>
+                  <small>₦15,000/mo · ₦162,000/yr</small>
                 </th>
               </tr>
             </thead>
@@ -771,7 +900,7 @@ export function VendorVerificationWizard({
           </div>
           {summary.paymentPaid && verification && (
             <span className="verify-paid-callout tabular-nums">
-              <CheckCircle2 size={15} /> Paid {money(verification.feeAmount)} ({verification.tierName} · {verification.durationDays}d)
+              <CheckCircle2 size={15} /> Paid {money(verification.feeAmount)} ({verification.tierName} · {verification.durationCount ? `${verification.durationCount} ${verification.durationUnit === 'years' ? (verification.durationCount === 1 ? 'year' : 'years') : (verification.durationCount === 1 ? 'month' : 'months')}` : `${verification.durationDays}d`})
             </span>
           )}
         </div>
@@ -781,7 +910,7 @@ export function VendorVerificationWizard({
             <Lock size={28} />
             <b>Complete Step 1 payment to unlock document attachment</b>
             <small>
-              Choose Starter (₦3,000/month, ₦9,000/90 days, or ₦28,800/year), Plus, Premium, or Pro Max above and complete payment via Paystack, Wallet, or confirmed Bank Transfer.
+              Choose Starter (₦3,000/month or ₦32,400/year with 10% off), Plus, Premium, or Pro Max above for your preferred months or years and complete payment via Paystack, Wallet, or confirmed Bank Transfer.
             </small>
           </div>
         ) : (

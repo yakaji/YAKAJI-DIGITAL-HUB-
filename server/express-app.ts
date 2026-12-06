@@ -58,13 +58,19 @@ export function createApiExpressApp(): Express {
     next();
   });
 
-  // Serve uploaded media stored via storage.write (excluding private KYC documents)
+  // Serve uploaded media stored via storage.write (excluding private KYC documents and digital deliverables)
   app.use('/_storage', async (req, res) => {
     const rawKey = decodeURIComponent(req.path.replace(/^\/+/, ''));
-    if (!rawKey || rawKey.startsWith('vendor-kyc/') || rawKey.includes('/vendor-kyc/')) {
+    if (
+      !rawKey ||
+      rawKey.startsWith('vendor-kyc/') ||
+      rawKey.includes('/vendor-kyc/') ||
+      rawKey.startsWith('digital-assets/') ||
+      rawKey.includes('/digital-assets/')
+    ) {
       res.status(403).json({
-        error: 'Verification documents require authenticated access.',
-        message: 'Verification documents require authenticated access.',
+        error: 'Protected assets require authorized purchase or authenticated access.',
+        message: 'Protected assets require authorized purchase or authenticated access.',
       });
       return;
     }

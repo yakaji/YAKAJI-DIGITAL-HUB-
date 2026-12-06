@@ -143,7 +143,11 @@ export function AdminVerificationQueue({
                       <span className={`status ${statusClass}`}>{item.status.replace(/_/g, ' ')}</span>
                     </div>
                     <small className="tabular-nums">
-                      {item.tierName} ({item.durationDays} days) · {money(item.feeAmount)} via {item.paymentMethod} · Payment:{' '}
+                      {item.tierName} (
+                      {item.durationCount && item.durationUnit
+                        ? `${item.durationCount} ${item.durationUnit === 'years' ? (item.durationCount === 1 ? 'Year' : 'Years') : (item.durationCount === 1 ? 'Month' : 'Months')} · ${item.durationDays} days`
+                        : `${item.durationDays} days`}
+                      {item.discountPercent ? ` · -${item.discountPercent}%` : ''}) · {money(item.feeAmount)} via {item.paymentMethod} · Payment:{' '}
                       <b>{item.paymentStatus.replace(/_/g, ' ')}</b> · Ref {item.paymentReference}
                     </small>
                     {item.legalBusinessName && (
@@ -179,7 +183,15 @@ export function AdminVerificationQueue({
                 {isExpanded && (
                   <div className="admin-verify-details">
                     <div className="admin-user-detail-grid tabular-nums">
-                      <div><small>Verification plan</small><b>{item.tierName} · {item.billingCycle} ({item.durationDays} days)</b></div>
+                      <div>
+                        <small>Verification plan</small>
+                        <b>
+                          {item.tierName} ·{' '}
+                          {item.durationCount && item.durationUnit
+                            ? `${item.durationCount} ${item.durationUnit === 'years' ? (item.durationCount === 1 ? 'Year' : 'Years') : (item.durationCount === 1 ? 'Month' : 'Months')} (${item.months || item.durationCount} mos · ${item.durationDays} days${item.discountPercent ? ` · ${item.discountPercent}% off` : ''})`
+                            : `${item.billingCycle} (${item.durationDays} days)`}
+                        </b>
+                      </div>
                       <div><small>Fee &amp; payment</small><b>{money(item.feeAmount)} · {item.paymentMethod} ({item.paymentStatus})</b></div>
                       <div><small>Legal business name</small><b>{item.legalBusinessName || 'Not submitted yet'}</b></div>
                       <div><small>Business type</small><b>{item.businessType || 'Not submitted yet'}</b></div>
