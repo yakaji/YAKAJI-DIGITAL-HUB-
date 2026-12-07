@@ -254,8 +254,8 @@ export function AffiliateDashboard({
               </div>
               <div>
                 <small>Step 3 · Verification</small>
-                <b>Owner approval</b>
-                <p className="muted">Marketplace operations reviews and activates your link studio.</p>
+                <b>Yakaji Digital Hub approval</b>
+                <p className="muted">Yakaji Digital Hub reviews and activates your link studio.</p>
               </div>
               <div>
                 <small>Step 4 · Payouts</small>
@@ -287,7 +287,7 @@ export function AffiliateDashboard({
                 Copy account number
               </button>
               <p className="checkout-note">
-                Your application stays pending until the owner confirms receipt. Please do not pay twice.
+                Your application stays pending until Yakaji Digital Hub confirms receipt. Please do not pay twice.
               </p>
             </section>
           )}
@@ -317,7 +317,7 @@ export function AffiliateDashboard({
               />
               {activePendingCryptoRecord.txHash && (
                 <p className="checkout-note">
-                  Submitted TX hash: <b>{activePendingCryptoRecord.txHash}</b> · Awaiting owner verification.
+                  Submitted TX hash: <b>{activePendingCryptoRecord.txHash}</b> · Awaiting Yakaji Digital Hub verification.
                 </p>
               )}
               {submitAffiliateCryptoTx && setAffiliateCryptoTxHash && (
@@ -531,7 +531,7 @@ export function AffiliateDashboard({
               )}
               <div className="checkout-note full-field">
                 <b>Registration fee: ₦2,000{affiliateForm.paymentMethod === 'Crypto' ? ` (${formatUsdt(affiliateCryptoQuote.totalUsdt)} incl. fee)` : ''}.</b>{' '}
-                Wallet payments deduct immediately. Paystack verifies automatically. Manual bank transfers and crypto payments remain pending until confirmed by the owner.
+                Wallet payments deduct immediately. Paystack verifies automatically. Manual bank transfers and crypto payments remain pending until confirmed by Yakaji Digital Hub.
               </div>
               <button className="primary-btn" disabled={busy}>
                 {busy ? 'Processing registration...' : 'Submit application & continue to payment'}{' '}

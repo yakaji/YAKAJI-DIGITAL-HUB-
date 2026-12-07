@@ -43,8 +43,9 @@ import {
 } from '../utils/categoryListingDetails';
 import {
   DEFAULT_USDT_NGN_RATE,
-  PRESET_CRYPTO_NETWORKS,
+  DEFAULT_WITHDRAWAL_USDT_NETWORKS,
   formatUsdt,
+  type CryptoWithdrawalNetworkConfig,
 } from '../utils/cryptoPayments';
 import {
   CRYPTO_WITHDRAWAL_MAX_USDT,
@@ -270,6 +271,7 @@ export function VendorDashboard({
   onRefreshVendorAnnouncements,
   onOpenMessages,
   activeUsdtRate = DEFAULT_USDT_NGN_RATE,
+  enabledWithdrawalNetworks,
 }: {
   user: VendorUser | null;
   vendor: VendorAccount | null;
@@ -287,6 +289,7 @@ export function VendorDashboard({
   setWithdrawForm: (next: VendorWithdrawFormState) => void;
   requestWithdrawal: (e: FormEvent) => Promise<void>;
   activeUsdtRate?: number;
+  enabledWithdrawalNetworks?: CryptoWithdrawalNetworkConfig[];
   vendorReports: any;
   analyticsPeriod: 'day' | 'week' | 'month' | 'year';
   setAnalyticsPeriod: (p: 'day' | 'week' | 'month' | 'year') => void;
@@ -617,7 +620,7 @@ export function VendorDashboard({
           <p>
             {vendor.status === 'rejected'
               ? 'Please contact Yakaji Digital Hub support for more details about your application.'
-              : 'Thank you for registering your shop. Your merchant account is awaiting owner verification before product publishing opens.'}
+              : 'Thank you for registering your shop. Your merchant account is awaiting Yakaji Digital Hub verification before product publishing opens.'}
           </p>
           <b>{vendor.shopName}</b>
         </div>
@@ -1828,7 +1831,15 @@ export function VendorDashboard({
               amountUsdt: withdrawForm.amountUsdt,
               usdtNgnRate: usdtRate,
             });
-            const usdtNetworks = PRESET_CRYPTO_NETWORKS.filter(p => p.symbol === 'USDT' || p.symbol === 'USDC');
+            const usdtNetworks = Array.isArray(enabledWithdrawalNetworks)
+              ? enabledWithdrawalNetworks
+              : DEFAULT_WITHDRAWAL_USDT_NETWORKS;
+            const selectedNet =
+              usdtNetworks.find(
+                (n) =>
+                  n.symbol.toUpperCase() === String(withdrawForm.cryptoSymbol || 'USDT').toUpperCase() &&
+                  n.network.toLowerCase() === String(withdrawForm.cryptoNetwork || '').toLowerCase()
+              ) || usdtNetworks[0] || null;
             return (
               <div className="seller-overview-grid">
                 <section className="panel">
@@ -1870,10 +1881,26 @@ export function VendorDashboard({
                       role="tab"
                       aria-selected={payoutMethod === 'crypto'}
                       className={'withdraw-method-tab' + (payoutMethod === 'crypto' ? ' is-active' : '')}
-                      onClick={() => setWithdrawForm({ ...withdrawForm, withdrawMethod: 'crypto' })}
+                      onClick={() =>
+                        setWithdrawForm({
+                          ...withdrawForm,
+                          withdrawMethod: 'crypto',
+                          ...(selectedNet
+                            ? {
+                                cryptoCoin: selectedNet.coin,
+                                cryptoSymbol: selectedNet.symbol,
+                                cryptoNetwork: selectedNet.network,
+                              }
+                            : {}),
+                        })
+                      }
                     >
                       <b>USDT Cryptocurrency</b>
-                      <small>Fee {VENDOR_CRYPTO_WITHDRAWAL_FEE_USDT} USDT · Max {CRYPTO_WITHDRAWAL_MAX_USDT} USDT</small>
+                      <small>
+                        {usdtNetworks.length > 0
+                          ? `Fee ${VENDOR_CRYPTO_WITHDRAWAL_FEE_USDT} USDT · Max ${CRYPTO_WITHDRAWAL_MAX_USDT} USDT`
+                          : 'Currently paused'}
+                      </small>
                     </button>
                   </div>
 
@@ -1932,16 +1959,21 @@ export function VendorDashboard({
                             <>
                               Requested: <b>{money(liveQuote.quote.reservedNgn)}</b> · Vendor Naira withdrawal fee:{' '}
                               <b>{money(VENDOR_NGN_WITHDRAWAL_FEE)}</b> · You receive:{' '}
-                              <strong>{money(liveQuote.quote.netNgn)}</strong>. Owner approval required.
+                              <strong>{money(liveQuote.quote.netNgn)}</strong>. Yakaji Digital Hub approval required.
                             </>
                           ) : (
                             <>
                               Vendor Naira withdrawal fee: <b>{money(VENDOR_NGN_WITHDRAWAL_FEE)}</b>. Enter an amount
-                              above ₦{VENDOR_NGN_WITHDRAWAL_FEE.toLocaleString('en-NG')} (owner approval required).
+                              above ₦{VENDOR_NGN_WITHDRAWAL_FEE.toLocaleString('en-NG')} (Yakaji Digital Hub approval required).
                             </>
                           )}
                         </div>
                       </>
+                    ) : usdtNetworks.length === 0 ? (
+                      <div className="full-field checkout-note" role="status">
+                        <b>USDT crypto withdrawals are currently paused on Yakaji Digital Hub.</b> Please switch to{' '}
+                        <b>Naira Bank Transfer</b> above to withdraw your earnings immediately.
+                      </div>
                     ) : (
                       <>
                         <label>
@@ -1961,10 +1993,10 @@ export function VendorDashboard({
                           </small>
                         </label>
                         <label>
-                          Receiving coin &amp; network
+                          Receiving USDT network
                           <select
                             required
-                            value={`${withdrawForm.cryptoSymbol || 'USDT'}::${withdrawForm.cryptoNetwork || 'TRC-20 (Tron)'}`}
+                            value={selectedNet ? `${selectedNet.symbol}::${selectedNet.network}` : ''}
                             onChange={e => {
                               const [sym, net] = e.target.value.split('::');
                               const preset = usdtNetworks.find(p => p.symbol === sym && p.network === net);
@@ -1972,19 +2004,19 @@ export function VendorDashboard({
                                 ...withdrawForm,
                                 cryptoCoin: preset?.coin || 'Tether USD',
                                 cryptoSymbol: sym || 'USDT',
-                                cryptoNetwork: net || 'TRC-20 (Tron)',
+                                cryptoNetwork: net || (selectedNet?.network ?? ''),
                               });
                             }}
                           >
                             {usdtNetworks.map(opt => (
-                              <option key={`${opt.symbol}-${opt.network}`} value={`${opt.symbol}::${opt.network}`}>
+                              <option key={opt.id || `${opt.symbol}-${opt.network}`} value={`${opt.symbol}::${opt.network}`}>
                                 {opt.symbol} · {opt.network}
                               </option>
                             ))}
                           </select>
                         </label>
                         <label className="full-field">
-                          Destination wallet address ({withdrawForm.cryptoSymbol || 'USDT'} · {withdrawForm.cryptoNetwork || 'TRC-20 (Tron)'})
+                          Destination wallet address ({selectedNet?.symbol || 'USDT'} · {selectedNet?.network || 'USDT'})
                           <input
                             required
                             minLength={16}
@@ -2031,7 +2063,10 @@ export function VendorDashboard({
                         </div>
                       </>
                     )}
-                    <button className="primary-btn" disabled={busy}>
+                    <button
+                      className="primary-btn"
+                      disabled={busy || (payoutMethod === 'crypto' && usdtNetworks.length === 0)}
+                    >
                       {payoutMethod === 'crypto' ? 'Request crypto withdrawal' : 'Request bank withdrawal'}
                     </button>
                   </form>

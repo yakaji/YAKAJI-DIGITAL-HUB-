@@ -4,6 +4,7 @@ import {
   db,
   error as sdkError,
   notifications,
+  ws,
   type AuthUser,
   type MiddlewareOrHandler,
 } from './appdeploy-sdk';
@@ -491,14 +492,19 @@ export async function notifyAdminsForEvent(params: {
 
     let sent = 0;
     const now = new Date().toISOString();
+    const { items: subscriptionRows } = await db
+      .list<Record<string, unknown>>('entity_subscriptions', { limit: 1000 })
+      .catch(() => ({ items: [] as Array<Record<string, unknown>> }));
     for (const recipient of recipients) {
       const targetLink = params.link || '/?view=admin';
       const notifId = `notif-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+      const title = params.title.slice(0, 120);
+      const message = params.body.slice(0, 500);
       await db.tx.add('user_notifications', [{
         id: notifId,
         userId: recipient.userId,
-        title: params.title.slice(0, 120),
-        message: params.body.slice(0, 500),
+        title,
+        message,
         kind: params.eventType,
         link: targetLink,
         ...(params.meta || {}),
@@ -508,10 +514,29 @@ export async function notifyAdminsForEvent(params: {
         pushStatus: 'sent',
         createdAt: now,
       }]).catch(() => {});
+      const wsTargets = [
+        ...new Set(
+          subscriptionRows
+            .filter((row) => row.entity_type === 'user_notifications' && row.entity_id === recipient.userId)
+            .map((row) => String(row.connection_id || ''))
+            .filter(Boolean)
+        ),
+      ];
+      if (wsTargets.length) {
+        await ws.send(wsTargets, {
+          v: 1,
+          type: 'entity.update',
+          payload: {
+            entity_type: 'user_notifications',
+            entity_id: recipient.userId,
+            data: { id: notifId, title, message: params.body.slice(0, 220), kind: params.eventType, link: targetLink, createdAt: now },
+          },
+        }).catch(() => {});
+      }
       await notifications.send({
         userIds: [recipient.userId],
         notification: {
-          title: params.title.slice(0, 120),
+          title,
           body: params.body.slice(0, 180),
           url: targetLink,
         },

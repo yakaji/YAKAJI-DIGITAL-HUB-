@@ -3,13 +3,16 @@ import { Check, CheckCircle2, Coins, Copy, PauseCircle, Plus, Power, RefreshCw, 
 import {
   DEFAULT_CRYPTO_TRANSFER_FEE_USDT,
   DEFAULT_USDT_NGN_RATE,
+  DEFAULT_WITHDRAWAL_USDT_NETWORKS,
   PRESET_CRYPTO_NETWORKS,
   calculateCryptoCheckoutBreakdown,
   formatUsdt,
   validateCryptoPricingInput,
   validateCryptoWalletInput,
+  validateWithdrawalNetworkConfigInput,
   type CryptoSettings,
   type CryptoWalletConfig,
+  type CryptoWithdrawalNetworkConfig,
 } from '../utils/cryptoPayments';
 
 type AdminCryptoPanelProps = {
@@ -39,6 +42,9 @@ export function AdminCryptoPanel({
   const [draftError, setDraftError] = useState('');
   const [pricingError, setPricingError] = useState('');
   const [copiedId, setCopiedId] = useState('');
+  const [withdrawNetworkName, setWithdrawNetworkName] = useState('');
+  const [withdrawNetworkNote, setWithdrawNetworkNote] = useState('');
+  const [withdrawNetworkError, setWithdrawNetworkError] = useState('');
 
   const activeRate = Number(cryptoSettings.usdtNgnRate) || DEFAULT_USDT_NGN_RATE;
   const activeFeeUsdt =
@@ -181,6 +187,80 @@ export function AdminCryptoPanel({
     }
   }
 
+  const withdrawalNetworks: CryptoWithdrawalNetworkConfig[] = Array.isArray(cryptoSettings.withdrawalNetworks)
+    ? cryptoSettings.withdrawalNetworks
+    : DEFAULT_WITHDRAWAL_USDT_NETWORKS;
+  const activeWithdrawalNetworksCount = withdrawalNetworks.filter((n) => n.enabled).length;
+
+  async function toggleWithdrawalNetworkEnabled(id: string) {
+    setWithdrawNetworkError('');
+    const nextNetworks = withdrawalNetworks.map((item) =>
+      item.id === id ? { ...item, enabled: !item.enabled, updatedAt: new Date().toISOString() } : item
+    );
+    const nextSettings: CryptoSettings = {
+      ...cryptoSettings,
+      withdrawalNetworks: nextNetworks,
+    };
+    onChangeCryptoSettings(nextSettings);
+    await onSaveCryptoSettings(nextSettings);
+  }
+
+  async function addWithdrawalNetwork(e: FormEvent) {
+    e.preventDefault();
+    setWithdrawNetworkError('');
+    const checked = validateWithdrawalNetworkConfigInput({
+      coin: 'Tether USD',
+      symbol: 'USDT',
+      network: withdrawNetworkName,
+      note: withdrawNetworkNote,
+      enabled: true,
+    });
+    if (!checked.ok) {
+      setWithdrawNetworkError(checked.error);
+      return;
+    }
+    const duplicate = withdrawalNetworks.some(
+      (item) => item.network.trim().toLowerCase() === checked.networkConfig.network.trim().toLowerCase()
+    );
+    if (duplicate) {
+      setWithdrawNetworkError(`${checked.networkConfig.network} is already in your USDT withdrawal list.`);
+      return;
+    }
+    const nextSettings: CryptoSettings = {
+      ...cryptoSettings,
+      withdrawalNetworks: [...withdrawalNetworks, checked.networkConfig],
+    };
+    onChangeCryptoSettings(nextSettings);
+    setWithdrawNetworkName('');
+    setWithdrawNetworkNote('');
+    await onSaveCryptoSettings(nextSettings);
+  }
+
+  async function removeWithdrawalNetwork(id: string) {
+    setWithdrawNetworkError('');
+    const nextSettings: CryptoSettings = {
+      ...cryptoSettings,
+      withdrawalNetworks: withdrawalNetworks.filter((item) => item.id !== id),
+    };
+    onChangeCryptoSettings(nextSettings);
+    await onSaveCryptoSettings(nextSettings);
+  }
+
+  async function restoreDefaultWithdrawalNetworks() {
+    setWithdrawNetworkError('');
+    const existingKeys = new Set(withdrawalNetworks.map((n) => n.network.trim().toLowerCase()));
+    const merged = [
+      ...withdrawalNetworks,
+      ...DEFAULT_WITHDRAWAL_USDT_NETWORKS.filter((d) => !existingKeys.has(d.network.trim().toLowerCase())).map((d) => ({ ...d })),
+    ];
+    const nextSettings: CryptoSettings = {
+      ...cryptoSettings,
+      withdrawalNetworks: merged,
+    };
+    onChangeCryptoSettings(nextSettings);
+    await onSaveCryptoSettings(nextSettings);
+  }
+
   const activeCount = cryptoSettings.wallets.filter((w) => w.enabled).length;
   const formattedSyncTime = cryptoSettings.lastRateSyncedAt
     ? new Date(cryptoSettings.lastRateSyncedAt).toLocaleString()
@@ -234,6 +314,10 @@ export function AdminCryptoPanel({
         <div>
           <small>Active receiving wallets</small>
           <b>{activeCount} / {cryptoSettings.wallets.length}</b>
+        </div>
+        <div>
+          <small>USDT withdrawal networks</small>
+          <b>{activeWithdrawalNetworksCount} / {withdrawalNetworks.length}</b>
         </div>
       </div>
 
@@ -538,6 +622,109 @@ export function AdminCryptoPanel({
           </small>
         </div>
       )}
+
+      <div className="crypto-pricing-card" id="admin-usdt-withdrawal-networks">
+        <div className="panel-title">
+          <div>
+            <span className="eyebrow">PAYOUT NETWORK CONTROLS · VENDORS &amp; CUSTOMERS</span>
+            <h3>USDT Withdrawal Networks ({activeWithdrawalNetworksCount} / {withdrawalNetworks.length} enabled)</h3>
+            <p className="muted">
+              Turn ON or OFF which USDT blockchain networks vendors and customers can withdraw payouts with.
+              Only enabled networks appear in Seller Payouts and Customer Wallet withdrawal options.
+            </p>
+          </div>
+          {withdrawalNetworks.length < DEFAULT_WITHDRAWAL_USDT_NETWORKS.length && (
+            <button
+              type="button"
+              className="secondary-btn compact-btn"
+              disabled={isBusy}
+              onClick={() => void restoreDefaultWithdrawalNetworks()}
+            >
+              Restore Standard USDT Networks
+            </button>
+          )}
+        </div>
+
+        <form className="product-form" onSubmit={addWithdrawalNetwork}>
+          <label>
+            Add custom USDT withdrawal network
+            <input
+              required
+              maxLength={48}
+              value={withdrawNetworkName}
+              onChange={(e) => {
+                setWithdrawNetworkError('');
+                setWithdrawNetworkName(e.target.value);
+              }}
+              placeholder="e.g. Arbitrum One or Optimism"
+            />
+          </label>
+          <label>
+            Network note for users (optional)
+            <input
+              maxLength={160}
+              value={withdrawNetworkNote}
+              onChange={(e) => setWithdrawNetworkNote(e.target.value)}
+              placeholder="e.g. Low-fee Arbitrum USDT payouts"
+            />
+          </label>
+          {withdrawNetworkError && (
+            <div className="full-field review-inline-alert error" role="alert">
+              {withdrawNetworkError}
+            </div>
+          )}
+          <button type="submit" className="secondary-btn" disabled={isBusy}>
+            <Plus size={15} /> {saving ? 'Saving...' : 'Add USDT Withdrawal Network'}
+          </button>
+        </form>
+
+        {withdrawalNetworks.length ? (
+          <div className="admin-scroll-list">
+            {withdrawalNetworks.map((net) => (
+              <div className="manage-row crypto-wallet-row" key={net.id}>
+                <div className="manage-main">
+                  <b>
+                    {net.symbol} · {net.network}
+                  </b>
+                  <small>{net.note || 'USDT payout network for vendors and customers'}</small>
+                </div>
+                <span className={'status ' + (net.enabled ? 'approved' : 'pending')}>
+                  {net.enabled ? 'ON · Enabled' : 'OFF · Disabled'}
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={net.enabled}
+                  aria-label={`Toggle ${net.network} USDT withdrawal network`}
+                  className={net.enabled ? 'secondary-btn compact-btn' : 'primary-btn compact-btn'}
+                  disabled={isBusy}
+                  onClick={() => void toggleWithdrawalNetworkEnabled(net.id)}
+                >
+                  <Power size={14} />
+                  <span>{net.enabled ? 'Turn OFF' : 'Turn ON'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="danger-icon"
+                  disabled={isBusy}
+                  aria-label={`Remove ${net.network} withdrawal network`}
+                  onClick={() => void removeWithdrawalNetwork(net.id)}
+                >
+                  <Trash2 size={16} />
+                </button>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="chart-empty compact">
+            <Coins size={26} />
+            <b>No USDT withdrawal networks configured</b>
+            <small>
+              Add a USDT network above or restore the standard USDT networks so vendors and customers can withdraw USDT.
+            </small>
+          </div>
+        )}
+      </div>
     </section>
   );
 }

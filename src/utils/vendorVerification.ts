@@ -864,7 +864,7 @@ export function getVerificationStepSummary(
       docsSubmitted: true,
       isVerified: false,
       isRejected: false,
-      statusLabel: 'Awaiting Admin Approval',
+      statusLabel: 'Awaiting Yakaji Digital Hub Approval',
     };
   }
   if (paymentPaid) {

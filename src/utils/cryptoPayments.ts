@@ -11,6 +11,16 @@ export interface CryptoWalletConfig {
   updatedAt?: string;
 }
 
+export interface CryptoWithdrawalNetworkConfig {
+  id: string;
+  coin: string;
+  symbol: string;
+  network: string;
+  note?: string;
+  enabled: boolean;
+  updatedAt?: string;
+}
+
 export interface CryptoSettings {
   enabled: boolean;
   usdtNgnRate: number;
@@ -20,6 +30,7 @@ export interface CryptoSettings {
   transferFeeUsdt: number;
   checkoutNote: string;
   wallets: CryptoWalletConfig[];
+  withdrawalNetworks: CryptoWithdrawalNetworkConfig[];
 }
 
 export interface PublicCryptoSettings {
@@ -31,6 +42,7 @@ export interface PublicCryptoSettings {
   transferFeeUsdt: number;
   checkoutNote: string;
   wallets: CryptoWalletConfig[];
+  withdrawalNetworks: CryptoWithdrawalNetworkConfig[];
 }
 
 export interface CryptoCheckoutBreakdown {
@@ -115,6 +127,57 @@ export const PRESET_CRYPTO_NETWORKS: CryptoPresetOption[] = [
   },
 ];
 
+export const DEFAULT_WITHDRAWAL_USDT_NETWORKS: CryptoWithdrawalNetworkConfig[] = [
+  {
+    id: 'withdraw-usdt-trc20',
+    coin: 'Tether USD',
+    symbol: 'USDT',
+    network: 'TRC-20 (Tron)',
+    note: 'Fast, low-fee Tron USDT payout network',
+    enabled: true,
+  },
+  {
+    id: 'withdraw-usdt-bep20',
+    coin: 'Tether USD',
+    symbol: 'USDT',
+    network: 'BEP-20 (BSC)',
+    note: 'BNB Smart Chain BEP-20 USDT payout network',
+    enabled: true,
+  },
+  {
+    id: 'withdraw-usdt-erc20',
+    coin: 'Tether USD',
+    symbol: 'USDT',
+    network: 'ERC-20 (Ethereum)',
+    note: 'Ethereum Mainnet ERC-20 USDT payout network',
+    enabled: true,
+  },
+  {
+    id: 'withdraw-usdt-polygon',
+    coin: 'Tether USD',
+    symbol: 'USDT',
+    network: 'Polygon (POS)',
+    note: 'Polygon POS USDT payout network',
+    enabled: true,
+  },
+  {
+    id: 'withdraw-usdt-ton',
+    coin: 'Tether USD',
+    symbol: 'USDT',
+    network: 'TON (The Open Network)',
+    note: 'TON blockchain USDT payout network',
+    enabled: true,
+  },
+  {
+    id: 'withdraw-usdt-sol',
+    coin: 'Tether USD',
+    symbol: 'USDT',
+    network: 'SOL (Solana)',
+    note: 'Solana SPL USDT payout network',
+    enabled: true,
+  },
+];
+
 export const DEFAULT_CRYPTO_SETTINGS: CryptoSettings = {
   enabled: false,
   usdtNgnRate: DEFAULT_USDT_NGN_RATE,
@@ -123,8 +186,9 @@ export const DEFAULT_CRYPTO_SETTINGS: CryptoSettings = {
   lastRateSyncedAt: '',
   transferFeeUsdt: DEFAULT_CRYPTO_TRANSFER_FEE_USDT,
   checkoutNote:
-    'Send the exact USDT total (including the 1.00 USDT transfer fee) to the selected wallet address, then keep your transaction hash for admin verification.',
+    'Send the exact USDT total (including the 1.00 USDT transfer fee) to the selected wallet address, then keep your transaction hash for Yakaji Digital Hub verification.',
   wallets: [],
+  withdrawalNetworks: DEFAULT_WITHDRAWAL_USDT_NETWORKS.map((item) => ({ ...item })),
 };
 
 function cleanText(value: unknown, maxLength: number): string {
@@ -373,9 +437,49 @@ export function shouldAutoRefreshGoogleRate(
   return nowMs - syncedMs >= AUTO_RATE_SYNC_INTERVAL_MS;
 }
 
+export function validateWithdrawalNetworkConfigInput(
+  input: Partial<CryptoWithdrawalNetworkConfig> | null | undefined
+):
+  | { ok: true; networkConfig: CryptoWithdrawalNetworkConfig }
+  | { ok: false; error: string } {
+  if (!input || typeof input !== 'object') {
+    return { ok: false, error: 'USDT withdrawal network details are required.' };
+  }
+  const network = cleanText(input.network, 48);
+  if (network.length < 2) {
+    return { ok: false, error: 'Specify a valid USDT withdrawal network name (for example, TRC-20 (Tron) or BEP-20 (BSC)).' };
+  }
+  const symbolRaw = cleanText(input.symbol || 'USDT', 12).toUpperCase().replace(/[^A-Z0-9-]/g, '');
+  const symbol = symbolRaw === 'USDT' || !symbolRaw ? 'USDT' : symbolRaw;
+  if (symbol !== 'USDT') {
+    return { ok: false, error: 'Withdrawal network controls only support USDT networks.' };
+  }
+  const coin = cleanText(input.coin || 'Tether USD', 48) || 'Tether USD';
+  const note = cleanText(input.note, 160);
+  const id =
+    cleanText(input.id, 64) ||
+    `withdraw-usdt-${network.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}`;
+  return {
+    ok: true,
+    networkConfig: {
+      id,
+      coin,
+      symbol: 'USDT',
+      network,
+      ...(note ? { note } : {}),
+      enabled: input.enabled !== false,
+      updatedAt: String(input.updatedAt || new Date().toISOString()),
+    },
+  };
+}
+
 export function normalizeCryptoSettings(input: unknown): CryptoSettings {
   if (!input || typeof input !== 'object') {
-    return { ...DEFAULT_CRYPTO_SETTINGS, wallets: [] };
+    return {
+      ...DEFAULT_CRYPTO_SETTINGS,
+      wallets: [],
+      withdrawalNetworks: DEFAULT_WITHDRAWAL_USDT_NETWORKS.map((item) => ({ ...item })),
+    };
   }
   const obj = input as Partial<CryptoSettings>;
   const rawWallets = Array.isArray(obj.wallets) ? obj.wallets.slice(0, 24) : [];
@@ -395,6 +499,29 @@ export function normalizeCryptoSettings(input: unknown): CryptoSettings {
     wallets.push({ ...validated.wallet, id: uniqueId });
   }
 
+  let withdrawalNetworks: CryptoWithdrawalNetworkConfig[] = [];
+  if (Array.isArray(obj.withdrawalNetworks)) {
+    const seenNetworkKeys = new Set<string>();
+    const seenNetworkIds = new Set<string>();
+    for (const entry of obj.withdrawalNetworks.slice(0, 24)) {
+      const checked = validateWithdrawalNetworkConfigInput(entry);
+      if (!checked.ok) continue;
+      const key = `${checked.networkConfig.symbol.toLowerCase()}::${checked.networkConfig.network.toLowerCase()}`;
+      if (seenNetworkKeys.has(key)) continue;
+      seenNetworkKeys.add(key);
+      let uniqueId = checked.networkConfig.id;
+      let suffix = 2;
+      while (seenNetworkIds.has(uniqueId)) {
+        uniqueId = `${checked.networkConfig.id}-${suffix}`;
+        suffix++;
+      }
+      seenNetworkIds.add(uniqueId);
+      withdrawalNetworks.push({ ...checked.networkConfig, id: uniqueId });
+    }
+  } else {
+    withdrawalNetworks = DEFAULT_WITHDRAWAL_USDT_NETWORKS.map((item) => ({ ...item }));
+  }
+
   const rateMode = normalizeCryptoRateMode(obj.rateMode);
   const rateSource =
     cleanText(obj.rateSource, 80) ||
@@ -411,6 +538,7 @@ export function normalizeCryptoSettings(input: unknown): CryptoSettings {
     checkoutNote:
       cleanText(obj.checkoutNote, 320) || DEFAULT_CRYPTO_SETTINGS.checkoutNote,
     wallets,
+    withdrawalNetworks,
   };
 }
 
@@ -423,17 +551,60 @@ export function getActiveCryptoWallets(settings: CryptoSettings | PublicCryptoSe
   );
 }
 
+export function getEnabledWithdrawalUsdtNetworks(
+  settings: Pick<CryptoSettings, 'withdrawalNetworks'> | Pick<PublicCryptoSettings, 'withdrawalNetworks'> | null | undefined
+): CryptoWithdrawalNetworkConfig[] {
+  if (!settings || !Array.isArray(settings.withdrawalNetworks)) {
+    return DEFAULT_WITHDRAWAL_USDT_NETWORKS.filter((item) => item.enabled).map((item) => ({ ...item }));
+  }
+  return settings.withdrawalNetworks.filter((item) => Boolean(item?.enabled) && String(item?.network || '').trim().length >= 2);
+}
+
+export function validateWithdrawalNetworkEnabled(
+  settings: Pick<CryptoSettings, 'withdrawalNetworks'> | Pick<PublicCryptoSettings, 'withdrawalNetworks'> | null | undefined,
+  selection: { symbol?: unknown; network?: unknown }
+):
+  | { ok: true; networkConfig: CryptoWithdrawalNetworkConfig }
+  | { ok: false; error: string } {
+  const enabledList = getEnabledWithdrawalUsdtNetworks(settings);
+  if (enabledList.length === 0) {
+    return {
+      ok: false,
+      error: 'USDT crypto withdrawals are currently paused by Yakaji Digital Hub. Please use Naira Bank Transfer instead.',
+    };
+  }
+  const symbol = cleanText(selection.symbol || 'USDT', 12).toUpperCase();
+  const network = cleanText(selection.network, 48).toLowerCase();
+  if (symbol !== 'USDT') {
+    return {
+      ok: false,
+      error: 'Only enabled USDT withdrawal networks are available at this time.',
+    };
+  }
+  const matched = enabledList.find(
+    (item) => item.symbol.toUpperCase() === 'USDT' && item.network.trim().toLowerCase() === network
+  );
+  if (!matched) {
+    return {
+      ok: false,
+      error: `USDT withdrawals on ${cleanText(selection.network, 48) || 'this network'} are currently disabled. Choose an active USDT network.`,
+    };
+  }
+  return { ok: true, networkConfig: matched };
+}
+
 export function sanitizeCryptoSettingsForPublic(settings: CryptoSettings | null | undefined): PublicCryptoSettings {
   const normalized = normalizeCryptoSettings(settings);
   return {
     enabled: normalized.enabled && getActiveCryptoWallets(normalized).length > 0,
     usdtNgnRate: normalized.usdtNgnRate,
     rateMode: normalized.rateMode,
-    rateSource: normalized.rateSource,
+    rateSource: /owner/i.test(normalized.rateSource) ? 'Yakaji Digital Hub rate' : normalized.rateSource,
     lastRateSyncedAt: normalized.lastRateSyncedAt,
     transferFeeUsdt: normalized.transferFeeUsdt,
     checkoutNote: normalized.checkoutNote,
     wallets: getActiveCryptoWallets(normalized),
+    withdrawalNetworks: getEnabledWithdrawalUsdtNetworks(normalized),
   };
 }
 
@@ -561,7 +732,7 @@ export function getCryptoVerificationProgress(
       label: 'Verified on Chain',
       headline: 'Transaction verified and order marked paid',
       description:
-        'The marketplace owner confirmed your cryptocurrency transfer. Your order is now cleared for fulfilment.',
+        'Yakaji Digital Hub confirmed your cryptocurrency transfer. Your order is now cleared for fulfilment.',
       txHash,
       submittedAt,
       reviewedAt,
@@ -576,7 +747,7 @@ export function getCryptoVerificationProgress(
           detail: txHash ? 'Transaction hash recorded' : 'Confirmed via wallet receipt',
           state: 'complete',
         },
-        { key: 'review', title: 'Admin Review', detail: 'On-chain amount verified', state: 'complete' },
+        { key: 'review', title: 'Yakaji Digital Hub Review', detail: 'On-chain amount verified', state: 'complete' },
         { key: 'verified', title: 'Payment Verified', detail: 'Paid & receipt issued', state: 'complete' },
       ],
     };
@@ -602,7 +773,7 @@ export function getCryptoVerificationProgress(
           detail: txHash ? 'TX hash recorded' : 'No TX hash provided',
           state: txHash ? 'complete' : 'upcoming',
         },
-        { key: 'review', title: 'Admin Review', detail: `Closed (${orderStatus})`, state: 'rejected' },
+        { key: 'review', title: 'Yakaji Digital Hub Review', detail: `Closed (${orderStatus})`, state: 'rejected' },
         { key: 'verified', title: 'Payment Verified', detail: 'Closed', state: 'upcoming' },
       ],
     };
@@ -632,7 +803,7 @@ export function getCryptoVerificationProgress(
         },
         {
           key: 'review',
-          title: 'Admin Review',
+          title: 'Yakaji Digital Hub Review',
           detail: 'Transfer not confirmed',
           state: 'rejected',
         },
@@ -644,11 +815,11 @@ export function getCryptoVerificationProgress(
   if (txHash) {
     return {
       stage: 'under_review',
-      label: 'Under Admin Verification',
+      label: 'Under Yakaji Digital Hub Verification',
       headline: 'Transaction hash submitted — awaiting on-chain confirmation',
       description:
         reviewNote ||
-        'Your TX hash is queued with the marketplace owner for blockchain verification. Status updates automatically once confirmed.',
+        'Your TX hash is queued with Yakaji Digital Hub for blockchain verification. Status updates automatically once confirmed.',
       txHash,
       submittedAt,
       reviewedAt,
@@ -658,7 +829,7 @@ export function getCryptoVerificationProgress(
       steps: [
         { key: 'placed', title: 'Order Placed', detail: 'USDT total & rate locked', state: 'complete' },
         { key: 'submitted', title: 'TX Hash Submitted', detail: 'Hash attached to order', state: 'complete' },
-        { key: 'review', title: 'Admin Review', detail: 'Verifying on-chain receipt', state: 'current' },
+        { key: 'review', title: 'Yakaji Digital Hub Review', detail: 'Verifying on-chain receipt', state: 'current' },
         { key: 'verified', title: 'Payment Verified', detail: 'Pending approval', state: 'upcoming' },
       ],
     };
@@ -669,7 +840,7 @@ export function getCryptoVerificationProgress(
     label: 'Awaiting TX Hash',
     headline: 'Submit your transaction hash to begin verification',
     description:
-      'Complete your USDT transfer using the order wallet details, then paste your transaction hash below so the owner can verify it.',
+      'Complete your USDT transfer using the order wallet details, then paste your transaction hash below so Yakaji Digital Hub can verify it.',
     txHash: '',
     submittedAt: '',
     reviewedAt,
@@ -679,7 +850,7 @@ export function getCryptoVerificationProgress(
     steps: [
       { key: 'placed', title: 'Order Placed', detail: 'USDT total & rate locked', state: 'complete' },
       { key: 'submitted', title: 'TX Hash Submitted', detail: 'Waiting for your TXID', state: 'current' },
-      { key: 'review', title: 'Admin Review', detail: 'Starts after TX submission', state: 'upcoming' },
+      { key: 'review', title: 'Yakaji Digital Hub Review', detail: 'Starts after TX submission', state: 'upcoming' },
       { key: 'verified', title: 'Payment Verified', detail: 'Pending verification', state: 'upcoming' },
     ],
   };

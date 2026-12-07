@@ -108,7 +108,7 @@ export function ProtectedDocPreviewModal({
             <div className="chart-empty compact">
               <FileText size={28} />
               <b>Loading encrypted document...</b>
-              <small>Only the shop owner and marketplace admin can access KYC attachments.</small>
+              <small>Only the shop holder and Yakaji Digital Hub verification team can access KYC attachments.</small>
             </div>
           )}
           {error && (
@@ -312,7 +312,7 @@ export function VendorVerificationWizard({
   const steps = [
     { num: 1, title: 'Select Tier & Pay', desc: 'Starter ₦3,000/mo up to Pro Max' },
     { num: 2, title: 'Attach CAC & ID', desc: 'CAC certificate, National ID & owner info' },
-    { num: 3, title: 'Admin Review', desc: 'Compliance check of payment & documents' },
+    { num: 3, title: 'Yakaji Digital Hub Review', desc: 'Compliance check of payment & documents' },
     { num: 4, title: 'Blue Verified Tick', desc: 'Live verified badge on shop & profile' },
   ] as const;
 
@@ -332,7 +332,7 @@ export function VendorVerificationWizard({
               />
             </h2>
             <p>
-              Verify your shop step by step: choose a verification plan starting at ₦3,000/month, select how many <b>months</b> or <b>years</b> you want (with an automatic <b>10% yearly discount</b> on multi-year or 1-year plans), confirm payment, then attach your Business CAC certificate, National ID card, and full owner details for admin approval.
+              Verify your shop step by step: choose a verification plan starting at ₦3,000/month, select how many <b>months</b> or <b>years</b> you want (with an automatic <b>10% yearly discount</b> on multi-year or 1-year plans), confirm payment, then attach your Business CAC certificate, National ID card, and full details for Yakaji Digital Hub approval.
             </p>
           </div>
           <button type="button" className="secondary-btn" onClick={() => void onRefresh()} disabled={busy}>
@@ -455,12 +455,12 @@ export function VendorVerificationWizard({
               <Clock3 size={24} />
             </div>
             <div>
-              <span className="eyebrow">STEP 3 · AWAITING ADMIN APPROVAL</span>
-              <h3>Your payment &amp; KYC documents are under admin review</h3>
+              <span className="eyebrow">STEP 3 · AWAITING YAKAJI DIGITAL HUB APPROVAL</span>
+              <h3>Your payment &amp; KYC documents are under Yakaji Digital Hub review</h3>
               <p className="tabular-nums">
                 Plan: <b>{verification.tierName}</b> ({verification.durationDays} days · {money(verification.feeAmount)} paid via{' '}
                 {verification.paymentMethod}) · Legal Business: <b>{verification.legalBusinessName}</b> (CAC{' '}
-                <b>{verification.cacNumber}</b>). Once approved by admin, your blue verified tick goes live immediately.
+                <b>{verification.cacNumber}</b>). Once approved by Yakaji Digital Hub, your blue verified tick goes live immediately.
               </p>
             </div>
           </div>
@@ -507,7 +507,7 @@ export function VendorVerificationWizard({
             </div>
             <div>
               <span className="eyebrow">VERIFICATION NEEDS UPDATES</span>
-              <h3>Admin requested corrections before issuing your blue tick</h3>
+              <h3>Yakaji Digital Hub requested corrections before issuing your blue tick</h3>
               <p>
                 <b>Reason:</b> {verification.rejectionReason || 'Please review your CAC document, National ID, and business details and resubmit.'}
               </p>
@@ -769,7 +769,7 @@ export function VendorVerificationWizard({
                 <Landmark size={18} />
                 <div>
                   <b>Manual Bank Transfer</b>
-                  <small>Moniepoint MFB · unlocks Step 2 after admin confirms transfer</small>
+                  <small>Moniepoint MFB · unlocks Step 2 after Yakaji Digital Hub confirms transfer</small>
                 </div>
               </button>
             </div>
@@ -894,7 +894,7 @@ export function VendorVerificationWizard({
             <h2>Attach CAC, National ID card &amp; complete business details</h2>
             <p>
               {summary.paymentPaid
-                ? 'Payment confirmed. Attach clear copies of your CAC certificate and National ID card, fill in your full business and owner records, and submit for admin approval.'
+                ? 'Payment confirmed. Attach clear copies of your CAC certificate and National ID card, fill in your full business and owner records, and submit for Yakaji Digital Hub approval.'
                 : 'Step 2 unlocks automatically as soon as your Step 1 verification tier payment is confirmed.'}
             </p>
           </div>
@@ -1270,7 +1270,7 @@ export function VendorVerificationWizard({
                   {busy
                     ? 'Submitting verification...'
                     : verification?.status === 'pending_review'
-                      ? 'Submitted · Awaiting admin approval'
+                      ? 'Submitted · Awaiting Yakaji Digital Hub approval'
                       : 'Submit CAC, National ID & Business Details'}
                 </button>
                 {(!verification?.cacDocumentPath || !verification?.nationalIdDocumentPath) && (

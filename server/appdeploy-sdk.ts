@@ -2146,7 +2146,7 @@ export const ai = {
     }
     if (/paystack|transfer|bank|payment|pay/.test(lastUser)) {
       return {
-        text: 'You can pay using your Yakaji Wallet, Paystack (Card / Bank / USSD when connected), or Manual Bank Transfer (Moniepoint MFB · 3005758913 · Yakaji Digital Hub). Manual bank transfers stay pending until the marketplace owner confirms receipt.',
+        text: 'You can pay using your Yakaji Wallet, Paystack (Card / Bank / USSD when connected), or Manual Bank Transfer (Moniepoint MFB · 3005758913 · Yakaji Digital Hub). Manual bank transfers stay pending until Yakaji Digital Hub confirms receipt.',
       };
     }
     if (/wallet|topup|top-up|withdraw|fund/.test(lastUser)) {
@@ -2156,7 +2156,7 @@ export const ai = {
     }
     if (/vendor|sell|shop/.test(lastUser)) {
       return {
-        text: 'You can apply through Become a Vendor after signing in. Once the marketplace owner approves your shop, you can publish products, create vendor coupons, track your orders, and request sales withdrawals.',
+        text: 'You can apply through Become a Vendor after signing in. Once Yakaji Digital Hub approves your shop, you can publish products, create vendor coupons, track your orders, and request sales withdrawals.',
       };
     }
     if (/affiliate|referral|commission/.test(lastUser)) {

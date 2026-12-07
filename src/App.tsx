@@ -90,12 +90,12 @@ import {
   DEFAULT_CRYPTO_SETTINGS,
   DEFAULT_CRYPTO_TRANSFER_FEE_USDT,
   DEFAULT_USDT_NGN_RATE,
-  PRESET_CRYPTO_NETWORKS,
   calculateCryptoCheckoutBreakdown,
   calculateCryptoWalletTopupBreakdown,
   convertNgnToUsdt,
   formatUsdt,
   getActiveCryptoWallets,
+  getEnabledWithdrawalUsdtNetworks,
   normalizeCryptoSettings,
   sanitizeCryptoSettingsForPublic,
   type CryptoSettings,
@@ -999,7 +999,24 @@ function App() {
     const target = parseNotificationTarget(notification);
     await navigateToParsedTarget(target);
   }
-  async function enablePushNotifications() { try { await notifications.subscribe(); flash('Device notifications enabled.'); } catch (e) { setError(errorText(e)); } }
+  async function enablePushNotifications() {
+    try {
+      await notifications.subscribe();
+      if (typeof window === 'undefined' || !('Notification' in window)) {
+        flash('Live in-app alerts are active. Browser popup alerts are not supported in this view.');
+        return;
+      }
+      if (Notification.permission === 'granted') {
+        flash('Device & live marketplace alerts are enabled.');
+      } else if (Notification.permission === 'denied') {
+        setError('Browser notifications are blocked in your browser settings. Live in-app alerts remain active.');
+      } else {
+        flash('Live in-app alerts are active. Allow notifications in your browser prompt for background alerts.');
+      }
+    } catch (e) {
+      setError(errorText(e));
+    }
+  }
   async function markNotificationRead(id: string) {
     try { await api.put('/api/notifications/read', { ids: [id] }); await loadNotifications(); }
     catch (e) { setError(errorText(e)); }
@@ -1557,23 +1574,51 @@ function App() {
       }
     });
     return () => { conn.disconnect(); supportSocketRef.current = null; };
-  }, [user]);
+  }, [user?.userId]);
   useEffect(() => {
     const conn = supportSocketRef.current;
-    if (!conn || !conn.connectionId) return;
-    const canSupportQueue = isAdmin && canAdmin('support', 'view');
-    const subscriptions = async () => {
-      if (user?.userId) await api.post('/api/subscriptions', { entity_type: 'user_notifications', entity_id: user.userId, connection_id: conn.connectionId });
-      if (page === 'support' && supportConversation) await api.post('/api/subscriptions', { entity_type: 'support_conversation', entity_id: supportConversation, connection_id: conn.connectionId });
-      if (page === 'admin' && canSupportQueue) await api.post('/api/subscriptions', { entity_type: 'support_admin_queue', entity_id: 'marketplace', connection_id: conn.connectionId });
+    const uid = user?.userId;
+    if (!conn || !uid) return;
+    let cancelled = false;
+    let subscribedConnId = '';
+    const registerNotificationsSub = async () => {
+      await conn.ready;
+      if (cancelled || !conn.connectionId) return;
+      subscribedConnId = conn.connectionId;
+      await api.post('/api/subscriptions', { entity_type: 'user_notifications', entity_id: uid, connection_id: subscribedConnId });
     };
-    conn.ready.then(subscriptions).catch(() => {});
+    void registerNotificationsSub().catch(() => {});
     return () => {
-      if (user?.userId) void api.post('/api/subscriptions/remove', { entity_type: 'user_notifications', entity_id: user.userId, connection_id: conn.connectionId });
-      if (page === 'support' && supportConversation) void api.post('/api/subscriptions/remove', { entity_type: 'support_conversation', entity_id: supportConversation, connection_id: conn.connectionId });
-      if (page === 'admin' && canSupportQueue) void api.post('/api/subscriptions/remove', { entity_type: 'support_admin_queue', entity_id: 'marketplace', connection_id: conn.connectionId });
+      cancelled = true;
+      if (!subscribedConnId) return;
+      void api.post('/api/subscriptions/remove', { entity_type: 'user_notifications', entity_id: uid, connection_id: subscribedConnId }).catch(() => {});
     };
-  }, [page, supportConversation, isAdmin, user, adminProfile]);
+  }, [user?.userId]);
+  useEffect(() => {
+    const conn = supportSocketRef.current;
+    if (!conn || !user?.userId) return;
+    let cancelled = false;
+    let subscribedConnId = '';
+    const canSupportQueue = isAdmin && canAdmin('support', 'view');
+    const registerSubscriptions = async () => {
+      await conn.ready;
+      if (cancelled || !conn.connectionId) return;
+      subscribedConnId = conn.connectionId;
+      if (page === 'support' && supportConversation) {
+        await api.post('/api/subscriptions', { entity_type: 'support_conversation', entity_id: supportConversation, connection_id: subscribedConnId });
+      }
+      if (!cancelled && page === 'admin' && canSupportQueue) {
+        await api.post('/api/subscriptions', { entity_type: 'support_admin_queue', entity_id: 'marketplace', connection_id: subscribedConnId });
+      }
+    };
+    void registerSubscriptions().catch(() => {});
+    return () => {
+      cancelled = true;
+      if (!subscribedConnId) return;
+      if (page === 'support' && supportConversation) void api.post('/api/subscriptions/remove', { entity_type: 'support_conversation', entity_id: supportConversation, connection_id: subscribedConnId }).catch(() => {});
+      if (page === 'admin' && canSupportQueue) void api.post('/api/subscriptions/remove', { entity_type: 'support_admin_queue', entity_id: 'marketplace', connection_id: subscribedConnId }).catch(() => {});
+    };
+  }, [page, supportConversation, isAdmin, user?.userId, adminProfile]);
   useEffect(() => {
     if (!user) { setUserNotifications([]); setUnreadNotifications(0); return; }
     void loadNotifications();
@@ -2228,10 +2273,36 @@ function App() {
         (customer.paymentMethod === 'Bank transfer' ? transferFee : 0);
   const cartCount = cart.reduce((sum, line) => sum + line.quantity, 0);
   const activeCryptoWallets = useMemo(() => getActiveCryptoWallets(publicCrypto), [publicCrypto]);
+  const enabledWithdrawalUsdtNetworks = useMemo(
+    () => getEnabledWithdrawalUsdtNetworks(publicCrypto),
+    [publicCrypto]
+  );
   const selectedCheckoutCryptoWallet = useMemo(
     () => activeCryptoWallets.find((w) => w.id === cryptoWalletId) || activeCryptoWallets[0] || null,
     [activeCryptoWallets, cryptoWalletId]
   );
+  useEffect(() => {
+    if (enabledWithdrawalUsdtNetworks.length === 0) return;
+    const first = enabledWithdrawalUsdtNetworks[0];
+    setCustomerWithdrawalForm((curr) => {
+      const valid = enabledWithdrawalUsdtNetworks.some(
+        (n) =>
+          n.symbol.toUpperCase() === curr.cryptoSymbol.toUpperCase() &&
+          n.network.toLowerCase() === curr.cryptoNetwork.toLowerCase()
+      );
+      if (valid) return curr;
+      return { ...curr, cryptoCoin: first.coin, cryptoSymbol: first.symbol, cryptoNetwork: first.network };
+    });
+    setWithdrawForm((curr) => {
+      const valid = enabledWithdrawalUsdtNetworks.some(
+        (n) =>
+          n.symbol.toUpperCase() === curr.cryptoSymbol.toUpperCase() &&
+          n.network.toLowerCase() === curr.cryptoNetwork.toLowerCase()
+      );
+      if (valid) return curr;
+      return { ...curr, cryptoCoin: first.coin, cryptoSymbol: first.symbol, cryptoNetwork: first.network };
+    });
+  }, [enabledWithdrawalUsdtNetworks]);
   const dailyTrend = adminAnalytics?.dailyTrend || [];
   const monthlyTrend = adminAnalytics?.monthlyTrend || [];
   const orderStatuses = adminAnalytics?.orderStatuses || [];
@@ -2502,13 +2573,24 @@ function App() {
     e.preventDefault(); setCustomerWithdrawalBusy(true); setError('');
     try {
       const isCrypto = customerWithdrawalForm.withdrawMethod === 'crypto';
-      const payload = isCrypto
+      const resolvedCustNet = isCrypto
+        ? enabledWithdrawalUsdtNetworks.find(
+            (n) =>
+              n.symbol.toUpperCase() === customerWithdrawalForm.cryptoSymbol.toUpperCase() &&
+              n.network.toLowerCase() === customerWithdrawalForm.cryptoNetwork.toLowerCase()
+          ) || enabledWithdrawalUsdtNetworks[0] || null
+        : null;
+      if (isCrypto && !resolvedCustNet) {
+        setError('USDT crypto withdrawals are currently paused by Yakaji Digital Hub. Please use Naira Bank Transfer instead.');
+        return;
+      }
+      const payload = isCrypto && resolvedCustNet
         ? {
             withdrawMethod: 'crypto',
             amountUsdt: Number(customerWithdrawalForm.amountUsdt),
-            cryptoCoin: customerWithdrawalForm.cryptoCoin,
-            cryptoSymbol: customerWithdrawalForm.cryptoSymbol,
-            cryptoNetwork: customerWithdrawalForm.cryptoNetwork,
+            cryptoCoin: resolvedCustNet.coin,
+            cryptoSymbol: resolvedCustNet.symbol,
+            cryptoNetwork: resolvedCustNet.network,
             cryptoAddress: customerWithdrawalForm.cryptoAddress.trim(),
             cryptoMemo: customerWithdrawalForm.cryptoMemo.trim(),
           }
@@ -2533,7 +2615,7 @@ function App() {
         cryptoAddress: '',
         cryptoMemo: '',
       }));
-      flash(result.data.message || 'Withdrawal request submitted for owner approval.');
+      flash(result.data.message || 'Withdrawal request submitted for Yakaji Digital Hub approval.');
     } catch (e) { setError(errorText(e)); }
     finally { setCustomerWithdrawalBusy(false); }
   }
@@ -2590,7 +2672,7 @@ function App() {
       }
       const walletResult = await api.get('/api/wallet');
       setWalletSummary(walletResult.data);
-      flash(r.data?.message || 'Transaction hash submitted for admin verification.');
+      flash(r.data?.message || 'Transaction hash submitted for Yakaji Digital Hub verification.');
     } catch (e) { setError(errorText(e)); }
     finally { setWalletCryptoTxBusyId(''); }
   }
@@ -3073,19 +3155,21 @@ function App() {
     setError('');
     try {
       const params = new URLSearchParams(window.location.search);
-      // Load the affiliate account and eligible product catalogue concurrently to reduce dashboard wait time.
-      const [r, catalog] = await Promise.all([
-        api.get('/api/affiliate/me'),
-        api.get('/api/affiliate/products').then(response => response).catch(() => ({ data: { products: [] } }))
-      ]);
-      if (r.data.affiliate && ['approved','active'].includes(String(r.data.affiliate.status))) setAffiliateProducts(catalog.data.products || []);
+      const r = await api.get('/api/affiliate/me');
+      const approvedAffiliate = Boolean(r.data.affiliate && ['approved', 'active'].includes(String(r.data.affiliate.status)));
+      if (approvedAffiliate) {
+        const catalog = await api.get('/api/affiliate/products').catch(() => ({ data: { products: [] } }));
+        setAffiliateProducts(catalog.data.products || []);
+      } else {
+        setAffiliateProducts([]);
+      }
       setAffiliateApplication(r.data.affiliate || null);
       setAffiliateDashboard({ commissions: r.data.commissions || [], withdrawals: r.data.withdrawals || [], summary: r.data.summary || {} });
       if (params.get('affiliate') === 'paystack' && params.get('reference')) {
         const verified = await api.post('/api/affiliate/paystack/verify', { reference: params.get('reference') });
         setAffiliateApplication(verified.data.affiliate);
         window.history.replaceState({}, '', window.location.pathname);
-        flash('Affiliate registration payment verified. Your application is awaiting owner approval.');
+        flash('Affiliate registration payment verified. Your application is awaiting Yakaji Digital Hub approval.');
       }
       if (r.data.affiliate) {
         const a = r.data.affiliate;
@@ -3127,10 +3211,10 @@ function App() {
       }
       flash(
         affiliateForm.paymentMethod === 'Wallet'
-          ? 'Registration fee paid from your wallet. Your application is awaiting owner approval.'
+          ? 'Registration fee paid from your wallet. Your application is awaiting Yakaji Digital Hub approval.'
           : affiliateForm.paymentMethod === 'Crypto'
-            ? 'Application submitted. Send the exact USDT total and submit your TX hash for owner confirmation.'
-            : 'Application submitted. Complete the manual transfer and wait for owner confirmation.'
+            ? 'Application submitted. Send the exact USDT total and submit your TX hash for Yakaji Digital Hub confirmation.'
+            : 'Application submitted. Complete the manual transfer and wait for Yakaji Digital Hub confirmation.'
       );
     } catch (e) { setError(errorText(e)); }
     finally { setBusy(false); }
@@ -3149,7 +3233,7 @@ function App() {
       if (affiliateCryptoDetails) {
         setAffiliateCryptoDetails({ ...affiliateCryptoDetails, txHash });
       }
-      flash(r.data?.message || 'Crypto transaction hash submitted for owner verification.');
+      flash(r.data?.message || 'Crypto transaction hash submitted for Yakaji Digital Hub verification.');
     } catch (e) { setError(errorText(e)); }
     finally { setBusy(false); }
   }
@@ -3272,7 +3356,7 @@ function App() {
       if (payload.paymentMethod === 'Wallet') {
         flash('Verification payment confirmed! Now attach your Business CAC and National ID in Step 2.');
       } else {
-        flash('Bank transfer details generated. Once admin confirms your transfer, Step 2 unlocks.');
+        flash('Bank transfer details generated. Once Yakaji Digital Hub confirms your transfer, Step 2 unlocks.');
       }
       return r.data;
     } catch (e) {
@@ -3330,7 +3414,7 @@ function App() {
       const r = await api.post('/api/vendor/verification/submit', payload);
       if (r.data?.verification) setVendorVerification(r.data.verification);
       await loadVendor();
-      flash(r.data?.message || 'Verification details submitted for admin approval.');
+      flash(r.data?.message || 'Verification details submitted for Yakaji Digital Hub approval.');
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -3701,13 +3785,24 @@ function App() {
     e.preventDefault(); setBusy(true); setError('');
     try {
       const isCrypto = withdrawForm.withdrawMethod === 'crypto';
-      const payload = isCrypto
+      const resolvedVendorNet = isCrypto
+        ? enabledWithdrawalUsdtNetworks.find(
+            (n) =>
+              n.symbol.toUpperCase() === withdrawForm.cryptoSymbol.toUpperCase() &&
+              n.network.toLowerCase() === withdrawForm.cryptoNetwork.toLowerCase()
+          ) || enabledWithdrawalUsdtNetworks[0] || null
+        : null;
+      if (isCrypto && !resolvedVendorNet) {
+        setError('USDT crypto withdrawals are currently paused by Yakaji Digital Hub. Please use Naira Bank Transfer instead.');
+        return;
+      }
+      const payload = isCrypto && resolvedVendorNet
         ? {
             withdrawMethod: 'crypto',
             amountUsdt: Number(withdrawForm.amountUsdt),
-            cryptoCoin: withdrawForm.cryptoCoin,
-            cryptoSymbol: withdrawForm.cryptoSymbol,
-            cryptoNetwork: withdrawForm.cryptoNetwork,
+            cryptoCoin: resolvedVendorNet.coin,
+            cryptoSymbol: resolvedVendorNet.symbol,
+            cryptoNetwork: resolvedVendorNet.network,
             cryptoAddress: withdrawForm.cryptoAddress.trim(),
             cryptoMemo: withdrawForm.cryptoMemo.trim(),
           }
@@ -3730,7 +3825,7 @@ function App() {
         cryptoMemo: '',
       }));
       await loadVendorWorkspace();
-      flash(isCrypto ? 'Crypto withdrawal request submitted for owner approval.' : 'Withdrawal request submitted for owner approval.');
+      flash(isCrypto ? 'Crypto withdrawal request submitted for Yakaji Digital Hub approval.' : 'Withdrawal request submitted for Yakaji Digital Hub approval.');
     } catch (e) { setError(errorText(e)); }
     finally { setBusy(false); }
   }
@@ -5036,6 +5131,7 @@ function App() {
         onRefreshVendorAnnouncements={loadVendorAnnouncements}
         onOpenMessages={() => void openChatInbox()}
         activeUsdtRate={activeUsdtRate}
+        enabledWithdrawalNetworks={enabledWithdrawalUsdtNetworks}
       />
     )}
 
@@ -5053,7 +5149,13 @@ function App() {
             amountUsdt: customerWithdrawalForm.amountUsdt,
             usdtNgnRate: activeUsdtRate,
           });
-          const custCryptoNetworks = PRESET_CRYPTO_NETWORKS.filter(p => p.symbol === 'USDT' || p.symbol === 'USDC');
+          const custCryptoNetworks = enabledWithdrawalUsdtNetworks;
+          const selectedCustNet =
+            custCryptoNetworks.find(
+              (n) =>
+                n.symbol.toUpperCase() === String(customerWithdrawalForm.cryptoSymbol || 'USDT').toUpperCase() &&
+                n.network.toLowerCase() === String(customerWithdrawalForm.cryptoNetwork || '').toLowerCase()
+            ) || custCryptoNetworks[0] || null;
           return (
             <main className="workspace">
               <button className="back-link" onClick={navigateHome}><ArrowLeft size={16}/> Back to marketplace</button>
@@ -5089,7 +5191,7 @@ function App() {
                     <h2>Add money to wallet</h2>
                     <p className="muted">
                       Choose Paystack, manual bank transfer (₦100 fee), or Cryptocurrency ({CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT}.00 USDT fee).
-                      Manual transfers and crypto deposits credit after admin confirmation.
+                      Manual transfers and crypto deposits credit after Yakaji Digital Hub confirmation.
                     </p>
                     <form className="product-form" onSubmit={startWalletTopup}>
                       <label>
@@ -5104,7 +5206,7 @@ function App() {
                           {activeCryptoWallets.length > 0 ? (
                             <option value="Crypto">Cryptocurrency ({[...new Set(activeCryptoWallets.map((w) => w.symbol))].join(' / ')}) · +{CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT}.00 USDT fee</option>
                           ) : (
-                            <option value="Crypto" disabled>Cryptocurrency — awaiting admin wallet setup</option>
+                            <option value="Crypto" disabled>Cryptocurrency — currently unavailable</option>
                           )}
                         </select>
                       </label>
@@ -5256,10 +5358,26 @@ function App() {
                         role="tab"
                         aria-selected={custWithdrawMethod === 'crypto'}
                         className={'withdraw-method-tab' + (custWithdrawMethod === 'crypto' ? ' is-active' : '')}
-                        onClick={() => setCustomerWithdrawalForm({ ...customerWithdrawalForm, withdrawMethod: 'crypto' })}
+                        onClick={() =>
+                          setCustomerWithdrawalForm({
+                            ...customerWithdrawalForm,
+                            withdrawMethod: 'crypto',
+                            ...(selectedCustNet
+                              ? {
+                                  cryptoCoin: selectedCustNet.coin,
+                                  cryptoSymbol: selectedCustNet.symbol,
+                                  cryptoNetwork: selectedCustNet.network,
+                                }
+                              : {}),
+                          })
+                        }
                       >
                         <b>USDT Cryptocurrency</b>
-                        <small>Fee {CUSTOMER_CRYPTO_WITHDRAWAL_FEE_USDT} USDT · Max {CRYPTO_WITHDRAWAL_MAX_USDT} USDT</small>
+                        <small>
+                          {custCryptoNetworks.length > 0
+                            ? `Fee ${CUSTOMER_CRYPTO_WITHDRAWAL_FEE_USDT} USDT · Max ${CRYPTO_WITHDRAWAL_MAX_USDT} USDT`
+                            : 'Currently paused'}
+                        </small>
                       </button>
                     </div>
 
@@ -5302,6 +5420,11 @@ function App() {
                             )}
                           </div>
                         </>
+                      ) : custCryptoNetworks.length === 0 ? (
+                        <div className="full-field checkout-note" role="status">
+                          <b>USDT crypto withdrawals are currently paused on Yakaji Digital Hub.</b> Please switch to{' '}
+                          <b>Naira Bank Transfer</b> above to withdraw from your wallet.
+                        </div>
                       ) : (
                         <>
                           <label>
@@ -5319,10 +5442,10 @@ function App() {
                             <small>Min {CUSTOMER_CRYPTO_WITHDRAWAL_MIN_USDT} USDT · Max {CRYPTO_WITHDRAWAL_MAX_USDT} USDT per request</small>
                           </label>
                           <label>
-                            Receiving coin &amp; network
+                            Receiving USDT network
                             <select
                               required
-                              value={`${customerWithdrawalForm.cryptoSymbol || 'USDT'}::${customerWithdrawalForm.cryptoNetwork || 'TRC-20 (Tron)'}`}
+                              value={selectedCustNet ? `${selectedCustNet.symbol}::${selectedCustNet.network}` : ''}
                               onChange={e => {
                                 const [sym, net] = e.target.value.split('::');
                                 const preset = custCryptoNetworks.find(p => p.symbol === sym && p.network === net);
@@ -5330,19 +5453,19 @@ function App() {
                                   ...customerWithdrawalForm,
                                   cryptoCoin: preset?.coin || 'Tether USD',
                                   cryptoSymbol: sym || 'USDT',
-                                  cryptoNetwork: net || 'TRC-20 (Tron)',
+                                  cryptoNetwork: net || (selectedCustNet?.network ?? ''),
                                 });
                               }}
                             >
                               {custCryptoNetworks.map(opt => (
-                                <option key={`${opt.symbol}-${opt.network}`} value={`${opt.symbol}::${opt.network}`}>
+                                <option key={opt.id || `${opt.symbol}-${opt.network}`} value={`${opt.symbol}::${opt.network}`}>
                                   {opt.symbol} · {opt.network}
                                 </option>
                               ))}
                             </select>
                           </label>
                           <label className="full-field">
-                            Destination wallet address ({customerWithdrawalForm.cryptoSymbol || 'USDT'} · {customerWithdrawalForm.cryptoNetwork || 'TRC-20 (Tron)'})
+                            Destination wallet address ({selectedCustNet?.symbol || 'USDT'} · {selectedCustNet?.network || 'USDT'})
                             <input
                               required
                               minLength={16}
@@ -5378,7 +5501,12 @@ function App() {
                       <button
                         type="submit"
                         className="primary-btn"
-                        disabled={customerWithdrawalBusy || (custWithdrawMethod === 'bank' ? !customerWithdrawalForm.amount : !customerWithdrawalForm.amountUsdt)}
+                        disabled={
+                          customerWithdrawalBusy ||
+                          (custWithdrawMethod === 'bank'
+                            ? !customerWithdrawalForm.amount
+                            : custCryptoNetworks.length === 0 || !customerWithdrawalForm.amountUsdt)
+                        }
                       >
                         {customerWithdrawalBusy ? 'Submitting withdrawal request...' : custWithdrawMethod === 'crypto' ? 'Submit crypto withdrawal' : 'Submit bank withdrawal'}
                       </button>
@@ -7116,8 +7244,8 @@ function App() {
           </label>
         </div>
       )}
-      <p className="checkout-note">You can order as a guest without creating an account. Email is optional for manual bank transfer or crypto checkout, but required for Paystack receipts. Create an account or sign in if you want to use your wallet, save your profile and manage your account when you return. Manual bank &amp; cryptocurrency transfers are verified by the marketplace admin. {paystackMode === 'test' ? 'Paystack is currently in TEST MODE: test payments are simulations and cannot collect real customer money.' : paystackMode === 'live' ? 'Paystack is connected in LIVE MODE.' : ''}</p><button className="primary-btn full-btn" disabled={busy}>{busy?'Placing order...':'Place order'} <ArrowRight size={17}/></button></form></> : <div className="empty-box"><ShoppingBag size={40}/><h3>Your cart is empty</h3><p>Add products from the marketplace to begin.</p><button className="primary-btn" onClick={()=>setCheckoutOpen(false)}>Continue shopping</button></div>}</section></div>}
-    {walletTransferDetails && <div className="overlay" onClick={()=>setWalletTransferDetails(null)}><section className="checkout transfer-instructions" onClick={e=>e.stopPropagation()}><div className="checkout-head"><div><span className="eyebrow">WALLET FUNDING · MANUAL BANK TRANSFER</span><h2>Continue funding your wallet</h2></div><button className="icon-btn" onClick={()=>setWalletTransferDetails(null)}><X/></button></div><div className="transfer-card"><p>Wallet funding reference: <b>{walletTransferDetails.reference}</b></p><p>Wallet amount to credit: <b>{money(walletTransferDetails.amount)}</b> · Fee: {money(walletTransferDetails.fee)}</p><p>Amount to transfer: <strong>{money(walletTransferDetails.total)}</strong></p><hr/><p>Account name</p><h3>Yakaji Digital Hub</h3><p>Account number</p><h2>3005758913</h2><p>Bank</p><h3>Moniepoint MFB</h3><p className="checkout-note">Use the wallet funding reference above as your transfer narration so the owner can identify your payment.</p><button className="secondary-btn full-btn" onClick={()=>navigator.clipboard?.writeText('3005758913').then(()=>flash('Account number copied.'))}>Copy account number</button></div><p className="checkout-note">Your wallet will be credited only after Yakaji Digital Hub confirms the transfer. This is a wallet funding action only; it does not submit or change any withdrawal request.</p><button className="primary-btn full-btn" onClick={()=>setWalletTransferDetails(null)}>I understand</button></section></div>}
+      <p className="checkout-note">You can order as a guest without creating an account. Email is optional for manual bank transfer or crypto checkout, but required for Paystack receipts. Create an account or sign in if you want to use your wallet, save your profile and manage your account when you return. Manual bank &amp; cryptocurrency transfers are verified by Yakaji Digital Hub. {paystackMode === 'test' ? 'Paystack is currently in TEST MODE: test payments are simulations and cannot collect real customer money.' : paystackMode === 'live' ? 'Paystack is connected in LIVE MODE.' : ''}</p><button className="primary-btn full-btn" disabled={busy}>{busy?'Placing order...':'Place order'} <ArrowRight size={17}/></button></form></> : <div className="empty-box"><ShoppingBag size={40}/><h3>Your cart is empty</h3><p>Add products from the marketplace to begin.</p><button className="primary-btn" onClick={()=>setCheckoutOpen(false)}>Continue shopping</button></div>}</section></div>}
+    {walletTransferDetails && <div className="overlay" onClick={()=>setWalletTransferDetails(null)}><section className="checkout transfer-instructions" onClick={e=>e.stopPropagation()}><div className="checkout-head"><div><span className="eyebrow">WALLET FUNDING · MANUAL BANK TRANSFER</span><h2>Continue funding your wallet</h2></div><button className="icon-btn" onClick={()=>setWalletTransferDetails(null)}><X/></button></div><div className="transfer-card"><p>Wallet funding reference: <b>{walletTransferDetails.reference}</b></p><p>Wallet amount to credit: <b>{money(walletTransferDetails.amount)}</b> · Fee: {money(walletTransferDetails.fee)}</p><p>Amount to transfer: <strong>{money(walletTransferDetails.total)}</strong></p><hr/><p>Account name</p><h3>Yakaji Digital Hub</h3><p>Account number</p><h2>3005758913</h2><p>Bank</p><h3>Moniepoint MFB</h3><p className="checkout-note">Use the wallet funding reference above as your transfer narration so Yakaji Digital Hub can identify your payment.</p><button className="secondary-btn full-btn" onClick={()=>navigator.clipboard?.writeText('3005758913').then(()=>flash('Account number copied.'))}>Copy account number</button></div><p className="checkout-note">Your wallet will be credited only after Yakaji Digital Hub confirms the transfer. This is a wallet funding action only; it does not submit or change any withdrawal request.</p><button className="primary-btn full-btn" onClick={()=>setWalletTransferDetails(null)}>I understand</button></section></div>}
     {walletCryptoDetails && (
       <div className="overlay" onClick={() => setWalletCryptoDetails(null)}>
         <section className="checkout transfer-instructions" onClick={(e) => e.stopPropagation()}>
@@ -7156,13 +7284,13 @@ function App() {
             )}
           </div>
           <p className="checkout-note">
-            Your wallet will be credited with {money(walletCryptoDetails.amount)} after the marketplace owner verifies your crypto transfer. You can submit or update your TX hash anytime in My Wallet.
+            Your wallet will be credited with {money(walletCryptoDetails.amount)} after Yakaji Digital Hub verifies your crypto transfer. You can submit or update your TX hash anytime in My Wallet.
           </p>
           <button className="primary-btn full-btn" onClick={() => setWalletCryptoDetails(null)}>Done</button>
         </section>
       </div>
     )}
-    {manualTransferOrder && <div className="overlay" onClick={()=>setManualTransferOrder(null)}><section className="checkout transfer-instructions" onClick={e=>e.stopPropagation()}><div className="checkout-head"><div><span className="eyebrow">MANUAL BANK TRANSFER</span><h2>{manualTransferOrder.creditAmount ? 'Fund your wallet' : 'Complete your payment'}</h2></div><button className="icon-btn" onClick={()=>setManualTransferOrder(null)}><X/></button></div><div className="transfer-card"><p>{manualTransferOrder.creditAmount ? 'Top-up reference:' : 'Order number:'} <b>{manualTransferOrder.orderNumber}</b></p>{manualTransferOrder.creditAmount && <p>Wallet amount to credit: <b>{money(manualTransferOrder.creditAmount)}</b> · Fee: {money(manualTransferOrder.fee || 0)}</p>}<p>Amount to transfer: <strong>{money(manualTransferOrder.total)}</strong></p><hr/><p>Account name</p><h3>Yakaji Digital Hub</h3><p>Account number</p><h2>3005758913</h2><p>Bank</p><h3>Moniepoint MFB</h3>{manualTransferOrder.creditAmount && <p className="checkout-note">Use the top-up reference above as your transfer narration so the owner can identify your payment.</p>}<button className="secondary-btn full-btn" onClick={()=>navigator.clipboard?.writeText('3005758913').then(()=>flash('Account number copied.'))}>Copy account number</button></div><p className="checkout-note">After making the transfer, keep your receipt. Your order or wallet top-up will remain pending until Yakaji Digital Hub confirms the money received. Do not make a second payment for the same reference.</p><button className="primary-btn full-btn" onClick={()=>setManualTransferOrder(null)}>I understand</button></section></div>}
+    {manualTransferOrder && <div className="overlay" onClick={()=>setManualTransferOrder(null)}><section className="checkout transfer-instructions" onClick={e=>e.stopPropagation()}><div className="checkout-head"><div><span className="eyebrow">MANUAL BANK TRANSFER</span><h2>{manualTransferOrder.creditAmount ? 'Fund your wallet' : 'Complete your payment'}</h2></div><button className="icon-btn" onClick={()=>setManualTransferOrder(null)}><X/></button></div><div className="transfer-card"><p>{manualTransferOrder.creditAmount ? 'Top-up reference:' : 'Order number:'} <b>{manualTransferOrder.orderNumber}</b></p>{manualTransferOrder.creditAmount && <p>Wallet amount to credit: <b>{money(manualTransferOrder.creditAmount)}</b> · Fee: {money(manualTransferOrder.fee || 0)}</p>}<p>Amount to transfer: <strong>{money(manualTransferOrder.total)}</strong></p><hr/><p>Account name</p><h3>Yakaji Digital Hub</h3><p>Account number</p><h2>3005758913</h2><p>Bank</p><h3>Moniepoint MFB</h3>{manualTransferOrder.creditAmount && <p className="checkout-note">Use the top-up reference above as your transfer narration so Yakaji Digital Hub can identify your payment.</p>}<button className="secondary-btn full-btn" onClick={()=>navigator.clipboard?.writeText('3005758913').then(()=>flash('Account number copied.'))}>Copy account number</button></div><p className="checkout-note">After making the transfer, keep your receipt. Your order or wallet top-up will remain pending until Yakaji Digital Hub confirms the money received. Do not make a second payment for the same reference.</p><button className="primary-btn full-btn" onClick={()=>setManualTransferOrder(null)}>I understand</button></section></div>}
     {cryptoPaymentOrder && (
       <div className="overlay" onClick={() => setCryptoPaymentOrder(null)}>
         <section className="checkout transfer-instructions" onClick={(e) => e.stopPropagation()}>
@@ -7212,7 +7340,7 @@ function App() {
             <p className="checkout-note">{cryptoPaymentOrder.instructions}</p>
           )}
           <p className="checkout-note">
-            Send the exact <b>{formatUsdt(cryptoPaymentOrder.totalUsdt)}</b> (including the <b>{formatUsdt(cryptoPaymentOrder.transferFeeUsdt)}</b> transfer fee) via <b>{cryptoPaymentOrder.symbol}</b> on the <b>{cryptoPaymentOrder.network}</b> network. Your order stays pending until the marketplace owner verifies receipt on-chain.
+            Send the exact <b>{formatUsdt(cryptoPaymentOrder.totalUsdt)}</b> (including the <b>{formatUsdt(cryptoPaymentOrder.transferFeeUsdt)}</b> transfer fee) via <b>{cryptoPaymentOrder.symbol}</b> on the <b>{cryptoPaymentOrder.network}</b> network. Your order stays pending until Yakaji Digital Hub verifies receipt on-chain.
           </p>
           <button type="button" className="primary-btn full-btn" onClick={() => setCryptoPaymentOrder(null)}>
             I have noted the crypto wallet details

@@ -10,6 +10,7 @@ import {
   formatUsdt,
   getActiveCryptoWallets,
   getCryptoVerificationProgress,
+  getEnabledWithdrawalUsdtNetworks,
   normalizeCryptoRateMode,
   normalizeCryptoSettings,
   parseGoogleFinanceRateHtml,
@@ -19,6 +20,7 @@ import {
   validateCryptoPricingInput,
   validateCryptoTxHash,
   validateCryptoWalletInput,
+  validateWithdrawalNetworkEnabled,
 } from './cryptoPayments';
 
 test('validateCryptoWalletInput accepts valid coin/network/address and rejects malformed input', () => {
@@ -323,3 +325,47 @@ test('getCryptoVerificationProgress maps awaiting TX, under review, verified, re
   assert.equal(cancelled.stage, 'cancelled');
   assert.equal(cancelled.canSubmitTxHash, false);
 });
+
+test('withdrawalNetworks preserve ON/OFF state, expose only enabled USDT networks publicly, and enforce network validation', () => {
+  // Legacy settings without withdrawalNetworks get seeded with default USDT networks
+  const legacy = normalizeCryptoSettings({ enabled: false, usdtNgnRate: 1600 });
+  assert.equal(legacy.withdrawalNetworks.length >= 3, true);
+  assert.equal(getEnabledWithdrawalUsdtNetworks(legacy).length, legacy.withdrawalNetworks.length);
+
+  // Explicit toggles ON/OFF and custom network
+  const configured = normalizeCryptoSettings({
+    enabled: false,
+    usdtNgnRate: 1600,
+    withdrawalNetworks: [
+      { id: 'w1', coin: 'Tether USD', symbol: 'USDT', network: 'TRC-20 (Tron)', enabled: true },
+      { id: 'w2', coin: 'Tether USD', symbol: 'USDT', network: 'BEP-20 (BSC)', enabled: false },
+      { id: 'w3', coin: 'Tether USD', symbol: 'USDT', network: 'Arbitrum One', enabled: true },
+    ],
+  });
+  const pub = sanitizeCryptoSettingsForPublic(configured);
+  assert.deepEqual(
+    pub.withdrawalNetworks.map((n) => n.network),
+    ['TRC-20 (Tron)', 'Arbitrum One']
+  );
+
+  // Validation accepts enabled networks case-insensitively and rejects disabled networks
+  assert.equal(validateWithdrawalNetworkEnabled(configured, { symbol: 'USDT', network: 'trc-20 (tron)' }).ok, true);
+  assert.equal(validateWithdrawalNetworkEnabled(configured, { symbol: 'USDT', network: 'Arbitrum One' }).ok, true);
+  const disabledCheck = validateWithdrawalNetworkEnabled(configured, { symbol: 'USDT', network: 'BEP-20 (BSC)' });
+  assert.equal(disabledCheck.ok, false);
+
+  // Turning ALL USDT withdrawal networks OFF must stay preserved (not reset to defaults)
+  const allOff = normalizeCryptoSettings({
+    enabled: true,
+    withdrawalNetworks: [
+      { id: 'w1', coin: 'Tether USD', symbol: 'USDT', network: 'TRC-20 (Tron)', enabled: false },
+      { id: 'w2', coin: 'Tether USD', symbol: 'USDT', network: 'BEP-20 (BSC)', enabled: false },
+    ],
+  });
+  assert.equal(allOff.withdrawalNetworks.length, 2);
+  assert.equal(getEnabledWithdrawalUsdtNetworks(allOff).length, 0);
+  assert.equal(sanitizeCryptoSettingsForPublic(allOff).withdrawalNetworks.length, 0);
+  const pausedCheck = validateWithdrawalNetworkEnabled(allOff, { symbol: 'USDT', network: 'TRC-20 (Tron)' });
+  assert.equal(pausedCheck.ok, false);
+});
+
