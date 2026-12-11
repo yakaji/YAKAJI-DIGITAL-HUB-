@@ -1,12 +1,10 @@
 import { useEffect, useState } from 'react';
 import {
   Activity,
-  FileCheck2,
+  ChevronDown,
+  ChevronUp,
   KeyRound,
   Lock,
-  Plus,
-  RefreshCw,
-  ShieldAlert,
   ShieldCheck,
   UserCheck,
   UserPlus,
@@ -38,6 +36,7 @@ export function AdminOwnerControlCenter({
   const [overview, setOverview] = useState<OwnerOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
+  const [showFeeds, setShowFeeds] = useState(false);
 
   async function loadOverview() {
     setLoading(true);
@@ -78,25 +77,15 @@ export function AdminOwnerControlCenter({
     <section className="panel owner-control-panel" id="admin-owner-control">
       <div className="panel-title">
         <div>
-          <span className="eyebrow">PRIMARY OWNER AUTHORITY · IMMUTABLE SUPER ADMIN</span>
-          <h2>Owner Control Center</h2>
+          <span className="eyebrow">PRIMARY OWNER · TEAM GOVERNANCE</span>
+          <h2>Owner &amp; Team Summary</h2>
           <p className="muted">
-            Oversee appointed marketplace administrators, role permissions, login telemetry, and protected operational governance.
+            Add trusted team admins, assign exact roles, or remove an administrator anytime. Only you hold Primary Owner authority.
           </p>
         </div>
-        <div className="admin-support-header-actions">
-          <span className="status approved">
-            <Lock size={13} /> Owner Protection Locked
-          </span>
-          <button
-            type="button"
-            className="secondary-btn"
-            disabled={loading}
-            onClick={() => void loadOverview()}
-          >
-            <RefreshCw size={15} /> {loading ? 'Syncing...' : 'Sync Governance'}
-          </button>
-        </div>
+        <span className="owner-lock-label">
+          <Lock size={14} /> Primary Owner Protected
+        </span>
       </div>
 
       {loadError && (
@@ -105,148 +94,158 @@ export function AdminOwnerControlCenter({
         </div>
       )}
 
-      <div className="multi-admin-kpi-grid tabular-nums">
-        <article className="admin-kpi kpi-green">
-          <span><Users size={18} /></span>
-          <small>Total administrators</small>
-          <b>{metrics.totalAdministrators}</b>
-          <em>Includes Primary Owner</em>
-        </article>
-        <article className="admin-kpi">
-          <span><UserCheck size={18} /></span>
-          <small>Active admins</small>
-          <b>{metrics.activeAdministrators}</b>
-          <em>Verified console access</em>
-        </article>
-        <article className="admin-kpi">
-          <span><UserX size={18} /></span>
-          <small>Suspended admins</small>
-          <b>{metrics.suspendedAdministrators}</b>
-          <em>Sessions revoked immediately</em>
-        </article>
-        <article className="admin-kpi">
-          <span><UserPlus size={18} /></span>
-          <small>Pending invitations</small>
-          <b>{metrics.pendingInvitations}</b>
-          <em>Awaiting password activation</em>
-        </article>
-        <article className="admin-kpi">
-          <span><KeyRound size={18} /></span>
-          <small>Administrator roles</small>
-          <b>{metrics.totalRoles}</b>
-          <em>{metrics.customRoles} custom role{metrics.customRoles === 1 ? '' : 's'}</em>
-        </article>
-      </div>
+      <div className="owner-summary-strip tabular-nums" aria-busy={loading}>
+        <button type="button" className="owner-stat-btn" onClick={() => jump('all')}>
+          <span className="owner-stat-icon"><UserCheck size={17} /></span>
+          <div>
+            <small>Active team</small>
+            <b>{metrics.activeAdministrators}</b>
+            <em>Of {metrics.totalAdministrators} total admins</em>
+          </div>
+        </button>
 
-      <div className="owner-quick-actions-row">
-        <button type="button" className="primary-btn" onClick={() => jump('add')}>
-          <Plus size={15} /> Add New Administrator
+        <button type="button" className="owner-stat-btn" onClick={() => jump('invitations')}>
+          <span className="owner-stat-icon"><UserPlus size={17} /></span>
+          <div>
+            <small>Pending invites</small>
+            <b>{metrics.pendingInvitations}</b>
+            <em>Waiting to accept</em>
+          </div>
         </button>
-        <button type="button" className="secondary-btn" onClick={() => jump('roles')}>
-          <KeyRound size={15} /> Create Custom Role
+
+        <button type="button" className="owner-stat-btn" onClick={() => jump('suspended')}>
+          <span className="owner-stat-icon"><UserX size={17} /></span>
+          <div>
+            <small>Suspended</small>
+            <b>{metrics.suspendedAdministrators}</b>
+            <em>Access paused</em>
+          </div>
         </button>
-        <button type="button" className="secondary-btn" onClick={() => jump('logs')}>
-          <FileCheck2 size={15} /> Immutable Activity Logs
-        </button>
-        <button type="button" className="secondary-btn" onClick={() => jump('notifications')}>
-          <ShieldCheck size={15} /> Admin Notification Routing
-        </button>
-        <button type="button" className="secondary-btn" onClick={() => jump('security')}>
-          <ShieldAlert size={15} /> Login Monitor &amp; 2FA
+
+        <button type="button" className="owner-stat-btn" onClick={() => jump('roles')}>
+          <span className="owner-stat-icon"><KeyRound size={17} /></span>
+          <div>
+            <small>Roles &amp; access</small>
+            <b>{metrics.totalRoles}</b>
+            <em>{metrics.customRoles} custom role{metrics.customRoles === 1 ? '' : 's'}</em>
+          </div>
         </button>
       </div>
 
-      <div className="owner-audit-feeds-grid">
-        <article className="owner-feed-card">
-          <div className="owner-feed-head">
-            <b><ShieldCheck size={15} /> Recent Admin Logins</b>
-            <button type="button" className="view-all-link" onClick={() => jump('security')}>
-              View all
-            </button>
-          </div>
-          {overview?.recentLogins?.length ? (
-            <div className="owner-feed-list">
-              {overview.recentLogins.slice(0, 5).map((ev) => (
-                <div className="owner-feed-row" key={ev.id}>
-                  <div>
-                    <strong>{ev.adminName || ev.email}</strong>
-                    <small>
-                      {ev.roleName} · {ev.ipAddress || 'unknown IP'} ·{' '}
-                      {new Date(ev.createdAt).toLocaleString()}
-                    </small>
-                  </div>
-                  <span
-                    className={
-                      'status ' +
-                      (ev.outcome === 'success'
-                        ? 'approved'
-                        : ev.outcome === '2fa_challenge' || ev.outcome === 'logout'
-                          ? 'pending'
-                          : 'rejected')
-                    }
-                  >
-                    {ev.outcome.replace(/_/g, ' ')}
-                  </span>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <p className="muted">No administrator login events recorded yet.</p>
-          )}
-        </article>
-
-        <article className="owner-feed-card">
-          <div className="owner-feed-head">
-            <b><KeyRound size={15} /> Recent Permission &amp; Role Changes</b>
-            <button type="button" className="view-all-link" onClick={() => jump('logs')}>
-              Audit logs
-            </button>
-          </div>
-          {overview?.recentPermissionChanges?.length ? (
-            <div className="owner-feed-list">
-              {overview.recentPermissionChanges.slice(0, 5).map((log) => (
-                <div className="owner-feed-row" key={log.id}>
-                  <div>
-                    <strong>{log.summary || log.actionPerformed}</strong>
-                    <small>
-                      By {log.adminName} · {new Date(log.createdAt).toLocaleString()}
-                    </small>
-                  </div>
-                  <span className="status">{log.actionPerformed.replace(/_/g, ' ')}</span>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <p className="muted">No role or permission changes recorded yet.</p>
-          )}
-        </article>
-
-        <article className="owner-feed-card">
-          <div className="owner-feed-head">
-            <b><Activity size={15} /> Recent Sensitive Actions</b>
-            <button type="button" className="view-all-link" onClick={() => jump('logs')}>
-              Full ledger
-            </button>
-          </div>
-          {overview?.recentSensitiveActivities?.length ? (
-            <div className="owner-feed-list">
-              {overview.recentSensitiveActivities.slice(0, 5).map((log) => (
-                <div className="owner-feed-row" key={log.id}>
-                  <div>
-                    <strong>{log.summary || log.actionPerformed}</strong>
-                    <small>
-                      {log.adminName} ({log.roleName}) · {new Date(log.createdAt).toLocaleString()}
-                    </small>
-                  </div>
-                  <span className="status pending">{log.category}</span>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <p className="muted">No sensitive financial or security operations recorded yet.</p>
-          )}
-        </article>
+      <div className="owner-feed-toggle-bar">
+        <button
+          type="button"
+          className="secondary-btn compact-btn"
+          aria-expanded={showFeeds}
+          onClick={() => setShowFeeds((v) => !v)}
+        >
+          <Activity size={14} />
+          {showFeeds ? 'Hide recent security feeds' : 'Show recent logins & audit activity'}
+          {showFeeds ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+        </button>
+        <div className="owner-quick-links">
+          <button type="button" className="view-all-link" onClick={() => jump('all')}>
+            <Users size={14} /> View Team List
+          </button>
+          <button type="button" className="view-all-link" onClick={() => jump('logs')}>
+            Activity Logs
+          </button>
+          <button type="button" className="view-all-link" onClick={() => jump('security')}>
+            Alerts &amp; 2FA
+          </button>
+        </div>
       </div>
+
+      {showFeeds && (
+        <div className="owner-audit-feeds-grid">
+          <article className="owner-feed-card">
+            <div className="owner-feed-head">
+              <b><ShieldCheck size={15} /> Recent Admin Logins</b>
+              <button type="button" className="view-all-link" onClick={() => jump('security')}>
+                View all
+              </button>
+            </div>
+            {overview?.recentLogins?.length ? (
+              <div className="owner-feed-list tabular-nums">
+                {overview.recentLogins.slice(0, 4).map((ev) => (
+                  <div className="owner-feed-row" key={ev.id}>
+                    <div>
+                      <strong>{ev.adminName || ev.email}</strong>
+                      <small>
+                        {ev.roleName} · {new Date(ev.createdAt).toLocaleString()}
+                      </small>
+                    </div>
+                    <span
+                      className={
+                        'status ' +
+                        (ev.outcome === 'success'
+                          ? 'approved'
+                          : ev.outcome === '2fa_challenge' || ev.outcome === 'logout'
+                            ? 'pending'
+                            : 'rejected')
+                      }
+                    >
+                      {ev.outcome.replace(/_/g, ' ')}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="muted">No administrator login events recorded yet.</p>
+            )}
+          </article>
+
+          <article className="owner-feed-card">
+            <div className="owner-feed-head">
+              <b><KeyRound size={15} /> Team &amp; Role Updates</b>
+              <button type="button" className="view-all-link" onClick={() => jump('logs')}>
+                Audit logs
+              </button>
+            </div>
+            {overview?.recentPermissionChanges?.length ? (
+              <div className="owner-feed-list tabular-nums">
+                {overview.recentPermissionChanges.slice(0, 4).map((log) => (
+                  <div className="owner-feed-row" key={log.id}>
+                    <div>
+                      <strong>{log.summary || log.actionPerformed}</strong>
+                      <small>
+                        By {log.adminName} · {new Date(log.createdAt).toLocaleString()}
+                      </small>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="muted">No role or permission changes recorded yet.</p>
+            )}
+          </article>
+
+          <article className="owner-feed-card">
+            <div className="owner-feed-head">
+              <b><Activity size={15} /> Sensitive Actions</b>
+              <button type="button" className="view-all-link" onClick={() => jump('logs')}>
+                Full log
+              </button>
+            </div>
+            {overview?.recentSensitiveActivities?.length ? (
+              <div className="owner-feed-list tabular-nums">
+                {overview.recentSensitiveActivities.slice(0, 4).map((log) => (
+                  <div className="owner-feed-row" key={log.id}>
+                    <div>
+                      <strong>{log.summary || log.actionPerformed}</strong>
+                      <small>
+                        {log.adminName} · {new Date(log.createdAt).toLocaleString()}
+                      </small>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="muted">No sensitive financial or security operations recorded yet.</p>
+            )}
+          </article>
+        </div>
+      )}
     </section>
   );
 }

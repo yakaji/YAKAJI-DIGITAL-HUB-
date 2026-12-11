@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { fetchProtectedBlobUrl } from '../lib/appdeploy-client';
+import { PRODUCT_MEDIA_IMAGE_ONLY_ACCEPT } from '../utils/mediaUpload';
 import { VerifiedShopBadge } from './VerifiedShopBadge';
 import {
   VENDOR_FEATURE_MATRIX,
@@ -735,6 +736,7 @@ export function VendorVerificationWizard({
             <div className="verify-payment-methods" role="radiogroup" aria-label="Select verification payment method">
               <button
                 type="button"
+                disabled={!paystackConfigured}
                 className={'verify-pay-method' + (paymentMethod === 'Paystack' ? ' is-active' : '')}
                 onClick={() => setPaymentMethod('Paystack')}
               >
@@ -744,7 +746,7 @@ export function VendorVerificationWizard({
                   <small>
                     {paystackConfigured
                       ? 'Card, bank transfer or USSD · instant Paystack server verification'
-                      : 'Requires PAYSTACK_SECRET_KEY in environment'}
+                      : 'Awaiting PAYSTACK_SECRET_KEY in environment — choose Wallet or Bank transfer'}
                   </small>
                 </div>
               </button>
@@ -945,12 +947,18 @@ export function VendorVerificationWizard({
                     </span>
                     <input
                       type="file"
-                      accept="image/png,image/jpeg,image/webp,application/pdf"
+                      accept={`${PRODUCT_MEDIA_IMAGE_ONLY_ACCEPT},.pdf,application/pdf`}
                       disabled={!canEditKyc || Boolean(docUploadBusy)}
                       onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        e.target.value = '';
-                        if (file) void onUploadDocument('cac', file);
+                        const input = e.currentTarget;
+                        const file = input.files?.[0];
+                        if (file) {
+                          void onUploadDocument('cac', file).finally(() => {
+                            input.value = '';
+                          });
+                        } else {
+                          input.value = '';
+                        }
                       }}
                     />
                   </label>
@@ -1001,12 +1009,18 @@ export function VendorVerificationWizard({
                     </span>
                     <input
                       type="file"
-                      accept="image/png,image/jpeg,image/webp,application/pdf"
+                      accept={`${PRODUCT_MEDIA_IMAGE_ONLY_ACCEPT},.pdf,application/pdf`}
                       disabled={!canEditKyc || Boolean(docUploadBusy)}
                       onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        e.target.value = '';
-                        if (file) void onUploadDocument('national_id', file);
+                        const input = e.currentTarget;
+                        const file = input.files?.[0];
+                        if (file) {
+                          void onUploadDocument('national_id', file).finally(() => {
+                            input.value = '';
+                          });
+                        } else {
+                          input.value = '';
+                        }
                       }}
                     />
                   </label>

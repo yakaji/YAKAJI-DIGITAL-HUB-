@@ -14,6 +14,7 @@ import {
   UploadCloud,
 } from 'lucide-react';
 import { api } from '../lib/appdeploy-client';
+import { readFileToBase64 } from '../utils/fileBase64';
 import {
   DIGITAL_UPLOAD_ACCEPT,
   MAX_DIGITAL_ASSETS_PER_PRODUCT,
@@ -48,18 +49,6 @@ const FORMAT_OPTIONS: Array<{
   { id: 'digital_file', label: 'Digital File / Kit', hint: 'Attach templates, ZIP kits, docs' },
 ];
 
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const value = String(reader.result || '');
-      resolve(value.includes(',') ? value.split(',')[1] : value);
-    };
-    reader.onerror = () => reject(new Error(`Could not read ${file.name}.`));
-    reader.readAsDataURL(file);
-  });
-}
-
 function renderKindIcon(kind: DigitalAssetKind) {
   switch (kind) {
     case 'video':
@@ -93,15 +82,19 @@ export function DigitalAssetsEditor({
   const showAssetSection = digitalProductType !== 'physical' || digitalAssets.length > 0;
 
   async function handleFilesSelected(e: ChangeEvent<HTMLInputElement>) {
-    const files = Array.from(e.target.files || []);
-    e.target.value = '';
-    if (!files.length) return;
+    const input = e.currentTarget;
+    const files = Array.from(input.files || []);
+    if (!files.length) {
+      input.value = '';
+      return;
+    }
 
     setUploadError('');
     setUploadStatus('');
 
     const remainingSlots = MAX_DIGITAL_ASSETS_PER_PRODUCT - digitalAssets.length;
     if (remainingSlots <= 0) {
+      input.value = '';
       setUploadError(`You can attach up to ${MAX_DIGITAL_ASSETS_PER_PRODUCT} digital files per product.`);
       return;
     }
@@ -117,7 +110,7 @@ export function DigitalAssetsEditor({
           throw new Error(`${file.name}: ${check.reason || 'Unsupported file.'}`);
         }
         setUploadStatus(`Uploading ${i + 1} of ${batch.length}: ${file.name}...`);
-        const base64 = await fileToBase64(file);
+        const base64 = await readFileToBase64(file);
         const res = await api.post('/api/digital-assets/upload', {
           fileName: file.name,
           contentType: file.type || check.normalizedMime,
@@ -146,6 +139,7 @@ export function DigitalAssetsEditor({
       setUploadStatus('');
     } finally {
       setUploading(false);
+      input.value = '';
     }
   }
 

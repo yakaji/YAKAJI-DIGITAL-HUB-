@@ -46,8 +46,15 @@ const compiledRoutes = Object.keys(handler).map(compileRoutePattern);
 export function createApiExpressApp(): Express {
   const app = express();
 
-  app.use(express.json({ limit: '50mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+  app.use(
+    express.json({
+      limit: '60mb',
+      verify: (req, _res, buf) => {
+        (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
+      },
+    })
+  );
+  app.use(express.urlencoded({ extended: true, limit: '60mb' }));
 
   // Normalize Netlify Function prefix when invoked via /.netlify/functions/api/*
   app.use((req, _res, next) => {
@@ -79,7 +86,12 @@ export function createApiExpressApp(): Express {
       res.status(404).send('Media not found');
       return;
     }
-    res.setHeader('Content-Type', asset.contentType || 'application/octet-stream');
+    const contentType = asset.contentType || 'application/octet-stream';
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (contentType.toLowerCase().startsWith('image/svg')) {
+      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'");
+    }
     res.setHeader('Cache-Control', 'public, max-age=3600');
     res.send(asset.buffer);
   });

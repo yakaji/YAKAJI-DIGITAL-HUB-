@@ -344,7 +344,7 @@ test('Multi-Admin API: Owner protection, invitations, RBAC isolation, custom rol
     assert.ok(verify2faRes.data.token);
     assert.equal(verify2faRes.data.user.isAdmin, true);
 
-    // 8. Admin account removal revokes access permanently
+    // 8. Admin account removal revokes access permanently and removes them from active directory
     const removeRes = await apiCall(baseUrl, 'DELETE', `/api/admin/multi/admins/${orderAdminId}`, {
       token: ownerToken,
     });
@@ -353,6 +353,38 @@ test('Multi-Admin API: Owner protection, invitations, RBAC isolation, custom rol
       body: { email: orderAdminEmail, password: 'OrderDeskPass#2026' },
     });
     assert.equal(removedLogin.status, 403);
+
+    const afterRemoveList = await apiCall(baseUrl, 'GET', '/api/admin/multi/admins', { token: ownerToken });
+    assert.equal(afterRemoveList.status, 200);
+    assert.equal(
+      (afterRemoveList.data.administrators || []).some((a: any) => a.id === orderAdminId),
+      false
+    );
+    assert.equal(
+      (afterRemoveList.data.removedAdministrators || []).some((a: any) => a.id === orderAdminId),
+      true
+    );
+
+    // Re-appointing a previously removed email works cleanly and allows login
+    const reappointRes = await apiCall(baseUrl, 'POST', '/api/admin/multi/admins', {
+      token: ownerToken,
+      body: {
+        fullName: 'Aisha Reappointed',
+        email: orderAdminEmail,
+        phone: '+2348022223333',
+        username: `aisha_re_${Date.now()}`,
+        roleId: 'order_admin',
+        status: 'active',
+        sendInvitation: false,
+        password: 'NewOrderPass#2026',
+      },
+    });
+    assert.equal(reappointRes.status, 201);
+    const reappointedLogin = await apiCall(baseUrl, 'POST', '/api/auth/login', {
+      body: { email: orderAdminEmail, password: 'NewOrderPass#2026' },
+    });
+    assert.equal(reappointedLogin.status, 200);
+    assert.equal(reappointedLogin.data.user.isAdmin, true);
 
     // Sanity check collections exist
     const accountsList = await db.list(COLLECTION_ADMIN_ACCOUNTS, { limit: 20 });

@@ -164,13 +164,14 @@ export async function findAdminAccountByUserOrEmail(
   }
 
   const all = await listCollection<AdminAccountRecord>(COLLECTION_ADMIN_ACCOUNTS);
-  return (
-    all.find(
+  const matches = all
+    .filter(
       (a) =>
         (cleanUid && (a.userId === cleanUid || a.id === cleanUid)) ||
         (cleanEmail && a.email.trim().toLowerCase() === cleanEmail)
-    ) || null
-  );
+    )
+    .sort((a, b) => String(b.updatedAt || b.createdAt).localeCompare(String(a.updatedAt || a.createdAt)));
+  return matches.find((a) => a.status !== 'removed') || matches[0] || null;
 }
 
 export async function getAllAdminRoles(): Promise<AdminRoleRecord[]> {

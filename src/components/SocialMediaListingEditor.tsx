@@ -1,6 +1,8 @@
 import { useState, type ChangeEvent } from 'react';
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
   ExternalLink,
   ImagePlus,
   Link2,
@@ -10,6 +12,12 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api } from '../lib/appdeploy-client';
+import { peekFileHeaderBytes, readFileToBase64 } from '../utils/fileBase64';
+import {
+  MAX_PRODUCT_IMAGE_BYTES,
+  PRODUCT_MEDIA_IMAGE_ONLY_ACCEPT,
+  classifyProductMediaFile,
+} from '../utils/mediaUpload';
 import {
   MAX_SOCIAL_FEATURES,
   MAX_SOCIAL_SCREENSHOTS,
@@ -32,18 +40,6 @@ interface SocialMediaListingEditorProps {
   onChange: (next: SocialMediaListingDetails) => void;
 }
 
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result || '');
-      resolve(result.includes(',') ? result.split(',')[1] : result);
-    };
-    reader.onerror = () => reject(new Error(`Could not read ${file.name}.`));
-    reader.readAsDataURL(file);
-  });
-}
-
 export function SocialMediaListingEditor({
   value,
   disabled,
@@ -56,6 +52,7 @@ export function SocialMediaListingEditor({
   const [uploadStatus, setUploadStatus] = useState('');
   const [customFeature, setCustomFeature] = useState('');
   const [previewUrlMap, setPreviewUrlMap] = useState<Record<string, string>>({});
+  const [showOptionalDetails, setShowOptionalDetails] = useState(true);
 
   // Keep storage paths in `screenshotPaths` when editing an existing listing whose `screenshots` holds signed URLs
   const storedPaths =
@@ -112,15 +109,19 @@ export function SocialMediaListingEditor({
   }
 
   async function handleScreenshotUpload(e: ChangeEvent<HTMLInputElement>) {
-    const files = Array.from(e.target.files || []);
-    e.target.value = '';
-    if (!files.length) return;
+    const input = e.currentTarget;
+    const files = Array.from(input.files || []);
+    if (!files.length) {
+      input.value = '';
+      return;
+    }
 
     setUploadError('');
     setUploadStatus('');
 
     const remaining = MAX_SOCIAL_SCREENSHOTS - storedPaths.length;
     if (remaining <= 0) {
+      input.value = '';
       setUploadError(`You can attach up to ${MAX_SOCIAL_SCREENSHOTS} proof screenshots.`);
       return;
     }
@@ -134,17 +135,36 @@ export function SocialMediaListingEditor({
 
       for (let i = 0; i < batch.length; i++) {
         const file = batch[i];
-        if (!file.type.startsWith('image/')) {
-          throw new Error(`${file.name}: Only image screenshots (PNG, JPG, WebP) are allowed.`);
-        }
-        if (file.size > 8 * 1024 * 1024) {
-          throw new Error(`${file.name}: Screenshot must be 8MB or smaller.`);
-        }
-        setUploadStatus(`Uploading screenshot ${i + 1} of ${batch.length}...`);
-        const base64 = await fileToBase64(file);
-        const res = await api.post('/api/media', {
+        let classified = classifyProductMediaFile({
           fileName: file.name,
           contentType: file.type,
+        });
+        if (!classified) {
+          const firstBytes = await peekFileHeaderBytes(file);
+          classified = classifyProductMediaFile({
+            fileName: file.name,
+            contentType: file.type,
+            firstBytes,
+          });
+        }
+        if (file.size > MAX_PRODUCT_IMAGE_BYTES) {
+          throw new Error(`${file.name}: Screenshot must be 15MB or smaller.`);
+        }
+        setUploadStatus(`Uploading screenshot ${i + 1} of ${batch.length}...`);
+        const base64 = await readFileToBase64(file);
+        if (!classified) {
+          classified = classifyProductMediaFile({
+            fileName: file.name,
+            contentType: file.type,
+            base64,
+          });
+        }
+        if (!classified || classified.kind !== 'image') {
+          throw new Error(`${file.name}: Please choose an image or photo screenshot file.`);
+        }
+        const res = await api.post('/api/media', {
+          fileName: file.name,
+          contentType: classified.resolvedMime,
           base64,
         });
         const uploadedPath = String(res.data?.path || '').trim();
@@ -173,6 +193,7 @@ export function SocialMediaListingEditor({
       setUploadStatus('');
     } finally {
       setUploading(false);
+      input.value = '';
     }
   }
 
@@ -191,15 +212,26 @@ export function SocialMediaListingEditor({
     <section className="full-field social-editor-section" aria-label="Social Media Account Details">
       <div className="social-editor-head">
         <div>
-          <span className="digital-eyebrow">SOCIAL MEDIA MARKETPLACE LISTING</span>
-          <b>1. Select which popular social media platform you are selling</b>
+          <span className="digital-eyebrow">SOCIAL MEDIA MARKETPLACE LISTING · OPTIONAL DETAILS</span>
+          <b>1. Select which popular social media platform you are selling (optional)</b>
           <small>
-            Choose the exact network first. Fields below automatically adapt to your selected platform.
+            Choose the network if you want platform details shown on your listing, or skip the optional details below and publish right away.
           </small>
         </div>
-        <div className="social-selected-pill">
-          <SocialPlatformIcon platform={details.platform} size="sm" customName={details.customPlatformName} />
-          <span>{activeMeta.name}</span>
+        <div className="social-head-actions">
+          <div className="social-selected-pill">
+            <SocialPlatformIcon platform={details.platform} size="sm" customName={details.customPlatformName} />
+            <span>{activeMeta.name}</span>
+          </div>
+          <button
+            type="button"
+            className="category-specs-toggle"
+            aria-expanded={showOptionalDetails}
+            onClick={() => setShowOptionalDetails((prev) => !prev)}
+          >
+            {showOptionalDetails ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+            <span>{showOptionalDetails ? 'Hide optional details' : 'Show optional details'}</span>
+          </button>
         </div>
       </div>
 
@@ -225,73 +257,80 @@ export function SocialMediaListingEditor({
 
       {details.platform === 'other' && (
         <label className="social-field">
-          Social platform name *
+          Social platform name (optional)
           <input
             type="text"
-            required
             disabled={disabled}
             maxLength={48}
             value={details.customPlatformName || ''}
             onChange={(e) => patch({ customPlatformName: e.target.value })}
-            placeholder="e.g. Rumble, Kick, Substack, Reddit"
+            placeholder="Optional — e.g. Rumble, Kick, Substack, Reddit"
           />
         </label>
       )}
 
-      <div className="social-step-block">
-        <b>2. What {activeMeta.name} asset are you selling &amp; live link</b>
-        <div className="social-type-grid" role="radiogroup" aria-label="Social listing type">
-          {SOCIAL_LISTING_TYPES.map((item) => {
-            const active = details.listingType === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                role="radio"
-                aria-checked={active}
-                disabled={disabled}
-                className={`social-type-btn${active ? ' is-active' : ''}`}
-                onClick={() =>
-                  patch({
-                    listingType: item.id as SocialListingType,
-                    ...(item.id === 'monetized_channel' ? { monetized: true } : {}),
-                  })
-                }
-              >
-                <strong>{item.label}</strong>
-                <small>{item.description}</small>
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="social-fields-grid">
-          <label className="social-field social-field-wide">
-            <span>{activeMeta.name} profile, page, channel, or group link *</span>
-            <div className="social-link-input-wrap">
-              <Link2 size={15} aria-hidden="true" />
-              <input
-                type="url"
-                required
-                disabled={disabled}
-                maxLength={320}
-                value={details.accountLink}
-                onChange={(e) => patch({ accountLink: e.target.value })}
-                placeholder={activeMeta.linkPlaceholder}
-              />
-              {normalizedTestLink && (
-                <a
-                  href={normalizedTestLink}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="social-link-test"
-                >
-                  Open link <ExternalLink size={13} />
-                </a>
-              )}
+      {showOptionalDetails && (
+        <>
+          <div className="social-step-block">
+            <div className="social-step-head">
+              <b>2. What {activeMeta.name} asset are you selling &amp; live link (optional)</b>
+              <span className="optional-pill">Optional</span>
             </div>
-            <small>Buyers can inspect the public {activeMeta.name} link before purchasing.</small>
-          </label>
+            <small className="social-step-hint">
+              All fields in this second detail section are optional — fill only what applies or leave blank to publish faster.
+            </small>
+            <div className="social-type-grid" role="radiogroup" aria-label="Social listing type">
+              {SOCIAL_LISTING_TYPES.map((item) => {
+                const active = details.listingType === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    disabled={disabled}
+                    className={`social-type-btn${active ? ' is-active' : ''}`}
+                    onClick={() =>
+                      patch({
+                        listingType: item.id as SocialListingType,
+                        ...(item.id === 'monetized_channel' ? { monetized: true } : {}),
+                      })
+                    }
+                  >
+                    <strong>{item.label}</strong>
+                    <small>{item.description}</small>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="social-fields-grid">
+              <label className="social-field social-field-wide">
+                <span>{activeMeta.name} profile, page, channel, or group link (optional)</span>
+                <div className="social-link-input-wrap">
+                  <Link2 size={15} aria-hidden="true" />
+                  <input
+                    type="text"
+                    inputMode="url"
+                    disabled={disabled}
+                    maxLength={320}
+                    value={details.accountLink}
+                    onChange={(e) => patch({ accountLink: e.target.value })}
+                    placeholder={`Optional — e.g. ${activeMeta.linkPlaceholder}`}
+                  />
+                  {normalizedTestLink && (
+                    <a
+                      href={normalizedTestLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="social-link-test"
+                    >
+                      Open link <ExternalLink size={13} />
+                    </a>
+                  )}
+                </div>
+                <small>Optional: paste a public {activeMeta.name} URL so buyers can inspect it before purchasing, or leave blank.</small>
+              </label>
 
           <label className="social-field">
             <span>{activeMeta.name} handle / channel name</span>
@@ -385,9 +424,9 @@ export function SocialMediaListingEditor({
       <div className="social-step-block">
         <div className="digital-uploader-top">
           <div>
-            <b>3. Upload {activeMeta.name} proof &amp; analytics screenshots</b>
+            <b>3. Upload {activeMeta.name} proof &amp; analytics screenshots (optional)</b>
             <p>
-              Attach screenshots of follower count, 30-day reach/insights, audience countries, and monetization tab so buyers trust the metrics.
+              Optional: attach screenshots of follower count, 30-day reach/insights, audience countries, and monetization tab so buyers trust the metrics.
             </p>
           </div>
           <label className={`digital-upload-trigger${disabled || uploading ? ' is-disabled' : ''}`}>
@@ -396,7 +435,7 @@ export function SocialMediaListingEditor({
             <input
               type="file"
               multiple
-              accept="image/*"
+              accept={PRODUCT_MEDIA_IMAGE_ONLY_ACCEPT}
               disabled={disabled || uploading}
               onChange={handleScreenshotUpload}
             />
@@ -439,7 +478,10 @@ export function SocialMediaListingEditor({
       </div>
 
       <div className="social-step-block">
-        <b>4. Selling features &amp; safe transfer guarantees</b>
+        <div className="social-step-head">
+          <b>4. Selling features &amp; safe transfer guarantees (optional)</b>
+          <span className="optional-pill">Optional</span>
+        </div>
         <div className="social-bool-toggles">
           <label className="social-check-card">
             <input
@@ -545,6 +587,8 @@ export function SocialMediaListingEditor({
           </span>
         </div>
       </div>
+        </>
+      )}
     </section>
   );
 }

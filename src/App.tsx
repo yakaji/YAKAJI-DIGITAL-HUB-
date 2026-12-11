@@ -9,6 +9,8 @@ import { AdminManagementConsole } from './components/AdminManagementConsole';
 import { AdminNotificationsCenter } from './components/AdminNotificationsCenter';
 import { PropertiesPage } from './components/PropertiesPage';
 import { UserProfilePage } from './components/UserProfilePage';
+import { CustomerWalletWorkspace } from './components/CustomerWalletWorkspace';
+import { resolveWalletTabFromTarget, type WalletWorkspaceTab } from './utils/walletWorkspace';
 import {
   PRIMARY_OWNER_EMAIL,
   countEnabledPermissions,
@@ -17,6 +19,14 @@ import {
   type PermissionCategory,
   type ResolvedAdminContext,
 } from './utils/multiAdmin';
+import {
+  computeWorkspaceBadgeCount,
+  createAdminWorkspaceChecker,
+  getVisibleAdminWorkspaces,
+  resolveWorkspaceForAdminTarget,
+  type AdminAttentionCounts,
+  type AdminWorkspaceId,
+} from './utils/adminDashboardNav';
 import { parseAuthUrlCallback } from './utils/supabaseAuth';
 import {
   LISTING_TYPE_LABELS,
@@ -76,6 +86,8 @@ import { AdminCryptoPanel } from './components/AdminCryptoPanel';
 import { CryptoTxVerificationTracker } from './components/CryptoTxVerificationTracker';
 import { CryptoWalletQrPanel } from './components/CryptoWalletQrPanel';
 import { AdminSendGridPanel, type AdminEmailStatusData } from './components/AdminSendGridPanel';
+import { AdminPaystackPanel } from './components/AdminPaystackPanel';
+import { type PaystackStatusSummary } from './utils/paystack';
 import { DirectChatModal } from './components/DirectChatModal';
 import { DictateComposerButton, DictationStatusBar } from './components/DictateComposerButton';
 import { useSpeechDictation } from './hooks/useSpeechDictation';
@@ -91,7 +103,6 @@ import {
   DEFAULT_CRYPTO_TRANSFER_FEE_USDT,
   DEFAULT_USDT_NGN_RATE,
   calculateCryptoCheckoutBreakdown,
-  calculateCryptoWalletTopupBreakdown,
   convertNgnToUsdt,
   formatUsdt,
   getActiveCryptoWallets,
@@ -108,7 +119,7 @@ import {
   type MarketplaceAnnouncement,
 } from './utils/announcements';
 import {
-  ArrowLeft, ArrowRight, Award, BarChart3, Bell, BookOpen, Briefcase, Building2, Calendar, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp,
+  ArrowLeft, ArrowRight, Award, BarChart3, Bell, BookOpen, Briefcase, Building2, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp,
   Code2, Coins, Copy, Download, Droplets, ExternalLink, Eye, FileArchive, FileText, Film, Globe, GraduationCap, Headphones, Heart, History, Home, ImagePlus, Laptop, LayoutDashboard,
   Lock, LogIn, LogOut, MapPin, Megaphone, Menu, MessageCircle, MessageSquare, Package,
   PlayCircle, Plus, Search, Share2, ShieldCheck, Shirt, ShoppingBag, Star, Store, Tag,
@@ -127,13 +138,10 @@ import {
 import {
   CRYPTO_WITHDRAWAL_MAX_USDT,
   CUSTOMER_CRYPTO_WITHDRAWAL_FEE_USDT,
-  CUSTOMER_CRYPTO_WITHDRAWAL_MIN_USDT,
   CUSTOMER_NGN_WITHDRAWAL_FEE,
   CUSTOMER_NGN_WITHDRAWAL_MAX,
-  CUSTOMER_NGN_WITHDRAWAL_MIN,
   VENDOR_CRYPTO_WITHDRAWAL_FEE_USDT,
   VENDOR_NGN_WITHDRAWAL_FEE,
-  resolveCustomerWithdrawalQuote,
 } from './utils/withdrawalRules';
 import {
   formatDigitalFileSize,
@@ -157,6 +165,13 @@ import {
   validateSocialMediaListingForPublish,
   type SocialMediaListingDetails,
 } from './utils/socialMediaListing';
+import { peekFileHeaderBytes, readFileToBase64 } from './utils/fileBase64';
+import {
+  MAX_PRODUCT_IMAGE_BYTES,
+  MAX_PRODUCT_VIDEO_BYTES,
+  PRODUCT_MEDIA_ALL_ACCEPT,
+  classifyProductMediaFile,
+} from './utils/mediaUpload';
 
 type User = {
   userId: string;
@@ -284,12 +299,7 @@ const errorText = (e: unknown) => {
   return err?.response?.data?.error || err?.response?.data?.message || err?.message || 'Something went wrong. Please try again.';
 };
 async function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
-    reader.onerror = () => reject(new Error('Could not read selected file.'));
-    reader.readAsDataURL(file);
-  });
+  return readFileToBase64(file);
 }
 const DEFAULT_MARKET_SETTINGS: MarketSettings = {
   customerTransferFee: 100,
@@ -396,6 +406,7 @@ function App() {
   const [settings, setSettings] = useState<MarketSettings>(DEFAULT_MARKET_SETTINGS);
   const [wallet,setWallet]=useState<any>(null);
   const [walletSummary,setWalletSummary]=useState<any>(null);
+  const [walletTab, setWalletTab] = useState<WalletWorkspaceTab>('overview');
   const [walletTopupAmount,setWalletTopupAmount]=useState('');
   const [walletTopupMethod,setWalletTopupMethod]=useState('Bank transfer');
   const [walletTopupEmail,setWalletTopupEmail]=useState('');
@@ -466,6 +477,7 @@ function App() {
   const [adminProfile, setAdminProfile] = useState<ResolvedAdminContext | null>(null);
   const [inviteToken, setInviteToken] = useState('');
   const [multiAdminTab, setMultiAdminTab] = useState<MultiAdminTab>('all');
+  const [adminWorkspace, setAdminWorkspace] = useState<AdminWorkspaceId>('overview');
   const [ownerControlRefreshKey, setOwnerControlRefreshKey] = useState(0);
   const [properties, setProperties] = useState<PropertyRecord[]>([]);
   const [likedPropertyIds, setLikedPropertyIds] = useState<string[]>([]);
@@ -540,6 +552,7 @@ function App() {
   const [manualTransferOrder, setManualTransferOrder] = useState<{orderNumber:string;total:number;creditAmount?:number;fee?:number}|null>(null);
   const [paystackReady, setPaystackReady] = useState(false);
   const [paystackMode, setPaystackMode] = useState('');
+  const [paystackStatus, setPaystackStatus] = useState<PaystackStatusSummary | null>(null);
   const [customerOrders, setCustomerOrders] = useState<Order[]>([]);
   const [customerOrdersLoading, setCustomerOrdersLoading] = useState(false);
   const [digitalSuccessOrder, setDigitalSuccessOrder] = useState<{
@@ -608,6 +621,38 @@ function App() {
     const effective = adminProfile || user?.adminProfile || null;
     if (!effective) return false;
     return hasPermission(effective, category, action);
+  }
+  const adminWorkspacePerms = useMemo(
+    () => createAdminWorkspaceChecker(isPrimaryOwner, adminProfile || user?.adminProfile || null),
+    [isPrimaryOwner, adminProfile, user?.adminProfile]
+  );
+  const visibleAdminWorkspaces = useMemo(
+    () => getVisibleAdminWorkspaces(adminWorkspacePerms),
+    [adminWorkspacePerms]
+  );
+  const activeAdminWorkspace: AdminWorkspaceId = useMemo(() => {
+    if (visibleAdminWorkspaces.some((w) => w.id === adminWorkspace)) {
+      return adminWorkspace;
+    }
+    return visibleAdminWorkspaces[0]?.id || 'overview';
+  }, [visibleAdminWorkspaces, adminWorkspace]);
+
+  function switchAdminWorkspace(wsId: AdminWorkspaceId, scrollToId?: string) {
+    setAdminWorkspace(wsId);
+    if (scrollToId) {
+      window.setTimeout(() => {
+        document.getElementById(scrollToId)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 90);
+    } else {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }
+
+  function jumpToAdminSection(sectionOrHash: string) {
+    const clean = String(sectionOrHash || '').replace(/^#/, '');
+    const targetWs = resolveWorkspaceForAdminTarget(clean, adminWorkspacePerms);
+    setAdminWorkspace(targetWs);
+    if (clean) scrollToElementSoon(clean);
   }
   async function refreshMyAdminProfile(): Promise<ResolvedAdminContext | null> {
     try {
@@ -904,7 +949,7 @@ function App() {
       return;
     }
     if (target.destination === 'wallet') {
-      await openWallet();
+      await openWallet(target.section || undefined);
       if (target.section) scrollToElementSoon(target.section);
       return;
     }
@@ -930,7 +975,7 @@ function App() {
         navigateHome();
         return;
       }
-      await openAdmin();
+      await openAdmin(target.section || undefined);
       if (target.orderId) {
         let matched = orders.find((o) => o.id === target.orderId) || null;
         if (!matched) {
@@ -948,7 +993,10 @@ function App() {
           setDetailOrderId(matched.id);
         }
       }
-      if (target.section) scrollToElementSoon(target.section);
+      if (target.section) {
+        setAdminWorkspace(resolveWorkspaceForAdminTarget(target.section, adminWorkspacePerms));
+        scrollToElementSoon(target.section);
+      }
       return;
     }
     if (target.destination === 'shop') {
@@ -1289,7 +1337,7 @@ function App() {
     const canAnnouncements = canMarketing || checkPerm('notifications', 'view');
     const canAffiliates = checkPerm('affiliates', 'view');
 
-    const [v, o, p, a, s, w, u, t, c, af, announcements, mailStatus, secStatus, bkpRes, verRes, cryptoRes] = await Promise.all([
+    const [v, o, p, a, s, w, u, t, c, af, announcements, mailStatus, secStatus, bkpRes, verRes, cryptoRes, payStatusRes] = await Promise.all([
       canVendors ? api.get('/api/admin/vendors') : Promise.resolve({ data: { vendors: [] } }),
       canOrders ? api.get('/api/admin/orders') : Promise.resolve({ data: { orders: [] } }),
       canProducts ? api.get('/api/admin/products') : Promise.resolve({ data: { products: [] } }),
@@ -1306,6 +1354,7 @@ function App() {
       owner ? api.get('/api/admin/backups').catch(() => ({ data: null })) : Promise.resolve({ data: null }),
       canVendors ? api.get('/api/admin/verifications').catch(() => ({ data: { verifications: [] } })) : Promise.resolve({ data: { verifications: [] } }),
       canSettings ? api.get('/api/admin/crypto-settings').catch(() => ({ data: null })) : Promise.resolve({ data: null }),
+      canSettings ? api.get('/api/payments/status').catch(() => ({ data: null })) : Promise.resolve({ data: null }),
     ]);
 
     setAdminCoupons(c.data?.coupons || []);
@@ -1325,6 +1374,13 @@ function App() {
     setAdminVerifications(verRes?.data?.verifications || []);
     if (cryptoRes?.data?.crypto) {
       setCryptoSettings(normalizeCryptoSettings(cryptoRes.data.crypto));
+    }
+    if (payStatusRes?.data) {
+      const nextStatus = payStatusRes.data as PaystackStatusSummary;
+      const ready = Boolean(nextStatus.paystackConfigured && nextStatus.paystackValid);
+      setPaystackStatus(nextStatus);
+      setPaystackReady(ready);
+      setPaystackMode(String(nextStatus.mode || ''));
     }
     if (owner) {
       setOwnerControlRefreshKey(k => k + 1);
@@ -1479,12 +1535,27 @@ function App() {
     if (params.get('wallet') === 'paystack') {
       if (!user) return;
       const reference = params.get('reference') || params.get('trxref');
-      window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+      window.history.replaceState({}, '', '/wallet');
+      setPage('wallet');
       if (!reference) { setError('Paystack returned without a wallet reference. Please contact support.'); return; }
       api.post('/api/wallet/topups/paystack/verify', { reference }).then(async r => {
-        const w = await api.get('/api/wallet');
+        const [w, wd] = await Promise.all([api.get('/api/wallet'), api.get('/api/customer/withdrawals')]);
         setWalletSummary(w.data);
+        setCustomerWithdrawals(wd.data?.withdrawals || []);
         flash(r.data.message || 'Wallet funded successfully.');
+      }).catch(e => setError(errorText(e)));
+      return;
+    }
+    if (params.get('affiliate') === 'paystack') {
+      if (!user) return;
+      const reference = params.get('reference') || params.get('trxref');
+      window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+      setPage('affiliate');
+      if (!reference) { setError('Paystack returned without an affiliate payment reference. Please check Affiliate Studio.'); return; }
+      api.post('/api/affiliate/paystack/verify', { reference }).then(async r => {
+        setAffiliateApplication(r.data?.affiliate || null);
+        await openAffiliate();
+        flash('Affiliate registration payment verified. Your application is awaiting Yakaji Digital Hub approval.');
       }).catch(e => setError(errorText(e)));
       return;
     }
@@ -1518,11 +1589,16 @@ function App() {
 
   useEffect(() => {
     api.get('/api/payments/status').then(r => {
-      const ready = Boolean(r.data.paystackConfigured && r.data.paystackValid);
+      const nextStatus = r.data as PaystackStatusSummary;
+      const ready = Boolean(nextStatus.paystackConfigured && nextStatus.paystackValid);
+      setPaystackStatus(nextStatus);
       setPaystackReady(ready);
-      setPaystackMode(String(r.data.mode || ''));
+      setPaystackMode(String(nextStatus.mode || ''));
       if (ready) { setCustomer(current => ({ ...current, paymentMethod: 'Paystack' })); setWalletTopupMethod('Paystack'); }
-    }).catch(() => setPaystackReady(false));
+    }).catch(() => {
+      setPaystackReady(false);
+      setPaystackMode('');
+    });
   }, []);
 
   useEffect(() => {
@@ -1785,6 +1861,17 @@ function App() {
   }, [page, isAdmin]);
 
   useEffect(() => {
+    if (page === 'wallet' && user) {
+      void Promise.all([api.get('/api/wallet'), api.get('/api/customer/withdrawals')])
+        .then(([walletResult, withdrawalResult]) => {
+          setWalletSummary(walletResult.data);
+          setCustomerWithdrawals(withdrawalResult.data.withdrawals || []);
+        })
+        .catch((e) => setError(errorText(e)));
+    }
+  }, [page, user?.userId]);
+
+  useEffect(() => {
     const el = supportAdminMessagesRef.current;
     if (!el || adminSupportCollapsed) return;
     el.scrollTop = el.scrollHeight;
@@ -1804,6 +1891,12 @@ function App() {
         return;
       }
       if (path === '/admin') {
+        const sectionParam =
+          new URLSearchParams(window.location.search).get('section') ||
+          window.location.hash.replace(/^#/, '');
+        if (sectionParam) {
+          setAdminWorkspace(resolveWorkspaceForAdminTarget(sectionParam));
+        }
         setPage('admin');
         return;
       }
@@ -1846,6 +1939,15 @@ function App() {
         void loadProfileProperties();
         return;
       }
+      if (path === '/wallet') {
+        const walletParam =
+          new URLSearchParams(window.location.search).get('tab') ||
+          new URLSearchParams(window.location.search).get('section') ||
+          window.location.hash.replace(/^#/, '');
+        setWalletTab(resolveWalletTabFromTarget(walletParam));
+        setPage('wallet');
+        return;
+      }
       if (path === '/contact' || path === '/support') {
         setPage('support');
         return;
@@ -1864,7 +1966,7 @@ function App() {
       }
       if (path === '/') {
         setCategory('All');
-        setPage(current => (['catalog', 'category', 'properties', 'profile', 'shops', 'shop', 'admin', 'admin-history', 'admin-invite', 'login', 'signup', 'reset-password'].includes(current) ? 'home' : current));
+        setPage(current => (['catalog', 'category', 'properties', 'profile', 'wallet', 'shops', 'shop', 'admin', 'admin-history', 'admin-invite', 'login', 'signup', 'reset-password'].includes(current) ? 'home' : current));
       }
     };
     applyPath();
@@ -2508,7 +2610,7 @@ function App() {
       });
 
       setCart([]); setCheckoutOpen(false); setCouponCode(''); setAppliedCoupon(null); setCryptoTxHash('');
-      setCustomer({ name: '', phone: '', email: '', address: '', paymentMethod: 'Paystack' });
+      setCustomer({ name: '', phone: '', email: '', address: '', paymentMethod: paystackReady ? 'Paystack' : 'Bank transfer' });
       if (customer.paymentMethod === 'Paystack' && r.data.authorizationUrl) {
         window.location.href = r.data.authorizationUrl;
         return;
@@ -2550,7 +2652,10 @@ function App() {
     } catch (e) { setError(errorText(e)); }
     finally { setBusy(false); }
   }
-  async function openWallet() {
+  async function openWallet(targetTab?: unknown) {
+    const resolvedTab = typeof targetTab === 'string' ? resolveWalletTabFromTarget(targetTab) : 'overview';
+    setWalletTab(resolvedTab);
+    if (window.location.pathname !== '/wallet') pushCleanPath('/wallet');
     if (!user) { setPage('wallet'); await signIn(); return; }
     setError('');
     try {
@@ -2821,10 +2926,14 @@ function App() {
     }
   }
   async function uploadPropertyImageFile(file: File): Promise<string> {
+    let classified = await classifySelectedFile(file);
     const base64 = await fileToBase64(file);
+    if (!classified) {
+      classified = classifyProductMediaFile({ fileName: file.name, contentType: file.type, base64 });
+    }
     const res = await propertyApi.uploadImage({
       fileName: file.name,
-      contentType: file.type || 'image/jpeg',
+      contentType: classified?.resolvedMime || file.type || 'image/jpeg',
       base64,
     });
     return String(res.data?.url || '');
@@ -2847,8 +2956,19 @@ function App() {
     e.preventDefault(); setBusy(true); setError('');
     try {
       if (avatarFile) {
+        let classified = await classifySelectedFile(avatarFile);
         const base64 = await fileToBase64(avatarFile);
-        await api.post('/api/profile/avatar', { fileName: avatarFile.name, contentType: avatarFile.type, base64 });
+        if (!classified) {
+          classified = classifyProductMediaFile({ fileName: avatarFile.name, contentType: avatarFile.type, base64 });
+        }
+        if (!classified || classified.kind !== 'image') {
+          throw new Error('Choose a valid profile picture.');
+        }
+        await api.post('/api/profile/avatar', {
+          fileName: avatarFile.name,
+          contentType: classified.resolvedMime,
+          base64,
+        });
       }
       const r = await api.put('/api/profile', profile);
       setProfile(r.data.profile || null);
@@ -3123,6 +3243,20 @@ function App() {
       if (r.data) setEmailStatus(r.data);
     } catch (e) { setError(errorText(e)); }
   }
+  async function refreshPaystackStatus() {
+    try {
+      const r = await api.get('/api/payments/status');
+      const nextStatus = r.data as PaystackStatusSummary;
+      const ready = Boolean(nextStatus.paystackConfigured && nextStatus.paystackValid);
+      setPaystackStatus(nextStatus);
+      setPaystackReady(ready);
+      setPaystackMode(String(nextStatus.mode || ''));
+      setVendorVerifyPaystackReady(ready);
+      flash(nextStatus.message || (ready ? 'Paystack connection verified.' : 'Paystack Secret Key is not connected.'));
+    } catch (e) {
+      setError(errorText(e));
+    }
+  }
   async function saveEmailActivitySettings(nextSettings: EmailActivitySettings) {
     setError('');
     try {
@@ -3268,22 +3402,29 @@ function App() {
     }
   }
   async function uploadVendorShopMedia(kind: 'icon' | 'cover', file: File) {
-    if (!file.type.startsWith('image/')) {
-      setError('Choose a valid image file (PNG, JPG or WebP).');
-      return;
+    let classified = classifyProductMediaFile({ fileName: file.name, contentType: file.type });
+    if (!classified) {
+      const firstBytes = await peekFileHeaderBytes(file);
+      classified = classifyProductMediaFile({ fileName: file.name, contentType: file.type, firstBytes });
     }
-    if (file.size > 8 * 1024 * 1024) {
-      setError('Shop images must be 8MB or smaller.');
+    if (file.size > MAX_PRODUCT_IMAGE_BYTES) {
+      setError('Shop images must be 15MB or smaller.');
       return;
     }
     setShopMediaBusy(kind);
     setError('');
     try {
       const base64 = await fileToBase64(file);
+      if (!classified) {
+        classified = classifyProductMediaFile({ fileName: file.name, contentType: file.type, base64 });
+      }
+      if (!classified || classified.kind !== 'image') {
+        throw new Error('Choose a valid photo or image file.');
+      }
       const r = await api.post('/api/vendor/shop-media', {
         kind,
         fileName: file.name,
-        contentType: file.type,
+        contentType: classified.resolvedMime,
         base64,
       });
       const updated = (r.data?.vendor || null) as Vendor | null;
@@ -3380,23 +3521,37 @@ function App() {
     }
   }
   async function uploadVendorVerificationDocument(kind: 'cac' | 'national_id', file: File) {
-    const allowedMime = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'application/pdf'];
-    if (!allowedMime.includes(file.type.toLowerCase())) {
-      setError('Upload a valid PNG, JPG, WebP image or PDF document.');
-      return;
+    const isPdf = file.type.toLowerCase() === 'application/pdf' || /\.pdf$/i.test(file.name || '');
+    let resolvedMime = isPdf ? 'application/pdf' : '';
+    if (!resolvedMime) {
+      let classified = classifyProductMediaFile({ fileName: file.name, contentType: file.type });
+      if (!classified) {
+        const firstBytes = await peekFileHeaderBytes(file);
+        classified = classifyProductMediaFile({ fileName: file.name, contentType: file.type, firstBytes });
+      }
+      if (classified?.kind === 'image') {
+        resolvedMime = classified.resolvedMime;
+      }
     }
-    if (file.size > 8 * 1024 * 1024) {
-      setError('Verification documents must be 8MB or smaller.');
+    if (file.size > MAX_PRODUCT_IMAGE_BYTES) {
+      setError('Verification documents must be 15MB or smaller.');
       return;
     }
     setVendorVerificationDocBusy(kind);
     setError('');
     try {
       const base64 = await fileToBase64(file);
+      if (!resolvedMime) {
+        const classified = classifyProductMediaFile({ fileName: file.name, contentType: file.type, base64 });
+        if (classified?.kind === 'image') resolvedMime = classified.resolvedMime;
+      }
+      if (!resolvedMime) {
+        throw new Error('Upload a valid image or PDF document.');
+      }
       const r = await api.post('/api/vendor/verification/document', {
         kind,
         fileName: file.name,
-        contentType: file.type,
+        contentType: resolvedMime,
         base64,
       });
       if (r.data?.verification) setVendorVerification(r.data.verification);
@@ -3464,17 +3619,43 @@ function App() {
         : undefined,
     });
     setSelectedFiles([]); setEditing(true);
-    document.getElementById('product-editor')?.scrollIntoView({ behavior: 'smooth' });
+    if (page === 'admin') setAdminWorkspace('catalog');
+    window.setTimeout(() => {
+      document.getElementById('product-editor')?.scrollIntoView({ behavior: 'smooth' });
+    }, 60);
+  }
+  async function classifySelectedFile(file: File) {
+    let classified = classifyProductMediaFile({ fileName: file.name, contentType: file.type });
+    if (!classified) {
+      const firstBytes = await peekFileHeaderBytes(file);
+      classified = classifyProductMediaFile({ fileName: file.name, contentType: file.type, firstBytes });
+    }
+    return classified;
   }
   async function uploadMedia(): Promise<Media[]> {
     const uploaded: Media[] = [];
     for (const file of selectedFiles) {
-      const max = file.type.startsWith('video/') ? 30 * 1024 * 1024 : 8 * 1024 * 1024;
-      if (file.size > max) throw new Error(file.type.startsWith('video/') ? 'Each video must be 30MB or smaller.' : 'Each image must be 8MB or smaller.');
-      if (!file.type.startsWith('image/') && !file.type.startsWith('video/')) throw new Error('Only image and video files are supported.');
+      let classified = await classifySelectedFile(file);
+      const preKind = classified?.kind;
+      const max = preKind === 'video' ? MAX_PRODUCT_VIDEO_BYTES : MAX_PRODUCT_IMAGE_BYTES;
+      if (file.size > max) {
+        throw new Error(preKind === 'video' ? 'Each video must be 35MB or smaller.' : 'Each photo must be 15MB or smaller.');
+      }
       const data = await fileToBase64(file);
-      const r = await api.post('/api/media', { fileName: file.name, contentType: file.type, base64: data });
-      uploaded.push({ path: r.data.path, url: r.data.url, type: file.type.startsWith('video/') ? 'video' : 'image' });
+      if (!classified) {
+        classified = classifyProductMediaFile({ fileName: file.name, contentType: file.type, base64: data });
+      }
+      if (!classified) {
+        throw new Error(`${file.name || 'Selected file'}: Please choose a valid photo or video file.`);
+      }
+      if (classified.kind === 'video' && file.size > MAX_PRODUCT_VIDEO_BYTES) {
+        throw new Error('Each video must be 35MB or smaller.');
+      }
+      if (classified.kind === 'image' && file.size > MAX_PRODUCT_IMAGE_BYTES) {
+        throw new Error('Each photo must be 15MB or smaller.');
+      }
+      const r = await api.post('/api/media', { fileName: file.name, contentType: classified.resolvedMime, base64: data });
+      uploaded.push({ path: r.data.path, url: r.data.url, type: classified.kind });
     }
     return uploaded;
   }
@@ -3483,8 +3664,11 @@ function App() {
     try {
       if (!isAdmin) {
         const ent = getVendorEntitlements(vendor);
-        if (!ent.allowProductVideos && selectedFiles.some((f) => f.type.startsWith('video/'))) {
-          throw new Error(`Product promo videos are not included in ${ent.planName}. Upgrade to Plus, Premium, or Pro Max.`);
+        if (!ent.allowProductVideos && selectedFiles.length) {
+          const classifications = await Promise.all(selectedFiles.map((f) => classifySelectedFile(f)));
+          if (classifications.some((c) => c?.kind === 'video')) {
+            throw new Error(`Product promo videos are not included in ${ent.planName}. Upgrade to Plus, Premium, or Pro Max.`);
+          }
         }
       }
       const socialValidation = validateSocialMediaListingForPublish(draft.category, draft.socialMediaDetails);
@@ -3641,8 +3825,12 @@ function App() {
       if (currentVendor?.status === 'approved') await loadVendorWorkspace();
     } catch (e) { setError(errorText(e)); }
   }
-  async function openAdmin() {
+  async function openAdmin(targetSection?: string) {
     if (!isAdmin) { await signIn(); return; }
+    const sectionParam = targetSection || new URLSearchParams(window.location.search).get('section') || '';
+    if (sectionParam) {
+      setAdminWorkspace(resolveWorkspaceForAdminTarget(sectionParam, adminWorkspacePerms));
+    }
     setPage('admin');
     setError('');
     if (window.location.pathname !== '/admin') pushCleanPath('/admin');
@@ -3662,6 +3850,7 @@ function App() {
         setSupportConversations(inbox.data?.conversations || []);
       }
       await loadAdmin(profile);
+      if (sectionParam) scrollToElementSoon(sectionParam);
     } catch (e) { setError(errorText(e)); }
   }
   async function openAdminOrderHistory() {
@@ -4237,7 +4426,7 @@ function App() {
           <button className="nav-portal-link" onClick={openAffiliate}><TrendingUp size={14}/> Affiliate</button>
           <button className="nav-portal-link" onClick={() => setPage('support')}><Headphones size={14}/> Support</button>
           {isAdmin && (
-            <button className="nav-portal-link" onClick={openAdmin}>
+            <button className="nav-portal-link" onClick={() => void openAdmin()}>
               <ShieldCheck size={14}/> {isPrimaryOwner ? 'Owner Console' : (adminProfile?.roleName || 'Admin Console')}
             </button>
           )}
@@ -4897,6 +5086,7 @@ function App() {
         affiliateCryptoTxHash={affiliateCryptoTxHash}
         setAffiliateCryptoTxHash={setAffiliateCryptoTxHash}
         submitAffiliateCryptoTx={submitAffiliateCryptoTx}
+        paystackReady={paystackReady}
       />
     )}
     {page === 'support' && <main className="workspace">
@@ -5112,7 +5302,7 @@ function App() {
         requestedTab={vendorRequestedTab}
         onClearRequestedTab={() => setVendorRequestedTab('')}
         verification={vendorVerification}
-        paystackConfigured={vendorVerifyPaystackReady}
+        paystackConfigured={paystackStatus ? paystackReady : vendorVerifyPaystackReady}
         verificationBusy={vendorVerificationBusy}
         verificationDocBusy={vendorVerificationDocBusy}
         onStartVerificationPayment={startVendorVerificationPayment}
@@ -5135,482 +5325,233 @@ function App() {
       />
     )}
 
-        {page === 'wallet' && (() => {
-          const selectedTopupWallet = activeCryptoWallets.find(w => w.id === walletTopupCryptoWalletId) || activeCryptoWallets[0] || null;
-          const topupBreakdown = calculateCryptoWalletTopupBreakdown({
-            ngnAmount: Number(walletTopupAmount) || 0,
-            usdtNgnRate: activeUsdtRate,
-            feeUsdt: CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT,
-          });
-          const custWithdrawMethod = customerWithdrawalForm.withdrawMethod === 'crypto' ? 'crypto' : 'bank';
-          const custQuote = resolveCustomerWithdrawalQuote({
-            method: custWithdrawMethod,
-            amountNgn: customerWithdrawalForm.amount,
-            amountUsdt: customerWithdrawalForm.amountUsdt,
-            usdtNgnRate: activeUsdtRate,
-          });
-          const custCryptoNetworks = enabledWithdrawalUsdtNetworks;
-          const selectedCustNet =
-            custCryptoNetworks.find(
-              (n) =>
-                n.symbol.toUpperCase() === String(customerWithdrawalForm.cryptoSymbol || 'USDT').toUpperCase() &&
-                n.network.toLowerCase() === String(customerWithdrawalForm.cryptoNetwork || '').toLowerCase()
-            ) || custCryptoNetworks[0] || null;
-          return (
-            <main className="workspace">
-              <button className="back-link" onClick={navigateHome}><ArrowLeft size={16}/> Back to marketplace</button>
-              <div className="workspace-heading">
-                <div>
-                  <span className="eyebrow">YOUR MONEY</span>
-                  <h1>My wallet</h1>
-                  <p>Fund your wallet with Naira or USDT Crypto, pay for marketplace products, or withdraw to your bank or crypto wallet.</p>
-                </div>
-                <span className="role-pill">Wallet account</span>
-              </div>
-              {!user ? (
-                <div className="panel centered"><h2>Sign in to access your wallet</h2><button className="primary-btn" onClick={signIn}>Sign in</button></div>
-              ) : (
-                <>
-                  <div className="stats-row tabular-nums">
-                    <div><small>Available wallet balance</small><b>{money(walletSummary?.balance || 0)}</b><small className="muted">≈ {usdtText(walletSummary?.balance || 0)}</small></div>
-                    <div><small>Wallet funding fee</small><b>{money(walletSummary?.topupFee ?? 100)} Bank · {CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT} USDT Crypto</b></div>
-                    <div><small>Customer withdrawal limits &amp; fees</small><b>{money(CUSTOMER_NGN_WITHDRAWAL_FEE)} Bank (max {money(CUSTOMER_NGN_WITHDRAWAL_MAX)}) · {CUSTOMER_CRYPTO_WITHDRAWAL_FEE_USDT} USDT Crypto (max {CRYPTO_WITHDRAWAL_MAX_USDT} USDT)</b></div>
-                  </div>
-                  <section className="panel">
-                    <div className="panel-title">
-                      <div><h2>Wallet actions</h2><p>Fund your wallet, request a Naira or Crypto withdrawal, or refresh your live balance.</p></div>
-                      <button className="secondary-btn" onClick={refreshWallet}>Refresh wallet</button>
-                    </div>
-                    <div className="hero-buttons">
-                      <a className="primary-btn" href="#wallet-fund">Add money</a>
-                      <a className="secondary-btn" href="#wallet-withdraw">Withdraw money</a>
-                    </div>
-                  </section>
+        {page === 'wallet' && (
+          <CustomerWalletWorkspace
+            user={user}
+            activeTab={walletTab}
+            onTabChange={setWalletTab}
+            walletSummary={walletSummary}
+            customerWithdrawals={customerWithdrawals}
+            activeUsdtRate={activeUsdtRate}
+            paystackReady={paystackReady}
+            activeCryptoWallets={activeCryptoWallets}
+            enabledWithdrawalUsdtNetworks={enabledWithdrawalUsdtNetworks}
+            walletTopupAmount={walletTopupAmount}
+            setWalletTopupAmount={setWalletTopupAmount}
+            walletTopupMethod={walletTopupMethod}
+            setWalletTopupMethod={setWalletTopupMethod}
+            walletTopupEmail={walletTopupEmail}
+            setWalletTopupEmail={setWalletTopupEmail}
+            walletTopupCryptoWalletId={walletTopupCryptoWalletId}
+            setWalletTopupCryptoWalletId={setWalletTopupCryptoWalletId}
+            walletTopupCryptoTxHash={walletTopupCryptoTxHash}
+            setWalletTopupCryptoTxHash={setWalletTopupCryptoTxHash}
+            walletCryptoTxDrafts={walletCryptoTxDrafts}
+            setWalletCryptoTxDrafts={setWalletCryptoTxDrafts}
+            walletCryptoTxBusyId={walletCryptoTxBusyId}
+            walletTopupBusy={walletTopupBusy}
+            customerWithdrawalForm={customerWithdrawalForm}
+            setCustomerWithdrawalForm={setCustomerWithdrawalForm}
+            customerWithdrawalBusy={customerWithdrawalBusy}
+            onBackHome={navigateHome}
+            onSignIn={() => void signIn()}
+            onRefreshWallet={() => void refreshWallet()}
+            onStartWalletTopup={startWalletTopup}
+            onSubmitWalletTopupCryptoTx={(topupId, overrideHash) => void submitWalletTopupCryptoTx(topupId, overrideHash)}
+            onRequestCustomerWithdrawal={requestCustomerWithdrawal}
+            money={money}
+            usdtText={usdtText}
+            flash={flash}
+          />
+        )}
 
-                  <section className="panel" id="wallet-fund">
-                    <h2>Add money to wallet</h2>
-                    <p className="muted">
-                      Choose Paystack, manual bank transfer (₦100 fee), or Cryptocurrency ({CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT}.00 USDT fee).
-                      Manual transfers and crypto deposits credit after Yakaji Digital Hub confirmation.
-                    </p>
-                    <form className="product-form" onSubmit={startWalletTopup}>
-                      <label>
-                        Amount to credit (₦)
-                        <input type="number" min="100" max="5000000" step="1" required value={walletTopupAmount} onChange={e=>setWalletTopupAmount(e.target.value)} placeholder="e.g. 5000"/>
-                      </label>
-                      <label>
-                        Payment method
-                        <select value={walletTopupMethod} onChange={e=>setWalletTopupMethod(e.target.value)}>
-                          <option value="Paystack" disabled={!paystackReady}>Paystack {paystackReady ? '(Card / Bank / USSD)' : '(not connected — add Paystack Secret Key)'}</option>
-                          <option value="Bank transfer">Manual bank transfer (₦100 fee)</option>
-                          {activeCryptoWallets.length > 0 ? (
-                            <option value="Crypto">Cryptocurrency ({[...new Set(activeCryptoWallets.map((w) => w.symbol))].join(' / ')}) · +{CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT}.00 USDT fee</option>
-                          ) : (
-                            <option value="Crypto" disabled>Cryptocurrency — currently unavailable</option>
-                          )}
-                        </select>
-                      </label>
-                      {walletTopupMethod === 'Paystack' && (
-                        <label>
-                          Email address for Paystack
-                          <input type="email" required value={walletTopupEmail || user?.email || ''} onChange={e=>setWalletTopupEmail(e.target.value)} placeholder="name@example.com"/>
-                        </label>
-                      )}
-                      {walletTopupMethod === 'Crypto' && activeCryptoWallets.length > 0 && (
-                        <div className="full-field checkout-crypto-box">
-                          <div className="checkout-crypto-rate-summary tabular-nums">
-                            <div>
-                              <span>Exchange rate: 1 USDT = ₦{topupBreakdown.usdtNgnRate.toLocaleString('en-NG')}</span>
-                              <span>Wallet credit: {formatUsdt(topupBreakdown.depositUsdt)} + Crypto fee: {formatUsdt(topupBreakdown.feeUsdt)}</span>
-                            </div>
-                            <div className="checkout-crypto-due-row">
-                              <strong>Exact total to send: {formatUsdt(topupBreakdown.totalUsdt)}</strong>
-                            </div>
-                          </div>
-                          <div className="checkout-crypto-head"><b><Coins size={15}/> Choose receiving network</b></div>
-                          <div className="checkout-crypto-grid">
-                            {activeCryptoWallets.map((w) => (
-                              <button
-                                type="button"
-                                key={w.id}
-                                className={'checkout-crypto-option' + (selectedTopupWallet?.id === w.id ? ' selected' : '')}
-                                onClick={() => setWalletTopupCryptoWalletId(w.id)}
-                              >
-                                <b>{w.symbol}</b>
-                                <span>{w.network}</span>
-                              </button>
-                            ))}
-                          </div>
-                          {selectedTopupWallet && (
-                            <CryptoWalletQrPanel
-                              address={selectedTopupWallet.address}
-                              coin={selectedTopupWallet.coin}
-                              symbol={selectedTopupWallet.symbol}
-                              network={selectedTopupWallet.network}
-                              amountUsdt={topupBreakdown.totalUsdt > 0 ? topupBreakdown.totalUsdt : undefined}
-                              instructions={selectedTopupWallet.instructions}
-                              defaultMode="qr"
-                              compact
-                              onCopied={flash}
-                            />
-                          )}
-                          <label className="checkout-crypto-hash-field">
-                            Transaction hash / TXID (optional — you can paste after sending)
-                            <input
-                              maxLength={140}
-                              value={walletTopupCryptoTxHash}
-                              onChange={e => setWalletTopupCryptoTxHash(e.target.value)}
-                              placeholder="Paste TXID if you have already transferred"
-                            />
-                          </label>
-                        </div>
-                      )}
-                      <div className="full-field checkout-note tabular-nums">
-                        {walletTopupMethod === 'Crypto' ? (
-                          <>
-                            Wallet credit: <b>{money(Number(walletTopupAmount)||0)}</b> ({formatUsdt(topupBreakdown.depositUsdt)}) · Fixed crypto fee: <b>{formatUsdt(CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT)}</b> · Total to send: <strong>{formatUsdt(topupBreakdown.totalUsdt)}</strong>
-                          </>
-                        ) : (
-                          <>
-                            Wallet credit: {money(Number(walletTopupAmount)||0)} · Fixed fee: {money(walletSummary?.topupFee ?? 100)} · Total payment: {money((Number(walletTopupAmount)||0)+(walletSummary?.topupFee ?? 100))}
-                          </>
-                        )}
-                      </div>
-                      <button type="submit" className="primary-btn" disabled={walletTopupBusy || !walletTopupAmount || (walletTopupMethod==='Paystack' && !paystackReady)}>
-                        {walletTopupBusy
-                          ? 'Preparing wallet funding...'
-                          : walletTopupMethod === 'Paystack'
-                            ? 'Continue to Paystack funding'
-                            : walletTopupMethod === 'Crypto'
-                              ? 'Continue to crypto wallet funding'
-                              : 'Continue to manual bank funding'}
-                      </button>
-                    </form>
-                  </section>
+    {page === 'admin' && (() => {
+      const attentionCounts: AdminAttentionCounts = {
+        pendingOrders: orders.filter((o) => o.status === 'New').length,
+        pendingPayments: orders.filter((o) => o.paymentStatus !== 'completed' && !['Cancelled', 'Refunded'].includes(o.status)).length,
+        pendingProducts: products.filter((p) => p.status === 'pending').length,
+        pendingVendors: vendors.filter((v) => v.status === 'pending').length,
+        pendingVerifications: adminVerifications.filter((v: any) => v.status === 'pending').length,
+        pendingWithdrawals: withdrawals.filter((w: any) => w.status === 'pending').length,
+        pendingTopups: walletTopups.filter((t: any) => t.status === 'pending').length,
+        pendingAffiliates: (affiliateData.affiliates || []).filter((a: any) => a.status === 'pending').length,
+        waitingSupport: supportConversations.filter((c: any) => c.status === 'waiting').length,
+      };
+      const workspaceIcon = (id: AdminWorkspaceId) => {
+        switch (id) {
+          case 'overview': return <LayoutDashboard size={17} />;
+          case 'orders': return <Package size={17} />;
+          case 'catalog': return <ShoppingBag size={17} />;
+          case 'finance': return <Wallet size={17} />;
+          case 'growth': return <Headphones size={17} />;
+          case 'customers': return <UserRound size={17} />;
+          case 'team': return <ShieldCheck size={17} />;
+          case 'alerts': return <Bell size={17} />;
+        }
+      };
+      const urgentCards: Array<{
+        show: boolean;
+        title: string;
+        count: number;
+        hint: string;
+        targetId: string;
+        icon: any;
+      }> = [
+        {
+          show: canAdmin('orders', 'view'),
+          title: 'New Orders',
+          count: attentionCounts.pendingOrders,
+          hint: 'Review & confirm new orders',
+          targetId: 'admin-orders',
+          icon: <Package size={17} />,
+        },
+        {
+          show: canAdmin('financial', 'view'),
+          title: 'Pending Payments',
+          count: attentionCounts.pendingPayments,
+          hint: 'Verify bank & crypto receipts',
+          targetId: 'admin-payments',
+          icon: <Wallet size={17} />,
+        },
+        {
+          show: canAdmin('vendors', 'view'),
+          title: 'Vendors & KYC',
+          count: attentionCounts.pendingVendors + attentionCounts.pendingVerifications,
+          hint: 'Approve shops & verification requests',
+          targetId: attentionCounts.pendingVerifications > 0 ? 'admin-verifications' : 'admin-vendors',
+          icon: <Store size={17} />,
+        },
+        {
+          show: canAdmin('products', 'view'),
+          title: 'Pending Products',
+          count: attentionCounts.pendingProducts,
+          hint: 'Approve or publish vendor items',
+          targetId: 'admin-products',
+          icon: <ShoppingBag size={17} />,
+        },
+        {
+          show: canAdmin('withdrawals', 'view') || canAdmin('financial', 'view'),
+          title: 'Withdrawals',
+          count: attentionCounts.pendingWithdrawals,
+          hint: 'Approve bank & USDT payouts',
+          targetId: 'admin-withdrawals',
+          icon: <ArrowRight size={17} />,
+        },
+        {
+          show: canAdmin('deposits', 'view') || canAdmin('financial', 'view'),
+          title: 'Wallet Top-ups',
+          count: attentionCounts.pendingTopups,
+          hint: 'Confirm customer wallet funding',
+          targetId: 'admin-topups',
+          icon: <Coins size={17} />,
+        },
+        {
+          show: canAdmin('support', 'view'),
+          title: 'Waiting Support',
+          count: attentionCounts.waitingSupport,
+          hint: 'Reply to waiting customer chats',
+          targetId: 'admin-support',
+          icon: <MessageSquare size={17} />,
+        },
+        {
+          show: canAdmin('affiliates', 'view'),
+          title: 'Affiliate Requests',
+          count: attentionCounts.pendingAffiliates,
+          hint: 'Approve pending affiliate marketers',
+          targetId: 'admin-affiliate-marketing',
+          icon: <TrendingUp size={17} />,
+        },
+      ].filter((item) => item.show);
 
-                  <section className="panel">
-                    <div className="panel-title">
-                      <div><h2>My wallet top-up requests</h2><p>Pending transfers and crypto deposits credit automatically after verification.</p></div>
-                      <button className="secondary-btn" onClick={refreshWallet}>Refresh status</button>
-                    </div>
-                    {walletSummary?.topups?.length ? walletSummary.topups.map((t:any)=>(
-                      <div className="manage-row-stack" key={t.id}>
-                        <div className="manage-row tabular-nums">
-                          <div className="manage-main">
-                            <b>{money(t.amount)} wallet credit{t.paymentMethod === 'Crypto' && t.totalUsdt ? ` · ${formatUsdt(Number(t.totalUsdt))}` : ''}</b>
-                            <small>
-                              {t.paymentMethod}
-                              {t.paymentMethod === 'Crypto'
-                                ? ` · ${t.cryptoSymbol || 'USDT'} (${t.cryptoNetwork || ''}) · Fee ${formatUsdt(Number(t.feeUsdt ?? CUSTOMER_WALLET_FUNDING_CRYPTO_FEE_USDT))} · Deposit ${formatUsdt(Number(t.depositUsdt || 0))}`
-                                : ` · Fee ${money(t.fee)} · Total paid ${money(t.total)}`}
-                              {' · '}{new Date(t.createdAt).toLocaleString()}
-                            </small>
-                            <small>
-                              Reference: {t.id}
-                              {t.paystackReference ? ' · Paystack: ' + t.paystackReference : ''}
-                              {t.cryptoTxHash ? ' · TX hash: ' + t.cryptoTxHash : ''}
-                            </small>
-                          </div>
-                          <span className={'status '+(t.status==='completed'?'approved':t.status==='rejected'?'rejected':'pending')}>{t.status}</span>
-                        </div>
-                        {t.paymentMethod === 'Crypto' && t.status === 'pending' && (
-                          <div className="wallet-crypto-tx-inline">
-                            <input
-                              type="text"
-                              maxLength={140}
-                              aria-label={`Transaction hash for top-up ${t.id}`}
-                              value={walletCryptoTxDrafts[t.id] ?? ''}
-                              onChange={e => setWalletCryptoTxDrafts(prev => ({ ...prev, [t.id]: e.target.value }))}
-                              placeholder={t.cryptoTxHash ? `Update TX hash (current: ${t.cryptoTxHash})` : 'Paste your blockchain TX hash / TXID'}
-                            />
-                            <button
-                              type="button"
-                              className="secondary-btn"
-                              disabled={walletCryptoTxBusyId === t.id}
-                              onClick={() => void submitWalletTopupCryptoTx(t.id)}
-                            >
-                              {walletCryptoTxBusyId === t.id ? 'Saving...' : t.cryptoTxHash ? 'Update TX hash' : 'Submit TX hash'}
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    )) : <p className="muted">No wallet top-up requests yet.</p>}
-                  </section>
+      const currentWorkspaceMeta =
+        visibleAdminWorkspaces.find((w) => w.id === activeAdminWorkspace) || visibleAdminWorkspaces[0];
 
-                  <section className="panel" id="wallet-withdraw">
-                    <h2>Withdraw money from wallet</h2>
-                    <p className="muted">
-                      Choose Naira bank transfer (₦{CUSTOMER_NGN_WITHDRAWAL_FEE} fee, max {money(CUSTOMER_NGN_WITHDRAWAL_MAX)} per request) or USDT cryptocurrency ({CUSTOMER_CRYPTO_WITHDRAWAL_FEE_USDT} USDT fee, max {CRYPTO_WITHDRAWAL_MAX_USDT} USDT per request). Reserved funds return to your wallet if rejected.
-                    </p>
-                    <div className="withdraw-method-tabs" role="tablist" aria-label="Customer withdrawal method">
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={custWithdrawMethod === 'bank'}
-                        className={'withdraw-method-tab' + (custWithdrawMethod === 'bank' ? ' is-active' : '')}
-                        onClick={() => setCustomerWithdrawalForm({ ...customerWithdrawalForm, withdrawMethod: 'bank' })}
-                      >
-                        <b>Naira Bank Transfer</b>
-                        <small>Fee {money(CUSTOMER_NGN_WITHDRAWAL_FEE)} · Max {money(CUSTOMER_NGN_WITHDRAWAL_MAX)}</small>
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={custWithdrawMethod === 'crypto'}
-                        className={'withdraw-method-tab' + (custWithdrawMethod === 'crypto' ? ' is-active' : '')}
-                        onClick={() =>
-                          setCustomerWithdrawalForm({
-                            ...customerWithdrawalForm,
-                            withdrawMethod: 'crypto',
-                            ...(selectedCustNet
-                              ? {
-                                  cryptoCoin: selectedCustNet.coin,
-                                  cryptoSymbol: selectedCustNet.symbol,
-                                  cryptoNetwork: selectedCustNet.network,
-                                }
-                              : {}),
-                          })
-                        }
-                      >
-                        <b>USDT Cryptocurrency</b>
-                        <small>
-                          {custCryptoNetworks.length > 0
-                            ? `Fee ${CUSTOMER_CRYPTO_WITHDRAWAL_FEE_USDT} USDT · Max ${CRYPTO_WITHDRAWAL_MAX_USDT} USDT`
-                            : 'Currently paused'}
-                        </small>
-                      </button>
-                    </div>
-
-                    <form className="product-form" onSubmit={requestCustomerWithdrawal}>
-                      {custWithdrawMethod === 'bank' ? (
-                        <>
-                          <label>
-                            Amount to receive (₦)
-                            <input
-                              type="number"
-                              min={CUSTOMER_NGN_WITHDRAWAL_MIN}
-                              max={CUSTOMER_NGN_WITHDRAWAL_MAX}
-                              step="1"
-                              required
-                              value={customerWithdrawalForm.amount}
-                              onChange={e => setCustomerWithdrawalForm({ ...customerWithdrawalForm, amount: e.target.value })}
-                              placeholder={`${CUSTOMER_NGN_WITHDRAWAL_MIN} – ${CUSTOMER_NGN_WITHDRAWAL_MAX}`}
-                            />
-                            <small>Min {money(CUSTOMER_NGN_WITHDRAWAL_MIN)} · Max {money(CUSTOMER_NGN_WITHDRAWAL_MAX)} per request</small>
-                          </label>
-                          <label>
-                            Bank name
-                            <input required value={customerWithdrawalForm.bankName} onChange={e => setCustomerWithdrawalForm({ ...customerWithdrawalForm, bankName: e.target.value })} placeholder="e.g. Moniepoint"/>
-                          </label>
-                          <label>
-                            10-digit account number
-                            <input required inputMode="numeric" pattern="[0-9]{10}" maxLength={10} value={customerWithdrawalForm.accountNumber} onChange={e => setCustomerWithdrawalForm({ ...customerWithdrawalForm, accountNumber: e.target.value.replace(/\D/g, '').slice(0, 10) })} placeholder="0123456789"/>
-                          </label>
-                          <label>
-                            Account name
-                            <input required value={customerWithdrawalForm.accountName} onChange={e => setCustomerWithdrawalForm({ ...customerWithdrawalForm, accountName: e.target.value })} placeholder="Account holder name"/>
-                          </label>
-                          <div className="full-field checkout-note tabular-nums">
-                            {custQuote.ok ? (
-                              <>
-                                Amount to receive: <b>{money(custQuote.quote.amountNgn)}</b> · Customer Naira fee: <b>{money(CUSTOMER_NGN_WITHDRAWAL_FEE)}</b> · Total wallet debit: <strong>{money(custQuote.quote.totalDebitedNgn)}</strong>
-                              </>
-                            ) : (
-                              <>Enter between {money(CUSTOMER_NGN_WITHDRAWAL_MIN)} and {money(CUSTOMER_NGN_WITHDRAWAL_MAX)}. Customer Naira withdrawal fee: <b>{money(CUSTOMER_NGN_WITHDRAWAL_FEE)}</b>.</>
-                            )}
-                          </div>
-                        </>
-                      ) : custCryptoNetworks.length === 0 ? (
-                        <div className="full-field checkout-note" role="status">
-                          <b>USDT crypto withdrawals are currently paused on Yakaji Digital Hub.</b> Please switch to{' '}
-                          <b>Naira Bank Transfer</b> above to withdraw from your wallet.
-                        </div>
-                      ) : (
-                        <>
-                          <label>
-                            Amount to receive (USDT)
-                            <input
-                              type="number"
-                              min={CUSTOMER_CRYPTO_WITHDRAWAL_MIN_USDT}
-                              max={CRYPTO_WITHDRAWAL_MAX_USDT}
-                              step="0.01"
-                              required
-                              value={customerWithdrawalForm.amountUsdt}
-                              onChange={e => setCustomerWithdrawalForm({ ...customerWithdrawalForm, amountUsdt: e.target.value })}
-                              placeholder={`${CUSTOMER_CRYPTO_WITHDRAWAL_MIN_USDT}.00 – ${CRYPTO_WITHDRAWAL_MAX_USDT}.00`}
-                            />
-                            <small>Min {CUSTOMER_CRYPTO_WITHDRAWAL_MIN_USDT} USDT · Max {CRYPTO_WITHDRAWAL_MAX_USDT} USDT per request</small>
-                          </label>
-                          <label>
-                            Receiving USDT network
-                            <select
-                              required
-                              value={selectedCustNet ? `${selectedCustNet.symbol}::${selectedCustNet.network}` : ''}
-                              onChange={e => {
-                                const [sym, net] = e.target.value.split('::');
-                                const preset = custCryptoNetworks.find(p => p.symbol === sym && p.network === net);
-                                setCustomerWithdrawalForm({
-                                  ...customerWithdrawalForm,
-                                  cryptoCoin: preset?.coin || 'Tether USD',
-                                  cryptoSymbol: sym || 'USDT',
-                                  cryptoNetwork: net || (selectedCustNet?.network ?? ''),
-                                });
-                              }}
-                            >
-                              {custCryptoNetworks.map(opt => (
-                                <option key={opt.id || `${opt.symbol}-${opt.network}`} value={`${opt.symbol}::${opt.network}`}>
-                                  {opt.symbol} · {opt.network}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
-                          <label className="full-field">
-                            Destination wallet address ({selectedCustNet?.symbol || 'USDT'} · {selectedCustNet?.network || 'USDT'})
-                            <input
-                              required
-                              minLength={16}
-                              maxLength={160}
-                              value={customerWithdrawalForm.cryptoAddress}
-                              onChange={e => setCustomerWithdrawalForm({ ...customerWithdrawalForm, cryptoAddress: e.target.value.trim() })}
-                              placeholder="Paste your receiving USDT wallet address carefully"
-                            />
-                          </label>
-                          <label className="full-field">
-                            Tag / Memo (optional)
-                            <input
-                              maxLength={64}
-                              value={customerWithdrawalForm.cryptoMemo}
-                              onChange={e => setCustomerWithdrawalForm({ ...customerWithdrawalForm, cryptoMemo: e.target.value })}
-                              placeholder="Optional network tag"
-                            />
-                          </label>
-                          <div className="full-field crypto-withdraw-summary tabular-nums">
-                            {custQuote.ok ? (
-                              <>
-                                <div><span>Amount you receive</span><b>{formatUsdt(custQuote.quote.amountUsdt)} (≈ {money(custQuote.quote.amountNgn)})</b></div>
-                                <div><span>Customer crypto withdrawal fee</span><b>+{formatUsdt(custQuote.quote.feeUsdt)} (≈ {money(custQuote.quote.feeNgn)})</b></div>
-                                <div className="crypto-withdraw-net"><span>Total wallet debit</span><strong>{formatUsdt(custQuote.quote.totalDebitedUsdt)} ({money(custQuote.quote.totalDebitedNgn)})</strong></div>
-                                <small>Rate: 1 USDT = ₦{activeUsdtRate.toLocaleString('en-NG')} · Max {CRYPTO_WITHDRAWAL_MAX_USDT} USDT per request.</small>
-                              </>
-                            ) : (
-                              <small>Enter between {CUSTOMER_CRYPTO_WITHDRAWAL_MIN_USDT} and {CRYPTO_WITHDRAWAL_MAX_USDT} USDT. Customer crypto withdrawal fee is {CUSTOMER_CRYPTO_WITHDRAWAL_FEE_USDT} USDT.</small>
-                            )}
-                          </div>
-                        </>
-                      )}
-                      <button
-                        type="submit"
-                        className="primary-btn"
-                        disabled={
-                          customerWithdrawalBusy ||
-                          (custWithdrawMethod === 'bank'
-                            ? !customerWithdrawalForm.amount
-                            : custCryptoNetworks.length === 0 || !customerWithdrawalForm.amountUsdt)
-                        }
-                      >
-                        {customerWithdrawalBusy ? 'Submitting withdrawal request...' : custWithdrawMethod === 'crypto' ? 'Submit crypto withdrawal' : 'Submit bank withdrawal'}
-                      </button>
-                    </form>
-
-                    <h3>My withdrawal requests</h3>
-                    {customerWithdrawals.length ? customerWithdrawals.map((w:any) => {
-                      const isCryptoW = String(w.withdrawMethod || 'bank') === 'crypto';
-                      return (
-                        <div className="manage-row tabular-nums" key={w.id}>
-                          <div className="manage-main">
-                            {isCryptoW ? (
-                              <>
-                                <b>{formatUsdt(Number(w.amountUsdt || 0))} requested · Fee {formatUsdt(Number(w.feeUsdt || CUSTOMER_CRYPTO_WITHDRAWAL_FEE_USDT))}</b>
-                                <small>CRYPTO ({w.cryptoSymbol || 'USDT'} · {w.cryptoNetwork}) · {w.cryptoAddress} · Debited {money(w.totalDebited || w.amount)}</small>
-                              </>
-                            ) : (
-                              <>
-                                <b>{money(w.amount)} requested · Fee {money(w.fee)}</b>
-                                <small>{w.bankName} · {w.accountNumber} · {w.accountName}</small>
-                              </>
-                            )}
-                            <small>{new Date(w.createdAt).toLocaleString()}</small>
-                          </div>
-                          <span className={'status '+(w.status==='paid'?'approved':w.status==='rejected'?'rejected':'pending')}>{w.status}</span>
-                        </div>
-                      );
-                    }) : <p className="muted">No withdrawal requests yet.</p>}
-                  </section>
-
-                  <section className="panel">
-                    <h2>Wallet transaction history</h2>
-                    {walletSummary?.transactions?.length ? walletSummary.transactions.map((t:any)=><div className="manage-row tabular-nums" key={t.id}><div className="manage-main"><b>{t.description}</b><small>{new Date(t.createdAt).toLocaleString()} · {t.type} · Ref: {t.reference}</small></div><b>{t.amount>0?'+':''}{money(t.amount)}</b></div>) : <p className="muted">No wallet transactions yet.</p>}
-                  </section>
-                </>
-              )}
-            </main>
-          );
-        })()}
-
-    {page === 'admin' && <main className="workspace">
+      return <main className="workspace admin-workspace-shell">
       <button className="back-link" onClick={navigateHome}><ArrowLeft size={16}/> Back to marketplace</button>
       {!isAdmin ? <div className="panel centered"><Package size={40}/><h2>Page unavailable</h2><p>This marketplace page is not available for your current account.</p><button className="primary-btn" onClick={navigateHome}>Return to marketplace</button></div> : <>
       <div className="admin-heading">
         <div className="workspace-heading">
           <div>
             <span className="eyebrow">
-              {isPrimaryOwner ? 'YAKAJI DIGITAL HUB · OWNER CONTROL CENTRE' : 'YAKAJI DIGITAL HUB · ADMIN WORKSPACE'}
+              {isPrimaryOwner ? 'YAKAJI DIGITAL HUB · OWNER CONSOLE' : 'YAKAJI DIGITAL HUB · ADMIN CONSOLE'}
             </span>
-            <h1>{isPrimaryOwner ? 'Marketplace overview' : `${adminProfile?.roleName || 'Administrator'} Workspace`}</h1>
+            <h1>{currentWorkspaceMeta?.label || 'Admin Dashboard'}</h1>
             <p>
-              {isPrimaryOwner
-                ? 'Monitor performance, manage daily operations, and govern appointed marketplace administrators.'
-                : 'Your workspace automatically displays the marketplace modules and actions granted to your role.'}
+              {currentWorkspaceMeta?.description ||
+                (isPrimaryOwner
+                  ? 'Manage daily operations, finances, and appointed administrators in one organized workspace.'
+                  : 'Your workspace shows the tools granted to your role.')}
             </p>
           </div>
-          <span className="role-pill">
-            <ShieldCheck size={16}/> {isPrimaryOwner ? 'Primary Owner (Super Admin)' : (adminProfile?.roleName || 'Administrator')}
+          <span className="admin-role-tag">
+            <ShieldCheck size={15}/> {isPrimaryOwner ? 'Primary Owner' : (adminProfile?.roleName || 'Administrator')}
           </span>
         </div>
         <div className="admin-heading-actions">
+          {isPrimaryOwner && activeAdminWorkspace !== 'team' && (
+            <button
+              type="button"
+              className="secondary-btn"
+              onClick={() => switchAdminWorkspace('team')}
+            >
+              <Users size={16}/> Owner &amp; Admins
+            </button>
+          )}
           {canAdmin('orders', 'view') && (
             <button type="button" className="secondary-btn" onClick={() => void openAdminOrderHistory()}>
               <History size={16}/> Order History ({allFulfilledOrders.length})
             </button>
           )}
           <button type="button" className="secondary-btn admin-refresh" onClick={() => void loadAdmin()}>
-            <TrendingUp size={16}/> Refresh live data
+            <TrendingUp size={16}/> Refresh data
           </button>
         </div>
       </div>
 
-      <nav className="admin-nav" aria-label="Admin dashboard navigation">
-        {isPrimaryOwner && <a href="#admin-owner-control"><ShieldCheck size={15}/> Owner Control</a>}
-        {isPrimaryOwner && <a href="#admin-management"><Users size={15}/> Administrators</a>}
-        {(canAdmin('dashboard', 'view') || canAdmin('analytics', 'view')) && (
-          <a href="#admin-overview"><LayoutDashboard size={15}/> Overview</a>
-        )}
-        <a href="#admin-my-notifications"><Bell size={15}/> My Alerts &amp; Security</a>
-        {(canAdmin('marketing', 'view') || canAdmin('notifications', 'view')) && (
-          <a href="#admin-announcements"><Megaphone size={15}/> Announcements</a>
-        )}
-        {canAdmin('support', 'view') && <a href="#admin-support"><MessageSquare size={15}/> Live support</a>}
-        {canAdmin('orders', 'view') && (
-          <a href="#admin-orders"><Package size={15}/> Active orders ({activeAdminOrders.length})</a>
-        )}
-        {canAdmin('financial', 'view') && <a href="#admin-payments"><Wallet size={15}/> Payments</a>}
-        {canAdmin('commissions', 'view') && (
-          <a href="#admin-commission-profit"><Calendar size={15}/> Profit calendar</a>
-        )}
-        {canAdmin('analytics', 'view') && <a href="#admin-analytics"><BarChart3 size={15}/> Analytics</a>}
-        {canAdmin('affiliates', 'view') && <a href="#admin-affiliate-marketing"><TrendingUp size={15}/> Affiliates</a>}
-        {canAdmin('products', 'view') && <a href="#admin-products"><ShoppingBag size={15}/> Products</a>}
-        {canAdmin('vendors', 'view') && <a href="#admin-vendors"><Store size={15}/> Vendors</a>}
-        {canAdmin('marketing', 'view') && <a href="#admin-coupons"><Tag size={15}/> Coupons</a>}
-        {(canAdmin('withdrawals', 'view') || canAdmin('financial', 'view')) && (
-          <a href="#admin-withdrawals"><Wallet size={15}/> Withdrawals</a>
-        )}
-        {canAdmin('customers', 'view') && <a href="#admin-users"><UserRound size={15}/> Customers</a>}
-        {canAdmin('settings', 'view') && <a href="#admin-crypto"><Coins size={15}/> Crypto &amp; Settings</a>}
-        {canAdmin('orders', 'view') && <a href="#admin-order-history"><History size={15}/> Fulfilled history</a>}
-      </nav>
+      <div className="admin-saas-layout">
+        <aside className="admin-sidebar" aria-label="Admin workspaces">
+          <div className="admin-sidebar-section-label">WORKSPACES</div>
+          <nav className="admin-sidebar-nav">
+            {visibleAdminWorkspaces.map((wsItem) => {
+              const badge = computeWorkspaceBadgeCount(wsItem.id, attentionCounts);
+              const active = activeAdminWorkspace === wsItem.id;
+              return (
+                <button
+                  key={wsItem.id}
+                  type="button"
+                  aria-current={active ? 'page' : undefined}
+                  className={'admin-sidebar-btn' + (active ? ' active' : '')}
+                  onClick={() => switchAdminWorkspace(wsItem.id)}
+                >
+                  <span className="admin-sidebar-btn-left">
+                    {workspaceIcon(wsItem.id)}
+                    <span>{wsItem.label}</span>
+                  </span>
+                  {badge > 0 && <b className="admin-sidebar-count tabular-nums">{badge}</b>}
+                </button>
+              );
+            })}
+          </nav>
 
-      {(canAdmin('dashboard', 'view') || canAdmin('analytics', 'view')) && (
+          <div className="admin-sidebar-footer">
+            {canAdmin('orders', 'view') && (
+              <button
+                type="button"
+                className="admin-sidebar-util-btn"
+                onClick={() => void openAdminOrderHistory()}
+              >
+                <History size={15} /> Fulfilled Orders ({allFulfilledOrders.length})
+              </button>
+            )}
+            <button type="button" className="admin-sidebar-util-btn" onClick={navigateHome}>
+              <Store size={15} /> Open Storefront
+            </button>
+          </div>
+        </aside>
+
+        <div className="admin-workspace-main">
+
+      {activeAdminWorkspace === 'overview' && (canAdmin('dashboard', 'view') || canAdmin('analytics', 'view')) && (
         <section className="admin-kpis tabular-nums" id="admin-overview">
           {(canAdmin('financial', 'view') || canAdmin('analytics', 'view')) && (
             <article className="admin-kpi kpi-green"><span><Wallet size={18}/></span><small>Paid revenue · all time</small><b>{money(adminAnalytics?.paidRevenue || 0)}</b><em>Verified completed payments</em></article>
@@ -5630,22 +5571,63 @@ function App() {
           {adminProfile && (
             <article className="admin-kpi">
               <span><ShieldCheck size={18}/></span>
-              <small>Assigned admin scope</small>
-              <b>{isPrimaryOwner ? 'Super Owner' : `${countEnabledPermissions(adminProfile.permissions)} perms`}</b>
+              <small>Your access level</small>
+              <b>{isPrimaryOwner ? 'Primary Owner' : `${countEnabledPermissions(adminProfile.permissions)} perms`}</b>
               <em>{adminProfile.roleName}</em>
             </article>
           )}
         </section>
       )}
 
-      {isPrimaryOwner && (
+      {activeAdminWorkspace === 'overview' && urgentCards.length > 0 && (
+        <section className="panel admin-attention-panel" aria-label="Tasks needing attention">
+          <div className="panel-title">
+            <div>
+              <span className="eyebrow">QUICK WORKFLOW</span>
+              <h2>Jump to Any Task</h2>
+              <p className="muted">Click any item below to open that section directly.</p>
+            </div>
+            {isPrimaryOwner && (
+              <button
+                type="button"
+                className="primary-btn"
+                onClick={() => {
+                  setMultiAdminTab('all');
+                  switchAdminWorkspace('team', 'admin-management');
+                }}
+              >
+                <Users size={15}/> Manage Admin Team
+              </button>
+            )}
+          </div>
+          <div className="admin-attention-grid tabular-nums">
+            {urgentCards.map((item) => (
+              <button
+                key={item.targetId}
+                type="button"
+                className={'admin-attention-card' + (item.count > 0 ? ' has-pending' : '')}
+                onClick={() => jumpToAdminSection(item.targetId)}
+              >
+                <div className="admin-attention-top">
+                  <span className="admin-attention-icon">{item.icon}</span>
+                  <strong className="admin-attention-count">{item.count}</strong>
+                </div>
+                <b>{item.title}</b>
+                <small>{item.hint}</small>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {activeAdminWorkspace === 'team' && isPrimaryOwner && (
         <AdminOwnerControlCenter
           refreshKey={ownerControlRefreshKey}
           onJumpToManagement={(tab) => setMultiAdminTab(tab)}
         />
       )}
 
-      {isPrimaryOwner && (
+      {activeAdminWorkspace === 'team' && isPrimaryOwner && (
         <AdminManagementConsole
           activeTab={multiAdminTab}
           onTabChange={setMultiAdminTab}
@@ -5655,7 +5637,7 @@ function App() {
         />
       )}
 
-      {adminProfile && (
+      {activeAdminWorkspace === 'alerts' && adminProfile && (
         <AdminNotificationsCenter
           adminProfile={adminProfile}
           onProfileRefresh={async () => {
@@ -5666,35 +5648,7 @@ function App() {
         />
       )}
 
-      {canAdmin('dashboard', 'view') && (
-        <section className="admin-quick-controls" aria-label="Quick admin controls">
-          <div className="admin-quick-heading">
-            <div>
-              <span className="eyebrow">QUICK ACTIONS</span>
-              <h2>{isPrimaryOwner ? 'Owner Control Shortcuts' : 'Permitted Action Shortcuts'}</h2>
-              <p>Jump straight to any marketplace workspace module enabled for your role.</p>
-            </div>
-          </div>
-          <div className="admin-quick-grid">
-            {isPrimaryOwner && <a href="#admin-management"><Users/><b>Administrator Management</b><small>Add admins, customize permissions &amp; inspect audit logs</small></a>}
-            {(canAdmin('marketing', 'view') || canAdmin('notifications', 'view')) && <a href="#admin-announcements"><Bell/><b>Marketplace announcements</b><small>Send saved updates &amp; notifications to customers or vendors</small></a>}
-            {canAdmin('support', 'view') && <a href="#admin-support"><Headphones/><b>Live support desk</b><small>Collapsible fixed-height customer chat inbox</small></a>}
-            {canAdmin('orders', 'view') && <a href="#admin-orders"><Package/><b>Active order queue</b><small>Update stages, shipping &amp; payment checks cleanly</small></a>}
-            {canAdmin('orders', 'view') && <button type="button" className="admin-quick-action-btn" onClick={() => void openAdminOrderHistory()}><History/><b>Dedicated Order History Page</b><small>Browse &amp; filter all {allFulfilledOrders.length} completed/closed orders</small></button>}
-            {canAdmin('commissions', 'view') && <a href="#admin-commission-profit"><Calendar/><b>Profit calendar</b><small>Filter daily, monthly &amp; date-range commission profit</small></a>}
-            {canAdmin('financial', 'view') && <a href="#admin-payments"><Wallet/><b>Payment verification</b><small>Verify Paystack or confirm incoming bank/crypto payments</small></a>}
-            {canAdmin('settings', 'view') && <a href="#admin-crypto"><Coins/><b>Crypto checkout setup</b><small>Configure USDT, USDC, BTC, ETH &amp; wallet networks</small></a>}
-            {canAdmin('vendors', 'view') && <a href="#admin-vendors"><Store/><b>Manage vendors</b><small>Approve, reject or suspend sellers</small></a>}
-            {canAdmin('products', 'view') && <a href="#admin-products"><ShoppingBag/><b>Manage products</b><small>Add, edit, approve or remove listings</small></a>}
-            {canAdmin('affiliates', 'view') && <a href="#admin-affiliate-marketing"><TrendingUp/><b>Affiliate marketing</b><small>Review applicants, commissions and withdrawals</small></a>}
-            {(canAdmin('deposits', 'view') || canAdmin('financial', 'view')) && <a href="#admin-topups"><Wallet/><b>Wallet top-ups</b><small>Confirm customer bank or Paystack wallet funding</small></a>}
-            {(canAdmin('withdrawals', 'view') || canAdmin('financial', 'view')) && <a href="#admin-withdrawals"><ArrowRight/><b>Withdrawals</b><small>Approve or mark customer &amp; vendor bank payouts</small></a>}
-            {canAdmin('settings', 'view') && <a href="#admin-finance"><ShieldCheck/><b>Fees &amp; commission</b><small>Configure marketplace charges and rates</small></a>}
-          </div>
-        </section>
-      )}
-
-      {(canAdmin('marketing', 'view') || canAdmin('notifications', 'view')) && (
+      {activeAdminWorkspace === 'growth' && (canAdmin('marketing', 'view') || canAdmin('notifications', 'view')) && (
       <section className="panel" id="admin-announcements">
         <div className="panel-title">
           <div>
@@ -5743,7 +5697,7 @@ function App() {
       </section>
       )}
 
-      {canAdmin('support', 'view') && (
+      {activeAdminWorkspace === 'growth' && canAdmin('support', 'view') && (
       <section className={'panel admin-support-panel' + (adminSupportCollapsed ? ' is-collapsed' : '')} id="admin-support">
         <div className="panel-title">
           <div>
@@ -5893,7 +5847,7 @@ function App() {
       </section>
       )}
 
-      {canAdmin('orders', 'view') && (
+      {activeAdminWorkspace === 'orders' && canAdmin('orders', 'view') && (
       <section className="panel" id="admin-orders">
         <div className="panel-title">
           <div>
@@ -6057,7 +6011,7 @@ function App() {
       </section>
       )}
 
-      {canAdmin('financial', 'view') && (
+      {activeAdminWorkspace === 'orders' && canAdmin('financial', 'view') && (
       <section className="panel" id="admin-payments">
         <div className="panel-title">
           <div>
@@ -6109,23 +6063,14 @@ function App() {
             </div>
           )}
         </div>
-
-        {canAdmin('settings', 'view') && (
-          <AdminSendGridPanel
-            emailStatus={emailStatus}
-            onRefresh={refreshEmailStatus}
-            onToggleActivity={saveEmailActivitySettings}
-            onSendTestEmail={sendAdminTestEmail}
-          />
-        )}
       </section>
       )}
 
-      {canAdmin('commissions', 'view') && (
+      {activeAdminWorkspace === 'orders' && canAdmin('commissions', 'view') && (
         <AdminProfitCalendar commissionAnalytics={adminAnalytics?.commissionAnalytics} money={money} />
       )}
 
-      {canAdmin('analytics', 'view') && (
+      {activeAdminWorkspace === 'overview' && canAdmin('analytics', 'view') && (
       <>
       <section className="admin-chart-grid" id="admin-analytics">
         <article className="admin-chart-card admin-chart-wide">
@@ -6152,7 +6097,7 @@ function App() {
       </>
       )}
 
-      {canAdmin('affiliates', 'view') && (
+      {activeAdminWorkspace === 'growth' && canAdmin('affiliates', 'view') && (
       <section className="panel" id="admin-affiliate-marketing">
         <div className="panel-title"><div><span className="eyebrow">AFFILIATE PROGRAM MANAGEMENT</span><h2>Affiliate Marketing Dashboard</h2><p>One place to monitor affiliate applicants, approved marketers, tracked sales, commissions and withdrawal requests.</p></div><button className="secondary-btn" onClick={() => void loadAdmin()}>Refresh affiliate data</button></div>
         <div className="stats-row tabular-nums">
@@ -6176,13 +6121,13 @@ function App() {
       </section>
       )}
 
-      {canAdmin('products', 'view') && (
+      {activeAdminWorkspace === 'catalog' && canAdmin('products', 'view') && (
       <>
       {(canAdmin('products', 'create') || (editing && canAdmin('products', 'edit'))) && (
       <section className="panel" id="admin-products"><div className="panel-title" id="product-editor"><div><h2>{editing ? 'Edit marketplace product' : 'Add a product to Yakaji Digital Hub'}</h2><p>Publish products directly to the marketplace. Add photos, videos, social media profiles, category specs, eBooks, course files, options and stock.</p></div>{editing && <button className="secondary-btn" onClick={startNewProduct}>Cancel edit</button>}</div><form className="product-form" onSubmit={saveProduct}><label>Product name<input required value={draft.name} onChange={e => setDraft({...draft,name:e.target.value})} placeholder="Enter product name"/></label><label>Category<select value={draft.category} onChange={e => { const nextCategory = e.target.value; setDraft(current => ({ ...current, category: nextCategory, ...(nextCategory === 'Social Media' && !current.socialMediaDetails ? { socialMediaDetails: createDefaultSocialMediaDetails() } : {}), ...(!editing && current.digitalAssets.length === 0 ? { digitalProductType: getDefaultDigitalProductType(nextCategory) } : {}) })); }}>{categories.map(x=><option key={x}>{x}</option>)}</select></label><label>Standard price (₦)<input required type="number" min="1" value={draft.price} onChange={e => setDraft({...draft,price:e.target.value})}/></label>
         <label>Discount method<select value={draft.discountMode} onChange={e=>setDraft({...draft,discountMode:e.target.value,discountValue:''})}><option value="none">No discount</option><option value="manual">Enter discount price</option><option value="percentage">Enter discount percentage</option></select></label>
         {draft.discountMode !== 'none' && <label>{draft.discountMode === 'manual' ? 'Discount price (₦)' : 'Discount percentage (%)'}<input required type="number" min="1" max={draft.discountMode === 'percentage' ? 99 : undefined} step="1" value={draft.discountValue} onChange={e=>setDraft({...draft,discountValue:e.target.value})}/><small>{draft.discountMode === 'manual' ? 'Enter the exact sale price. It must be lower than the standard price.' : 'The sale price will be calculated automatically from the standard price.'}</small></label>}
-        {draft.discountMode !== 'none' && <><label>Discount starts (optional)<input type="datetime-local" value={draft.discountStartAt} onChange={e=>setDraft({...draft,discountStartAt:e.target.value})}/></label><label>Discount ends (optional)<input type="datetime-local" value={draft.discountEndAt} onChange={e=>setDraft({...draft,discountEndAt:e.target.value})}/></label></>}<label>Available stock<input required type="number" min="0" value={draft.stock} onChange={e => setDraft({...draft,stock:e.target.value})}/></label><label>Product label<input value={draft.tag} onChange={e => setDraft({...draft,tag:e.target.value})} placeholder="New / Popular / Sale"/></label><label>Options / variations<input value={draft.options} onChange={e => setDraft({...draft,options:e.target.value})} placeholder="Small, Medium, Large or Basic, Pro"/></label><label>Affiliate commission (%)<input type="number" required min="0" max="25" step="1" value={draft.affiliateCommissionPercent} onChange={e => setDraft({...draft,affiliateCommissionPercent:e.target.value})}/><small>Choose 0% to disable affiliate earnings, or 5%–25% to pay an affiliate on verified sales.</small></label>{isPrimaryOwner && <label>Marketplace commission (%)<input type="number" min="0" max="100" step="0.1" value={draft.marketplaceCommissionPercent} onChange={e=>setDraft({...draft,marketplaceCommissionPercent:e.target.value})} placeholder={'Use marketplace default: '+(settings?.commissionPercent ?? 8)+'%'}/><small>Owner only. Leave blank to use the current marketplace default of {settings?.commissionPercent ?? 8}%.</small></label>}<label className="full-field">Description<textarea required rows={3} value={draft.description} onChange={e => setDraft({...draft,description:e.target.value})} placeholder="Describe the product clearly"/></label><label className="full-field upload-field"><span><ImagePlus/> Product images and videos (optional when editing)</span><input type="file" multiple accept="image/*,video/mp4,video/webm,video/quicktime" onChange={e => setSelectedFiles(Array.from(e.target.files || []))}/><small>Choose new photos or videos to add. Existing media stays unless you remove it below. Images up to 8MB and videos up to 30MB each.</small>{selectedFiles.length > 0 && <b>{selectedFiles.length} new file(s) selected</b>}{(draft.images.length + draft.videos.length > 0) && <small>{draft.images.length} saved image(s), {draft.videos.length} saved video(s)</small>}</label>{editing && draft.id && <div className="full-field product-media-editor"><b>Current product photos</b><div className="product-media-edit-grid">{(products.find(p=>p.id===draft.id)?.images || []).map((src,index)=><div className="product-media-edit-item" key={draft.images[index] || index}><img src={src} alt={'Product photo '+(index+1)}/><button type="button" className="danger-icon" onClick={()=>setDraft(current=>({...current,images:current.images.filter((_,i)=>i!==index)}))}>Remove photo</button></div>)}</div><small>Photo changes are optional. Removing a photo updates the product gallery when you save.</small></div>}{draft.category === 'Social Media' ? <SocialMediaListingEditor value={draft.socialMediaDetails} disabled={busy} onChange={(nextSocial) => setDraft(current => ({ ...current, socialMediaDetails: nextSocial }))}/> : <CategorySpecsEditor category={draft.category} value={draft.categorySpecs} disabled={busy} onChange={(nextSpecs) => setDraft(current => ({ ...current, categorySpecs: nextSpecs }))}/>}<DigitalAssetsEditor productId={editing ? draft.id : undefined} category={draft.category} digitalProductType={draft.digitalProductType} digitalAssets={draft.digitalAssets} digitalDeliveryNote={draft.digitalDeliveryNote} disabled={busy} onChangeType={(nextType) => setDraft(current => ({ ...current, digitalProductType: nextType }))} onChangeAssets={(nextAssets) => setDraft(current => ({ ...current, digitalAssets: nextAssets }))} onChangeNote={(nextNote) => setDraft(current => ({ ...current, digitalDeliveryNote: nextNote }))}/><button className="primary-btn" disabled={busy}>{busy ? 'Saving product...' : editing ? 'Save changes' : 'Publish product'} <UploadCloud size={17}/></button></form>
+        {draft.discountMode !== 'none' && <><label>Discount starts (optional)<input type="datetime-local" value={draft.discountStartAt} onChange={e=>setDraft({...draft,discountStartAt:e.target.value})}/></label><label>Discount ends (optional)<input type="datetime-local" value={draft.discountEndAt} onChange={e=>setDraft({...draft,discountEndAt:e.target.value})}/></label></>}<label>Available stock<input required type="number" min="0" value={draft.stock} onChange={e => setDraft({...draft,stock:e.target.value})}/></label><label>Product label<input value={draft.tag} onChange={e => setDraft({...draft,tag:e.target.value})} placeholder="New / Popular / Sale"/></label><label>Options / variations<input value={draft.options} onChange={e => setDraft({...draft,options:e.target.value})} placeholder="Small, Medium, Large or Basic, Pro"/></label><label>Affiliate commission (%)<input type="number" required min="0" max="25" step="1" value={draft.affiliateCommissionPercent} onChange={e => setDraft({...draft,affiliateCommissionPercent:e.target.value})}/><small>Choose 0% to disable affiliate earnings, or 5%–25% to pay an affiliate on verified sales.</small></label>{isPrimaryOwner && <label>Marketplace commission (%)<input type="number" min="0" max="100" step="0.1" value={draft.marketplaceCommissionPercent} onChange={e=>setDraft({...draft,marketplaceCommissionPercent:e.target.value})} placeholder={'Use marketplace default: '+(settings?.commissionPercent ?? 8)+'%'}/><small>Owner only. Leave blank to use the current marketplace default of {settings?.commissionPercent ?? 8}%.</small></label>}<label className="full-field">Description<textarea required rows={3} value={draft.description} onChange={e => setDraft({...draft,description:e.target.value})} placeholder="Describe the product clearly"/></label><label className="full-field upload-field"><span><ImagePlus/> Product images and videos (optional when editing)</span><input type="file" multiple accept={PRODUCT_MEDIA_ALL_ACCEPT} onChange={e => setSelectedFiles(Array.from(e.target.files || []))}/><small>Choose new photos or videos to add. Existing media stays unless you remove it below. Any photo format up to 15MB and videos up to 35MB each.</small>{selectedFiles.length > 0 && <b>{selectedFiles.length} new file(s) selected</b>}{(draft.images.length + draft.videos.length > 0) && <small>{draft.images.length} saved image(s), {draft.videos.length} saved video(s)</small>}</label>{editing && draft.id && <div className="full-field product-media-editor"><b>Current product photos</b><div className="product-media-edit-grid">{(products.find(p=>p.id===draft.id)?.images || []).map((src,index)=><div className="product-media-edit-item" key={draft.images[index] || index}><img src={src} alt={'Product photo '+(index+1)}/><button type="button" className="danger-icon" onClick={()=>setDraft(current=>({...current,images:current.images.filter((_,i)=>i!==index)}))}>Remove photo</button></div>)}</div><small>Photo changes are optional. Removing a photo updates the product gallery when you save.</small></div>}{draft.category === 'Social Media' ? <SocialMediaListingEditor value={draft.socialMediaDetails} disabled={busy} onChange={(nextSocial) => setDraft(current => ({ ...current, socialMediaDetails: nextSocial }))}/> : <CategorySpecsEditor category={draft.category} value={draft.categorySpecs} disabled={busy} onChange={(nextSpecs) => setDraft(current => ({ ...current, categorySpecs: nextSpecs }))}/>}<DigitalAssetsEditor productId={editing ? draft.id : undefined} category={draft.category} digitalProductType={draft.digitalProductType} digitalAssets={draft.digitalAssets} digitalDeliveryNote={draft.digitalDeliveryNote} disabled={busy} onChangeType={(nextType) => setDraft(current => ({ ...current, digitalProductType: nextType }))} onChangeAssets={(nextAssets) => setDraft(current => ({ ...current, digitalAssets: nextAssets }))} onChangeNote={(nextNote) => setDraft(current => ({ ...current, digitalDeliveryNote: nextNote }))}/><button className="primary-btn" disabled={busy}>{busy ? 'Saving product...' : editing ? 'Save changes' : 'Publish product'} <UploadCloud size={17}/></button></form>
       </section>
       )}
 
@@ -6190,7 +6135,7 @@ function App() {
       </>
       )}
 
-      {canAdmin('vendors', 'view') && (
+      {activeAdminWorkspace === 'catalog' && canAdmin('vendors', 'view') && (
       <section className="panel" id="admin-vendors">
         <h2>Vendor applications and permissions</h2>
         {vendors.length ? vendors.map(v => {
@@ -6232,7 +6177,7 @@ function App() {
       </section>
       )}
 
-      {canAdmin('marketing', 'view') && (
+      {activeAdminWorkspace === 'catalog' && canAdmin('marketing', 'view') && (
       <section className="panel" id="admin-coupons"><div className="panel-title"><div><h2>Marketplace coupon management</h2><p>Create coupons that apply to all marketplace products or selected products. Choose an exact expiry date and time.</p></div></div>
         <form className="product-form" onSubmit={saveAdminCoupon}>
           <label>Coupon code<input required minLength={3} maxLength={32} value={adminCouponDraft.code} onChange={e=>setAdminCouponDraft({...adminCouponDraft,code:e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g,'')})} placeholder="e.g. YAKAJI20"/></label>
@@ -6250,7 +6195,7 @@ function App() {
       </section>
       )}
 
-      {canAdmin('settings', 'view') && (
+      {activeAdminWorkspace === 'finance' && canAdmin('settings', 'view') && (
         <section className="panel" id="admin-finance">
           <h2>Marketplace fees &amp; earnings settings</h2>
           <div className="product-form">
@@ -6266,7 +6211,7 @@ function App() {
           <p className="muted">Cashback percentage is stored as a setting; customer wallet crediting is not enabled in this release.</p>
         </section>
       )}
-      {canAdmin('settings', 'view') && (
+      {activeAdminWorkspace === 'finance' && canAdmin('settings', 'view') && (
         <AdminCryptoPanel
           cryptoSettings={cryptoSettings}
           onChangeCryptoSettings={setCryptoSettings}
@@ -6276,10 +6221,29 @@ function App() {
           syncingRate={cryptoRateSyncBusy}
         />
       )}
-      {(canAdmin('wallet', 'create') || canAdmin('wallet', 'manage')) && (
+      {activeAdminWorkspace === 'finance' && canAdmin('settings', 'view') && (
+        <section className="panel">
+          <AdminPaystackPanel
+            paystackStatus={paystackStatus}
+            onRefresh={refreshPaystackStatus}
+            onCopied={flash}
+          />
+        </section>
+      )}
+      {activeAdminWorkspace === 'finance' && canAdmin('settings', 'view') && (
+        <section className="panel">
+          <AdminSendGridPanel
+            emailStatus={emailStatus}
+            onRefresh={refreshEmailStatus}
+            onToggleActivity={saveEmailActivitySettings}
+            onSendTestEmail={sendAdminTestEmail}
+          />
+        </section>
+      )}
+      {activeAdminWorkspace === 'finance' && (canAdmin('wallet', 'create') || canAdmin('wallet', 'manage')) && (
         <section className="panel" id="admin-vendor-funding"><h2>Fund a vendor wallet</h2><p className="muted">Manually add funds to an approved vendor&apos;s spendable wallet balance.</p><form className="product-form" onSubmit={fundVendorWallet}><label>Vendor<select required value={vendorCreditForm.vendorId} onChange={e=>setVendorCreditForm({...vendorCreditForm,vendorId:e.target.value})}><option value="">Select approved vendor</option>{vendors.filter(v=>v.status==='approved').map(v=><option key={v.id} value={v.id}>{v.shopName} — {v.email}</option>)}</select></label><label>Amount to add (₦)<input type="number" min="1" max="10000000" required value={vendorCreditForm.amount} onChange={e=>setVendorCreditForm({...vendorCreditForm,amount:e.target.value})}/></label><button className="primary-btn" disabled={busy || !vendorCreditForm.vendorId}>Add money to vendor wallet</button></form></section>
       )}
-      {(canAdmin('deposits', 'view') || canAdmin('financial', 'view')) && (
+      {activeAdminWorkspace === 'finance' && (canAdmin('deposits', 'view') || canAdmin('financial', 'view')) && (
         <section className="panel" id="admin-topups">
           <h2>Customer wallet top-up requests</h2>
           <p className="muted">Review all incoming wallet funding (Paystack, manual bank transfers, and USDT cryptocurrency deposits). Crypto and bank transfers credit only after confirmation.</p>
@@ -6318,10 +6282,10 @@ function App() {
           )) : <p className="muted">No customer wallet top-up requests.</p>}
         </section>
       )}
-      {(canAdmin('wallet', 'create') || canAdmin('wallet', 'manage')) && (
+      {activeAdminWorkspace === 'finance' && (canAdmin('wallet', 'create') || canAdmin('wallet', 'manage')) && (
         <section className="panel" id="admin-customer-funding"><h2>Manually fund a customer wallet</h2><p className="muted">Select a customer and add funds directly to their spendable wallet balance. This is separate from vendor wallet funding and customer top-up requests.</p><form className="product-form" onSubmit={fundCustomerWallet}><label>Customer<select required value={customerCreditForm.customerId} onChange={e=>setCustomerCreditForm({...customerCreditForm,customerId:e.target.value})}><option value="">Select customer account</option>{adminUsers.filter(u=>u.vendorStatus==='customer').map(u=><option key={u.id} value={u.id}>{u.fullName || 'Customer'} — {u.email || u.id}</option>)}</select></label><label>Amount to add (₦)<input type="number" min="1" max="10000000" required value={customerCreditForm.amount} onChange={e=>setCustomerCreditForm({...customerCreditForm,amount:e.target.value})} placeholder="Enter amount"/></label><button type="submit" className="primary-btn" disabled={busy || !customerCreditForm.customerId || !customerCreditForm.amount}>Manually add money to customer wallet</button></form><p className="checkout-note">Customer accounts appear after they sign in and open their profile. Manual credits are recorded in wallet transaction history.</p></section>
       )}
-      {(canAdmin('withdrawals', 'view') || canAdmin('financial', 'view')) && (
+      {activeAdminWorkspace === 'finance' && (canAdmin('withdrawals', 'view') || canAdmin('financial', 'view')) && (
         <section className="panel" id="admin-withdrawals">
           <h2>Customer &amp; vendor withdrawals (Naira &amp; Crypto)</h2>
           <p className="muted">Review customer wallet withdrawals and vendor sales withdrawals (both Bank transfer and USDT Crypto payouts). Rejecting a customer request returns the reserved Naira amount and fee to their wallet.</p>
@@ -6358,7 +6322,7 @@ function App() {
           }) : <p className="muted">No withdrawal requests.</p>}
         </section>
       )}
-      {canAdmin('customers', 'view') && (
+      {activeAdminWorkspace === 'customers' && canAdmin('customers', 'view') && (
       <section className="panel" id="admin-users">
         <div className="panel-title">
           <div>
@@ -6569,7 +6533,7 @@ function App() {
       </section>
       )}
 
-      {isPrimaryOwner && (
+      {activeAdminWorkspace === 'team' && isPrimaryOwner && (
       <section className="panel" id="admin-security">
         <div className="panel-title">
           <div>
@@ -6597,7 +6561,7 @@ function App() {
       </section>
       )}
 
-      {isPrimaryOwner && (
+      {activeAdminWorkspace === 'team' && isPrimaryOwner && (
       <section className="panel" id="admin-backups">
         <div className="panel-title">
           <div>
@@ -6633,13 +6597,13 @@ function App() {
       </section>
       )}
 
-      {canAdmin('orders', 'view') && (
+      {activeAdminWorkspace === 'orders' && canAdmin('orders', 'view') && (
       <section className="panel" id="admin-order-history">
         <div className="panel-title">
           <div>
             <span className="eyebrow">ARCHIVE · FULFILLED &amp; CLOSED ORDERS</span>
             <h2>Fulfilled Order History ({allFulfilledOrders.length})</h2>
-            <p>Completed, cancelled, returned and refunded transactions are archived at the bottom to keep the active dashboard clean.</p>
+            <p>Completed, cancelled, returned and refunded transactions are archived cleanly here.</p>
           </div>
           <button type="button" className="primary-btn" onClick={() => void openAdminOrderHistory()}>
             <History size={16}/> Open dedicated Order History page
@@ -6682,8 +6646,12 @@ function App() {
         )}
       </section>
       )}
+
+        </div>
+      </div>
       </>}
-    </main>}
+    </main>;
+    })()}
 
     {page === 'admin-history' && <main className="workspace">
       <div className="history-page-nav-row">

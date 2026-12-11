@@ -188,6 +188,19 @@ import {
   buildOrderDigitalDeliveryBundle,
   verifyDigitalDownloadToken,
 } from './server/digital-delivery';
+import {
+  buildPaystackCallbackUrl,
+  detectPaystackMode,
+  validatePaystackVerifyResponse,
+  type PaystackVerificationApiPayload,
+} from './src/utils/paystack';
+import { verifyPaystackWebhookSignature } from './server/paystack-webhook';
+import {
+  MAX_IMAGE_BASE64_LENGTH,
+  MAX_VIDEO_BASE64_LENGTH,
+  classifyProductMediaFile,
+  stripBase64DataPrefix,
+} from './src/utils/mediaUpload';
 
 const ADMIN_EMAILS = [PRIMARY_OWNER_EMAIL];
 const ADMIN_OWNER_ID = PRIMARY_OWNER_USER_ID;
@@ -1755,20 +1768,75 @@ async function notifyPaymentCompleted(order: OrderRecord, options?: { trigger?: 
   };
 }
 
-async function initializePaystack(order: OrderRecord) {
+async function readValidatedPaystackKey(): Promise<{
+  ok: true;
+  key: string;
+  mode: 'live' | 'test';
+} | {
+  ok: false;
+  configured: boolean;
+  mode: 'missing' | 'unknown';
+  reason: string;
+}> {
   const names = await secrets.listSecretNames();
-  if (!names.includes('PAYSTACK_SECRET_KEY')) throw new Error('Paystack is not configured. Add the Paystack secret key in AppDeploy settings.');
+  if (!names.includes('PAYSTACK_SECRET_KEY')) {
+    return {
+      ok: false,
+      configured: false,
+      mode: 'missing',
+      reason: 'Paystack Secret Key is not connected to this marketplace.',
+    };
+  }
   const key = await secrets.readSecret('PAYSTACK_SECRET_KEY');
+  const mode = detectPaystackMode(key);
+  if (mode !== 'live' && mode !== 'test') {
+    return {
+      ok: false,
+      configured: true,
+      mode: mode === 'missing' ? 'missing' : 'unknown',
+      reason: 'The connected PAYSTACK_SECRET_KEY must begin with sk_test_ or sk_live_.',
+    };
+  }
+  return { ok: true, key, mode };
+}
+
+async function fetchPaystackTransactionVerify(reference: string, key: string): Promise<{
+  responseOk: boolean;
+  payload: PaystackVerificationApiPayload | null;
+}> {
+  const response = await fetch('https://api.paystack.co/transaction/verify/' + encodeURIComponent(reference), {
+    headers: { Authorization: 'Bearer ' + key },
+    signal: AbortSignal.timeout(10000),
+  });
+  let payload: PaystackVerificationApiPayload | null = null;
+  try {
+    payload = (await response.json()) as PaystackVerificationApiPayload;
+  } catch {
+    payload = null;
+  }
+  return { responseOk: response.ok, payload };
+}
+
+async function initializePaystack(order: OrderRecord, originUrl?: string) {
+  const keyCheck = await readValidatedPaystackKey();
+  if (!keyCheck.ok) {
+    throw new Error(
+      keyCheck.configured
+        ? keyCheck.reason
+        : 'Paystack is not configured. Add PAYSTACK_SECRET_KEY in environment Secrets.'
+    );
+  }
   const response = await fetch('https://api.paystack.co/transaction/initialize', {
     method: 'POST',
-    headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+    headers: { Authorization: 'Bearer ' + keyCheck.key, 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(10000),
     body: JSON.stringify({
       email: String(order.email),
       amount: Math.round(Number(order.total) * 100),
       currency: 'NGN',
       reference: String(order.orderNumber),
-      callback_url: 'https://yakaji-digital-hub-q2nkcp.v2.appdeploy.ai/?payment=paystack',
-      metadata: { order_id: order.id, order_number: order.orderNumber }
+      callback_url: buildPaystackCallbackUrl(originUrl || resolveCallbackOrigin(), 'order'),
+      metadata: { order_id: order.id, order_number: order.orderNumber, payment_type: 'order_checkout' }
     })
   });
   const result = await response.json() as { status?: boolean; message?: string; data?: { authorization_url?: string; reference?: string } };
@@ -1864,21 +1932,27 @@ async function recordAffiliateCommissions(order: OrderRecord) {
   }
   return created;
 }
-async function initializeWalletTopup(topup: Record<string, unknown>) {
-  const names = await secrets.listSecretNames();
-  if (!names.includes('PAYSTACK_SECRET_KEY')) throw new Error('Paystack is not configured. Choose manual bank transfer or contact Yakaji Digital Hub support.');
-  const key = await secrets.readSecret('PAYSTACK_SECRET_KEY');
+async function initializeWalletTopup(topup: Record<string, unknown>, originUrl?: string) {
+  const keyCheck = await readValidatedPaystackKey();
+  if (!keyCheck.ok) {
+    throw new Error(
+      keyCheck.configured
+        ? keyCheck.reason
+        : 'Paystack is not configured. Choose manual bank transfer or contact Yakaji Digital Hub support.'
+    );
+  }
   const reference = 'WALLET-' + String(topup.id);
   const response = await fetch('https://api.paystack.co/transaction/initialize', {
     method: 'POST',
-    headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+    headers: { Authorization: 'Bearer ' + keyCheck.key, 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(10000),
     body: JSON.stringify({
       email: String(topup.email),
       amount: Math.round(Number(topup.total) * 100),
       currency: 'NGN',
       reference,
-      callback_url: 'https://yakaji-digital-hub-q2nkcp.v2.appdeploy.ai/?wallet=paystack',
-      metadata: { wallet_topup_id: topup.id, user_id: topup.userId }
+      callback_url: buildPaystackCallbackUrl(originUrl || resolveCallbackOrigin(), 'wallet'),
+      metadata: { wallet_topup_id: topup.id, user_id: topup.userId, payment_type: 'wallet_topup' }
     })
   });
   const result = await response.json() as { status?: boolean; message?: string; data?: { authorization_url?: string; reference?: string } };
@@ -4233,17 +4307,28 @@ export const handler = router({
     const { commissionPercent, ...publicSettings } = settings;
     return json({ settings: publicSettings, crypto: sanitizeCryptoSettingsForPublic(cryptoSettings) });
   }],
-  'GET /api/payments/status': [async () => {
-    const names = await secrets.listSecretNames();
-    if (!names.includes('PAYSTACK_SECRET_KEY')) {
-      return json({ paystackConfigured: false, paystackValid: false, message: 'Paystack Secret Key is not connected to this marketplace.' });
+  'GET /api/payments/status': [async ({ req }) => {
+    const callbackOrigin = resolveCallbackOrigin(req);
+    const checkedAt = new Date().toISOString();
+    const webhookPath = '/api/payments/paystack/webhook';
+    const channels = ['Orders checkout', 'Wallet funding', 'Affiliate registration', 'Shop verification'];
+    const keyCheck = await readValidatedPaystackKey();
+    if (!keyCheck.ok) {
+      return json({
+        paystackConfigured: keyCheck.configured,
+        paystackValid: false,
+        mode: keyCheck.mode,
+        message: keyCheck.reason,
+        checkedAt,
+        callbackOrigin,
+        webhookPath,
+        channels,
+      });
     }
     try {
-      const key = await secrets.readSecret('PAYSTACK_SECRET_KEY');
-      const mode = key.startsWith('sk_test_') ? 'test' : key.startsWith('sk_live_') ? 'live' : 'unknown';
-      if (mode === 'unknown') return json({ paystackConfigured: true, paystackValid: false, mode, message: 'The connected Paystack key must begin with sk_test_ or sk_live_.' });
       const response = await fetch('https://api.paystack.co/bank?country=nigeria', {
-        headers: { Authorization: 'Bearer ' + key }
+        headers: { Authorization: 'Bearer ' + keyCheck.key },
+        signal: AbortSignal.timeout(8000),
       });
       const result = await response.json() as { status?: boolean; message?: string };
       const valid = response.ok && result.status === true;
@@ -4251,12 +4336,27 @@ export const handler = router({
       return json({
         paystackConfigured: true,
         paystackValid: valid,
-        mode,
-        message: valid ? `Paystack ${mode === 'test' ? 'Test' : 'Live'} connection verified.` : (result.message || 'Paystack rejected the Secret Key. Check that it is correct and active.')
+        mode: keyCheck.mode,
+        message: valid
+          ? `Paystack ${keyCheck.mode === 'test' ? 'Test' : 'Live'} connection verified.`
+          : (result.message || 'Paystack rejected the Secret Key. Check that it is correct and active.'),
+        checkedAt,
+        callbackOrigin,
+        webhookPath,
+        channels,
       });
     } catch (e) {
       console.error('Paystack credential check failed:', e);
-      return json({ paystackConfigured: true, paystackValid: false, message: 'Could not reach Paystack to verify the connection. Please try again.' });
+      return json({
+        paystackConfigured: true,
+        paystackValid: false,
+        mode: keyCheck.mode,
+        message: 'Could not reach Paystack to verify the connection. Please try again.',
+        checkedAt,
+        callbackOrigin,
+        webhookPath,
+        channels,
+      });
     }
   }],
   'GET /api/wallet': [requireAuth(), async ({ user }) => {
@@ -4279,7 +4379,7 @@ export const handler = router({
       topups,
     });
   }],
-  'POST /api/wallet/topups': [requireAuth(), async ({ user, body }) => {
+  'POST /api/wallet/topups': [requireAuth(), async ({ user, body, req }) => {
     const b = body as { amount?: number; paymentMethod?: string; email?: string; cryptoWalletId?: string; cryptoTxHash?: string };
     const amount = Math.floor(Number(b.amount));
     const paymentMethod = String(b.paymentMethod || 'Paystack');
@@ -4287,8 +4387,8 @@ export const handler = router({
     if (!['Paystack', 'Bank transfer', 'Crypto'].includes(paymentMethod)) return fail('Choose Paystack, manual bank transfer, or Cryptocurrency.');
     const [profile] = await db.get<Record<string, unknown>>('profiles', [user!.userId]);
     const customerEmail = String(b.email || user!.email || profile?.email || '').trim();
-    if (paymentMethod === 'Paystack' && !customerEmail) {
-      return fail('Add an email address to your customer profile before using Paystack. Manual bank transfer and crypto do not require an email.');
+    if (paymentMethod === 'Paystack' && !isValidEmail(customerEmail)) {
+      return fail('Add a valid email address before using Paystack. Manual bank transfer and crypto do not require an email.');
     }
     const vendor = await getVendor(user!.userId);
     const id = safeId();
@@ -4358,7 +4458,7 @@ export const handler = router({
     let authorizationUrl = '';
     if (paymentMethod === 'Paystack') {
       try {
-        const payment = await initializeWalletTopup(topup);
+        const payment = await initializeWalletTopup(topup, resolveCallbackOrigin(req));
         authorizationUrl = payment.authorizationUrl;
         topup.paystackReference = payment.reference;
       } catch (e) { return fail(e instanceof Error ? e.message : 'Could not initialize wallet top-up.'); }
@@ -4431,12 +4531,16 @@ export const handler = router({
     const topup = topups.find(item => String(item.paystackReference || '') === reference);
     if (!topup || topup.userId !== user!.userId) return fail('Wallet top-up not found for this account.', 404);
     if (topup.status === 'completed') return json({ verified: true, message: 'Your wallet top-up is already confirmed.' });
-    const names = await secrets.listSecretNames();
-    if (!names.includes('PAYSTACK_SECRET_KEY')) return fail('Paystack verification is not configured.');
-    const key = await secrets.readSecret('PAYSTACK_SECRET_KEY');
-    const response = await fetch('https://api.paystack.co/transaction/verify/' + encodeURIComponent(reference), { headers: { Authorization: 'Bearer ' + key } });
-    const result = await response.json() as { status?: boolean; message?: string; data?: { status?: string; amount?: number; currency?: string; reference?: string } };
-    if (!response.ok || !result.status || result.data?.status !== 'success' || result.data.currency !== 'NGN' || Number(result.data.amount) !== Math.round(Number(topup.total) * 100) || result.data.reference !== reference) return fail('Paystack has not confirmed this wallet top-up. If money was deducted, contact support.');
+    const keyCheck = await readValidatedPaystackKey();
+    if (!keyCheck.ok) return fail(keyCheck.configured ? keyCheck.reason : 'Paystack verification is not configured.');
+    const { responseOk, payload } = await fetchPaystackTransactionVerify(reference, keyCheck.key);
+    const verified = validatePaystackVerifyResponse({
+      responseOk,
+      payload,
+      expectedReference: reference,
+      expectedAmountNgn: Number(topup.total || 0),
+    });
+    if (!verified.ok) return fail('Paystack has not confirmed this wallet top-up. If money was deducted, contact support.');
     try { await completeWalletTopup(topup, user!.userId); }
     catch (e) { return fail(e instanceof Error ? e.message : 'Could not credit wallet. Please contact support.', 500); }
     await notifyUser(
@@ -5469,7 +5573,7 @@ export const handler = router({
     let authorizationUrl = '';
     if (paymentMethod === 'Paystack') {
       try {
-        const payment = await initializePaystack(order);
+        const payment = await initializePaystack(order, resolveCallbackOrigin(req));
         authorizationUrl = payment.authorizationUrl;
         (order as Record<string, unknown>).paystackReference = payment.reference;
       } catch (e) {
@@ -5643,15 +5747,19 @@ export const handler = router({
         message: 'Your payment is already confirmed.'
       });
     }
-    const names = await secrets.listSecretNames();
-    if (!names.includes('PAYSTACK_SECRET_KEY')) return fail('Paystack verification is not configured. Please contact Yakaji Digital Hub.');
-    const key = await secrets.readSecret('PAYSTACK_SECRET_KEY');
-    const response = await fetch('https://api.paystack.co/transaction/verify/' + encodeURIComponent(reference), { headers: { Authorization: 'Bearer ' + key } });
-    const result = await response.json() as { status?: boolean; message?: string; data?: { status?: string; amount?: number; fees?: number; currency?: string; reference?: string } };
-    if (!response.ok || !result.status || result.data?.status !== 'success' || result.data.currency !== 'NGN' || Number(result.data.amount) !== Math.round(Number(order.total) * 100) || result.data.reference !== reference) {
+    const keyCheck = await readValidatedPaystackKey();
+    if (!keyCheck.ok) return fail(keyCheck.configured ? keyCheck.reason : 'Paystack verification is not configured. Please contact Yakaji Digital Hub.');
+    const { responseOk, payload } = await fetchPaystackTransactionVerify(reference, keyCheck.key);
+    const verified = validatePaystackVerifyResponse({
+      responseOk,
+      payload,
+      expectedReference: reference,
+      expectedAmountNgn: Number(order.total || 0),
+    });
+    if (!verified.ok) {
       return fail('Paystack has not confirmed this payment. If money was deducted, please contact support with your order number.');
     }
-    const paymentGatewayFee = Math.max(0, Number(result.data?.fees || 0) / 100);
+    const paymentGatewayFee = verified.gatewayFeeNgn;
     const paymentCompletedAt = new Date().toISOString();
     await db.tx.update('orders', [{ id: order.id, record: { paymentStatus: 'completed', paymentGatewayFee, paymentGatewayFeeSource: 'Paystack verified transaction', paymentCompletedAt } }], { patch: true });
     const paidOrder = { ...order, paymentStatus: 'completed', paymentGatewayFee, paymentCompletedAt } as OrderRecord;
@@ -5681,6 +5789,102 @@ export const handler = router({
       } : {}),
       message: 'Paystack payment verified. Your order is confirmed.'
     });
+  }],
+  'POST /api/payments/paystack/webhook': [async ({ req, body }) => {
+    const keyCheck = await readValidatedPaystackKey();
+    if (!keyCheck.ok) {
+      return fail('Paystack webhook is not configured.', 503);
+    }
+    const rawBody = (req as unknown as { rawBody?: Buffer }).rawBody;
+    const signature = req.headers['x-paystack-signature'];
+    const fallbackBody = Buffer.isBuffer(rawBody) ? rawBody : JSON.stringify(body ?? {});
+    if (!verifyPaystackWebhookSignature(fallbackBody, signature, keyCheck.key)) {
+      return fail('Invalid Paystack webhook signature.', 401);
+    }
+    const eventPayload = (body && typeof body === 'object' ? body : {}) as {
+      event?: string;
+      data?: { status?: string; amount?: number; fees?: number; currency?: string; reference?: string };
+    };
+    if (eventPayload.event !== 'charge.success' || eventPayload.data?.status !== 'success') {
+      return json({ received: true, ignored: true });
+    }
+    const reference = String(eventPayload.data.reference || '').trim();
+    const currency = String(eventPayload.data.currency || '').toUpperCase();
+    const amountKobo = Number(eventPayload.data.amount || 0);
+    if (!reference || currency !== 'NGN' || !Number.isFinite(amountKobo) || amountKobo <= 0) {
+      return json({ received: true, ignored: true });
+    }
+    const now = new Date().toISOString();
+    const originUrl = resolveCallbackOrigin(req);
+
+    // 1. Order checkout
+    const orders = await listAll<OrderRecord>('orders');
+    const matchedOrder = orders.find(item => String((item as Record<string, unknown>).paystackReference || item.orderNumber) === reference);
+    if (matchedOrder) {
+      if (matchedOrder.paymentStatus !== 'completed' && Math.round(Number(matchedOrder.total || 0) * 100) === amountKobo) {
+        const paymentGatewayFee = Math.max(0, Number(eventPayload.data.fees || 0) / 100);
+        await db.tx.update('orders', [{
+          id: matchedOrder.id,
+          record: {
+            paymentStatus: 'completed',
+            paymentGatewayFee,
+            paymentGatewayFeeSource: 'Paystack webhook verification',
+            paymentCompletedAt: now,
+          },
+        }], { patch: true });
+        const paidOrder = { ...matchedOrder, paymentStatus: 'completed', paymentGatewayFee, paymentCompletedAt: now } as OrderRecord;
+        const notification = await notifyPaymentCompleted(paidOrder, { trigger: 'paystack_webhook', originUrl });
+        if (matchedOrder.status === 'Completed') await recordAffiliateCommissions(paidOrder);
+        if (notification.sent) await db.tx.update('orders', [{ id: matchedOrder.id, record: { paymentNotificationSentAt: now } }], { patch: true });
+        if (matchedOrder.customerUserId && !(matchedOrder as Record<string, unknown>).paymentInAppNotificationSentAt) {
+          await notifyUser(String(matchedOrder.customerUserId), 'Payment confirmed', `Payment for order ${String(matchedOrder.orderNumber)} is now Successfully Paid.`, 'order', '/?view=orders&orderId=' + encodeURIComponent(matchedOrder.id), { orderId: matchedOrder.id });
+          await db.tx.update('orders', [{ id: matchedOrder.id, record: { paymentInAppNotificationSentAt: now } }], { patch: true });
+        }
+        const vendorIds = [...new Set((Array.isArray(matchedOrder.items) ? matchedOrder.items : []).map(item => String(item.vendorId || '')).filter(Boolean))];
+        for (const vendorId of vendorIds) {
+          await notifyUser(vendorId, 'Order payment confirmed', `Customer payment for order ${String(matchedOrder.orderNumber)} was confirmed via Paystack.`, 'vendor', '/?view=vendor&tab=orders', { orderId: matchedOrder.id, tab: 'orders' });
+        }
+      }
+      return json({ received: true, matched: 'order' });
+    }
+
+    // 2. Wallet top-up
+    const topups = await listAll<Record<string, unknown>>('wallet_topups');
+    const matchedTopup = topups.find(item => String(item.paystackReference || '') === reference);
+    if (matchedTopup) {
+      if (matchedTopup.status === 'pending' && Math.round(Number(matchedTopup.total || 0) * 100) === amountKobo) {
+        await completeWalletTopup(matchedTopup, String(matchedTopup.userId || 'paystack-webhook'));
+        await notifyUser(String(matchedTopup.userId || ''), 'Wallet funded via Paystack', `${money(Number(matchedTopup.amount || 0))} has been verified and credited to your wallet.`, 'wallet', '/?view=wallet');
+        await notifyAdmin('Wallet top-up paid via Paystack', `${String(matchedTopup.userName || 'Customer')} funded ${money(Number(matchedTopup.amount || 0))} via Paystack.`, 'wallet', '/?view=admin&section=admin-topups', { section: 'admin-topups' });
+      }
+      return json({ received: true, matched: 'wallet_topup' });
+    }
+
+    // 3. Affiliate registration fee
+    const affiliates = await listAll<Record<string, unknown>>('affiliates');
+    const matchedAffiliate = affiliates.find(item => item.registrationPaymentMethod === 'Paystack' && String(item.paymentReference || '') === reference);
+    if (matchedAffiliate) {
+      if (matchedAffiliate.registrationPaymentStatus !== 'paid' && Math.round(Number(matchedAffiliate.registrationFee || 2000) * 100) === amountKobo) {
+        await db.tx.update('affiliates', [{ id: String(matchedAffiliate.id), record: { registrationPaymentStatus: 'paid', paidAt: now } }], { patch: true });
+        await notifyUser(String(matchedAffiliate.id), 'Affiliate registration paid', 'Your ₦2,000 affiliate registration payment was verified via Paystack and is awaiting Yakaji Digital Hub approval.', 'affiliate', '/?view=affiliate');
+        await notifyAdmin('Affiliate Paystack fee paid', `${String(matchedAffiliate.fullName || 'Applicant')} paid the affiliate fee and is ready for approval.`, 'affiliate', '/?view=admin&section=admin-affiliate-marketing', { section: 'admin-affiliate-marketing' });
+      }
+      return json({ received: true, matched: 'affiliate' });
+    }
+
+    // 4. Vendor shop verification
+    const verifications = await listAll<VendorVerificationRecord>('vendor_verifications');
+    const matchedVerification = verifications.find(item => item.paymentMethod === 'Paystack' && String(item.paymentReference || '') === reference);
+    if (matchedVerification) {
+      if (matchedVerification.paymentStatus !== 'paid' && Math.round(Number(matchedVerification.feeAmount || 0) * 100) === amountKobo) {
+        await db.tx.update('vendor_verifications', [{ id: String(matchedVerification.vendorId), record: { paymentStatus: 'paid', paidAt: now, paystackVerifiedAt: now, status: 'paid_awaiting_details', updatedAt: now } }], { patch: true });
+        await db.tx.update('vendors', [{ id: String(matchedVerification.vendorId), record: { verificationStatus: 'paid_awaiting_details', updatedAt: now } }], { patch: true });
+        await notifyUser(String(matchedVerification.vendorId), 'Verification payment confirmed', `Your ${String(matchedVerification.tierName || 'Starter')} verification payment is confirmed. Attach your CAC certificate & National ID to complete verification.`, 'vendor_verification', '/?view=vendor&tab=verification', { tab: 'verification' });
+      }
+      return json({ received: true, matched: 'vendor_verification' });
+    }
+
+    return json({ received: true, ignored: true });
   }],
 
   'GET /api/affiliate/products': [requireAuth(), async ({ user }) => {
@@ -5751,7 +5955,7 @@ export const handler = router({
       availableBalance: Math.max(0, commissions.filter(row => ['approved','available'].includes(String(row.status || '').toLowerCase())).reduce((sum,row) => sum + Number(row.commissionAmount || 0), 0) - reserved)
     }});
   }],
-  'POST /api/affiliate/apply': [requireAuth(), async ({ user, body }) => {
+  'POST /api/affiliate/apply': [requireAuth(), async ({ user, body, req }) => {
     const b = body as Record<string, unknown>;
     const fullName = String(b.fullName || '').trim();
     const phone = String(b.phone || '').trim();
@@ -5823,13 +6027,17 @@ export const handler = router({
     };
     let authorizationUrl = '';
     if (paymentMethod === 'Paystack') {
-      const names = await secrets.listSecretNames();
-      if (!names.includes('PAYSTACK_SECRET_KEY')) return fail('Paystack is not configured. Please choose Wallet, manual bank transfer, or Crypto.');
-      const key = await secrets.readSecret('PAYSTACK_SECRET_KEY');
+      const keyCheck = await readValidatedPaystackKey();
+      if (!keyCheck.ok) {
+        return fail(keyCheck.configured ? keyCheck.reason : 'Paystack is not configured. Please choose Wallet, manual bank transfer, or Crypto.');
+      }
+      const payerEmail = String(user!.email || '').trim();
+      if (!isValidEmail(payerEmail)) return fail('A valid account email address is required for Paystack checkout.');
       const response = await fetch('https://api.paystack.co/transaction/initialize', {
-        method: 'POST', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: user!.email, amount: fee * 100, currency: 'NGN', reference,
-          callback_url: 'https://yakaji-digital-hub-q2nkcp.v2.appdeploy.ai/?affiliate=paystack',
+        method: 'POST', headers: { Authorization: 'Bearer ' + keyCheck.key, 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(10000),
+        body: JSON.stringify({ email: payerEmail, amount: fee * 100, currency: 'NGN', reference,
+          callback_url: buildPaystackCallbackUrl(resolveCallbackOrigin(req), 'affiliate'),
           metadata: { affiliate_user_id: user!.userId, payment_type: 'affiliate_registration' } })
       });
       const result = await response.json() as { status?: boolean; message?: string; data?: { authorization_url?: string; reference?: string } };
@@ -5908,13 +6116,20 @@ export const handler = router({
   }],
   'POST /api/affiliate/paystack/verify': [requireAuth(), async ({ user, body }) => {
     const reference = String((body as { reference?: string }).reference || '').trim();
+    if (!reference) return fail('Missing Paystack reference.');
     const [affiliate] = await db.get<Record<string, unknown>>('affiliates', [user!.userId], { consistent: true });
     if (!affiliate || affiliate.registrationPaymentMethod !== 'Paystack' || affiliate.paymentReference !== reference) return fail('Affiliate registration payment was not found.', 404);
     if (affiliate.registrationPaymentStatus === 'paid') return json({ verified: true, affiliate });
-    const key = await secrets.readSecret('PAYSTACK_SECRET_KEY');
-    const response = await fetch('https://api.paystack.co/transaction/verify/' + encodeURIComponent(reference), { headers: { Authorization: 'Bearer ' + key } });
-    const result = await response.json() as { status?: boolean; data?: { status?: string; amount?: number; currency?: string; reference?: string } };
-    if (!response.ok || !result.status || result.data?.status !== 'success' || result.data.currency !== 'NGN' || Number(result.data.amount) !== 200000 || result.data.reference !== reference) return fail('Paystack has not confirmed this affiliate registration payment.');
+    const keyCheck = await readValidatedPaystackKey();
+    if (!keyCheck.ok) return fail(keyCheck.configured ? keyCheck.reason : 'Paystack verification is not configured.');
+    const { responseOk, payload } = await fetchPaystackTransactionVerify(reference, keyCheck.key);
+    const verified = validatePaystackVerifyResponse({
+      responseOk,
+      payload,
+      expectedReference: reference,
+      expectedAmountNgn: 2000,
+    });
+    if (!verified.ok) return fail('Paystack has not confirmed this affiliate registration payment.');
     const [ok] = await db.tx.update('affiliates', [{ id: user!.userId, record: { registrationPaymentStatus: 'paid', paidAt: new Date().toISOString() }, if: { registrationPaymentStatus: 'pending' } }], { patch: true });
     if (!ok) return fail('Payment was verified but application update needs review. Contact support.', 409);
     const [updated] = await db.get<Record<string, unknown>>('affiliates', [user!.userId], { consistent: true });
@@ -6112,12 +6327,19 @@ export const handler = router({
         return fail('Custom shop cover banners unlock on Starter (₦3,000/month or ₦32,400/year) and above. Shop icon uploads are free on all plans.', 403);
       }
     }
-    if (!b.base64 || !String(b.contentType || '').startsWith('image/')) return fail('Choose a valid image file (PNG, JPG or WebP).');
-    if (b.base64.length > 11200000) return fail('Shop images must be 8MB or smaller.');
+    const cleanBase64 = stripBase64DataPrefix(b.base64);
+    if (!cleanBase64) return fail('Choose a valid photo or image file.');
+    const classified = classifyProductMediaFile({
+      fileName: b.fileName,
+      contentType: b.contentType,
+      base64: cleanBase64,
+    });
+    if (!classified || classified.kind !== 'image') return fail('Choose a valid photo or image file.');
+    if (cleanBase64.length > MAX_IMAGE_BASE64_LENGTH) return fail('Shop images must be 15MB or smaller.');
     const safeName = String(b.fileName || `${kind}-image`).replace(/[^a-zA-Z0-9._-]/g, '_');
     const folder = kind === 'icon' ? 'shop-icons' : 'shop-covers';
     const path = `${folder}/${user!.userId}/${safeId()}-${safeName}`;
-    const [written] = await storage.write([{ path, content: b.base64, contentType: String(b.contentType) }]);
+    const [written] = await storage.write([{ path, content: cleanBase64, contentType: classified.resolvedMime }]);
     if (!written) return fail('Image upload failed. Please try again.', 500);
     const fieldPatch = kind === 'icon' ? { iconPath: path } : { coverPath: path };
     const [saved] = await db.tx.update('vendors', [{
@@ -6172,11 +6394,12 @@ export const handler = router({
       includePrivate: true,
     });
     const [verification] = await db.get<VendorVerificationRecord>('vendor_verifications', [user!.userId], { consistent: true });
-    const names = await secrets.listSecretNames();
+    const keyCheck = await readValidatedPaystackKey();
     return json({
       vendor: hydrated || vendor,
       verification: verification || null,
-      paystackConfigured: names.includes('PAYSTACK_SECRET_KEY'),
+      paystackConfigured: keyCheck.ok,
+      paystackMode: keyCheck.mode,
     });
   }],
   'POST /api/vendor/verification/payment': [requireAuth(), async ({ user, body, req }) => {
@@ -6235,11 +6458,10 @@ export const handler = router({
 
     let authorizationUrl = '';
     if (paymentMethod === 'Paystack') {
-      const names = await secrets.listSecretNames();
-      if (!names.includes('PAYSTACK_SECRET_KEY')) {
-        return fail('Paystack is not configured on this server. Choose Wallet or manual bank transfer, or configure PAYSTACK_SECRET_KEY.');
+      const keyCheck = await readValidatedPaystackKey();
+      if (!keyCheck.ok) {
+        return fail(keyCheck.configured ? keyCheck.reason : 'Paystack is not configured on this server. Choose Wallet or manual bank transfer, or configure PAYSTACK_SECRET_KEY.');
       }
-      const key = await secrets.readSecret('PAYSTACK_SECRET_KEY');
       const payerEmail = String(vendor.email || user!.email || '').trim();
       if (!payerEmail || !isValidEmail(payerEmail)) {
         return fail('A valid vendor email address is required to pay with Paystack.');
@@ -6247,13 +6469,14 @@ export const handler = router({
       const callbackOrigin = resolveCallbackOrigin(req);
       const response = await fetch('https://api.paystack.co/transaction/initialize', {
         method: 'POST',
-        headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+        headers: { Authorization: 'Bearer ' + keyCheck.key, 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(10000),
         body: JSON.stringify({
           email: payerEmail,
           amount: feeBreakdown.amountKobo,
           currency: 'NGN',
           reference,
-          callback_url: `${callbackOrigin}/?vendor_verify=paystack`,
+          callback_url: buildPaystackCallbackUrl(callbackOrigin, 'vendor_verify'),
           metadata: {
             vendor_id: user!.userId,
             shop_name: String(vendor.shopName || ''),
@@ -6370,24 +6593,16 @@ export const handler = router({
     if (verification.paymentStatus === 'paid') {
       return json({ verified: true, verification });
     }
-    const key = await secrets.readSecret('PAYSTACK_SECRET_KEY');
-    if (!key) return fail('Paystack is not configured on the server.', 500);
-    const response = await fetch('https://api.paystack.co/transaction/verify/' + encodeURIComponent(reference), {
-      headers: { Authorization: 'Bearer ' + key },
+    const keyCheck = await readValidatedPaystackKey();
+    if (!keyCheck.ok) return fail(keyCheck.configured ? keyCheck.reason : 'Paystack is not configured on the server.', 500);
+    const { responseOk, payload } = await fetchPaystackTransactionVerify(reference, keyCheck.key);
+    const verified = validatePaystackVerifyResponse({
+      responseOk,
+      payload,
+      expectedReference: reference,
+      expectedAmountNgn: Number(verification.feeAmount || 0),
     });
-    const result = await response.json() as {
-      status?: boolean;
-      data?: { status?: string; amount?: number; currency?: string; reference?: string };
-    };
-    const expectedKobo = Math.round(Number(verification.feeAmount || 0) * 100);
-    if (
-      !response.ok ||
-      !result.status ||
-      result.data?.status !== 'success' ||
-      result.data.currency !== 'NGN' ||
-      Number(result.data.amount) !== expectedKobo ||
-      result.data.reference !== reference
-    ) {
+    if (!verified.ok) {
       return fail('Paystack has not confirmed the full shop verification payment.');
     }
     const now = new Date().toISOString();
@@ -6436,17 +6651,27 @@ export const handler = router({
     };
     const kind = b.kind === 'cac' ? 'cac' : b.kind === 'national_id' ? 'national_id' : '';
     if (!kind) return fail('Specify whether you are uploading a CAC certificate or National ID card.');
-    const contentType = String(b.contentType || '').trim().toLowerCase();
-    const allowedMime = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'application/pdf'];
-    if (!b.base64 || !allowedMime.includes(contentType)) {
-      return fail('Upload a valid PNG, JPG, WebP image or PDF document.');
+    const cleanBase64 = stripBase64DataPrefix(b.base64);
+    if (!cleanBase64) return fail('Upload a valid image or PDF document.');
+    const rawMime = String(b.contentType || '').trim().toLowerCase();
+    const isPdf = rawMime === 'application/pdf' || /\.pdf$/i.test(String(b.fileName || '')) || cleanBase64.startsWith('JVBERi0');
+    const classified = isPdf
+      ? null
+      : classifyProductMediaFile({
+          fileName: b.fileName,
+          contentType: b.contentType,
+          base64: cleanBase64,
+        });
+    const contentType = isPdf ? 'application/pdf' : classified?.kind === 'image' ? classified.resolvedMime : '';
+    if (!contentType) {
+      return fail('Upload a valid image or PDF document.');
     }
-    if (b.base64.length > 11200000) {
-      return fail('Verification documents must be 8MB or smaller.');
+    if (cleanBase64.length > MAX_IMAGE_BASE64_LENGTH) {
+      return fail('Verification documents must be 15MB or smaller.');
     }
     const safeName = String(b.fileName || `${kind}-document`).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
     const storagePath = `vendor-kyc/${user!.userId}/${kind}-${safeId()}-${safeName}`;
-    const [written] = await storage.write([{ path: storagePath, content: b.base64, contentType }]);
+    const [written] = await storage.write([{ path: storagePath, content: cleanBase64, contentType }]);
     if (!written) return fail('Could not store verification document. Please try again.', 500);
 
     const now = new Date().toISOString();
@@ -6894,30 +7119,31 @@ export const handler = router({
     if (topup.paymentMethod === 'Paystack') {
       const reference = String(topup.paystackReference || '').trim();
       if (!reference) return fail('This Paystack top-up has no transaction reference. Contact support.');
-      const names = await secrets.listSecretNames();
-      if (!names.includes('PAYSTACK_SECRET_KEY')) return fail('Paystack verification is not configured. No wallet credit was applied.');
-      const key = await secrets.readSecret('PAYSTACK_SECRET_KEY');
-      let response: Response;
-      let result: { status?: boolean; message?: string; data?: { status?: string; amount?: number; currency?: string; reference?: string } };
+      const keyCheck = await readValidatedPaystackKey();
+      if (!keyCheck.ok) return fail(keyCheck.configured ? keyCheck.reason : 'Paystack verification is not configured. No wallet credit was applied.');
+      let responseOk = false;
+      let payload: PaystackVerificationApiPayload | null = null;
       try {
-        response = await fetch('https://api.paystack.co/transaction/verify/' + encodeURIComponent(reference), {
-          headers: { Authorization: 'Bearer ' + key }
-        });
-        result = await response.json() as typeof result;
+        ({ responseOk, payload } = await fetchPaystackTransactionVerify(reference, keyCheck.key));
       } catch {
         return fail('Could not reach Paystack to verify this payment. The top-up remains pending and no wallet credit was applied.');
       }
-      if (!response.ok || !result.status) return fail(result.message || 'Paystack could not verify this transaction. The wallet remains unchanged.');
-      const payment = result.data;
-      if (payment?.status !== 'success') {
-        return json({
-          confirmed: false,
-          pending: true,
-          gatewayStatus: payment?.status || 'unknown',
-          message: 'Paystack has not confirmed a successful payment yet. The request remains pending and the customer wallet has not been credited.'
-        });
-      }
-      if (payment.currency !== 'NGN' || Number(payment.amount) !== Math.round(Number(topup.total) * 100) || payment.reference !== reference) {
+      if (!responseOk || !payload?.status) return fail(payload?.message || 'Paystack could not verify this transaction. The wallet remains unchanged.');
+      const verified = validatePaystackVerifyResponse({
+        responseOk,
+        payload,
+        expectedReference: reference,
+        expectedAmountNgn: Number(topup.total || 0),
+      });
+      if (!verified.ok) {
+        if (verified.pending || verified.gatewayStatus !== 'success') {
+          return json({
+            confirmed: false,
+            pending: true,
+            gatewayStatus: verified.gatewayStatus,
+            message: 'Paystack has not confirmed a successful payment yet. The request remains pending and the customer wallet has not been credited.'
+          });
+        }
         return fail('Paystack payment details do not match this wallet request. No wallet credit was applied. Please investigate the reference.');
       }
       try { await completeWalletTopup({ ...topup, id: params.id }, user!.userId); }
@@ -7427,10 +7653,17 @@ export const handler = router({
   }],
   'POST /api/profile/avatar': [requireAuth(), async ({ user, body }) => {
     const b = body as { fileName?: string; contentType?: string; base64?: string };
-    if (!b.base64 || !String(b.contentType || '').startsWith('image/')) return fail('Choose a valid profile picture.');
-    if (b.base64.length > 11200000) return fail('Profile pictures must be 8MB or smaller.');
+    const cleanBase64 = stripBase64DataPrefix(b.base64);
+    if (!cleanBase64) return fail('Choose a valid profile picture.');
+    const classified = classifyProductMediaFile({
+      fileName: b.fileName,
+      contentType: b.contentType,
+      base64: cleanBase64,
+    });
+    if (!classified || classified.kind !== 'image') return fail('Choose a valid profile picture.');
+    if (cleanBase64.length > MAX_IMAGE_BASE64_LENGTH) return fail('Profile pictures must be 15MB or smaller.');
     const path = 'profile-photos/' + user!.userId + '/' + safeId() + '-' + String(b.fileName || 'profile-image').replace(/[^a-zA-Z0-9._-]/g, '_');
-    const [ok] = await storage.write([{ path, content: b.base64, contentType: String(b.contentType) }]);
+    const [ok] = await storage.write([{ path, content: cleanBase64, contentType: classified.resolvedMime }]);
     if (!ok) return fail('Profile picture upload failed. Please try again.', 500);
     const [existing] = await db.get<Record<string, unknown>>('profiles', [user!.userId]);
     if (existing) await db.tx.update('profiles', [{ id: user!.userId, record: { avatarPath: path, updatedAt: new Date().toISOString() } }], { patch: true });
@@ -7450,8 +7683,19 @@ export const handler = router({
         hasPermission(adminCtx, 'marketing', 'create'))
     );
     if (!vendor && !isMediaAdmin) return fail('Only approved vendors and authorized administrators can upload product media.', 403);
-    if (!b.base64 || !b.contentType || (!b.contentType.startsWith('image/') && !b.contentType.startsWith('video/'))) return fail('Choose a valid image or video file.');
-    if (!isMediaAdmin && vendor && b.contentType.startsWith('video/')) {
+    const cleanBase64 = stripBase64DataPrefix(b.base64);
+    if (!cleanBase64) return fail('Choose a valid photo or video file.');
+    const classified = classifyProductMediaFile({
+      fileName: b.fileName,
+      contentType: b.contentType,
+      base64: cleanBase64,
+    });
+    if (!classified) return fail('Choose a valid photo or video file.');
+    const maxLen = classified.kind === 'video' ? MAX_VIDEO_BASE64_LENGTH : MAX_IMAGE_BASE64_LENGTH;
+    if (cleanBase64.length > maxLen) {
+      return fail(classified.kind === 'video' ? 'Each video must be 35MB or smaller.' : 'Each photo must be 15MB or smaller.');
+    }
+    if (!isMediaAdmin && vendor && classified.kind === 'video') {
       const entitlements = getVendorEntitlements({
         status: String(vendor.status || ''),
         isVerified: Boolean(vendor.isVerified),
@@ -7463,10 +7707,10 @@ export const handler = router({
       }
     }
     const path = 'market-media/' + user!.userId + '/' + safeId() + '-' + String(b.fileName || 'upload').replace(/[^a-zA-Z0-9._-]/g, '_');
-    const [ok] = await storage.write([{ path, content: b.base64, contentType: b.contentType }]);
+    const [ok] = await storage.write([{ path, content: cleanBase64, contentType: classified.resolvedMime }]);
     if (!ok) return fail('Media upload failed. Please try again.', 500);
     const [signed] = await storage.url([path]);
-    return json({ path, url: signed.url });
+    return json({ path, url: signed.url, kind: classified.kind, contentType: classified.resolvedMime });
   }],
 
   'GET /api/admin/users': [requireAdminPermission('customers', 'view'), async () => {
@@ -8471,33 +8715,34 @@ export const handler = router({
     } else if (methodKind === 'paystack') {
       const reference = String((existing as Record<string, unknown>).paystackReference || '').trim();
       if (!reference) return fail('This Paystack order has no transaction reference. Do not confirm it manually; contact support.');
-      const names = await secrets.listSecretNames();
-      if (!names.includes('PAYSTACK_SECRET_KEY')) return fail('Paystack verification is not configured. The order remains unpaid.');
-      const key = await secrets.readSecret('PAYSTACK_SECRET_KEY');
-      let response: Response;
-      let result: { status?: boolean; message?: string; data?: { status?: string; amount?: number; fees?: number; currency?: string; reference?: string } };
+      const keyCheck = await readValidatedPaystackKey();
+      if (!keyCheck.ok) return fail(keyCheck.configured ? keyCheck.reason : 'Paystack verification is not configured. The order remains unpaid.');
+      let responseOk = false;
+      let payload: PaystackVerificationApiPayload | null = null;
       try {
-        response = await fetch('https://api.paystack.co/transaction/verify/' + encodeURIComponent(reference), {
-          headers: { Authorization: 'Bearer ' + key }
-        });
-        result = await response.json() as typeof result;
+        ({ responseOk, payload } = await fetchPaystackTransactionVerify(reference, keyCheck.key));
       } catch {
         return fail('Could not reach Paystack to verify this order. It remains unpaid; no payment confirmation was recorded.');
       }
-      if (!response.ok || !result.status) return fail(result.message || 'Paystack could not verify this order. It remains unpaid.');
-      const payment = result.data;
-      if (payment?.status !== 'success') {
-        return json({
-          updated: false,
-          pending: true,
-          gatewayStatus: payment?.status || 'unknown',
-          message: 'Paystack has not confirmed successful payment. This order remains pending payment; no paid status or notifications were issued.'
-        });
-      }
-      if (payment.currency !== 'NGN' || Number(payment.amount) !== Math.round(Number(existing.total) * 100) || payment.reference !== reference) {
+      if (!responseOk || !payload?.status) return fail(payload?.message || 'Paystack could not verify this order. It remains unpaid.');
+      const verified = validatePaystackVerifyResponse({
+        responseOk,
+        payload,
+        expectedReference: reference,
+        expectedAmountNgn: Number(existing.total || 0),
+      });
+      if (!verified.ok) {
+        if (verified.pending || verified.gatewayStatus !== 'success') {
+          return json({
+            updated: false,
+            pending: true,
+            gatewayStatus: verified.gatewayStatus,
+            message: 'Paystack has not confirmed successful payment. This order remains pending payment; no paid status or notifications were issued.'
+          });
+        }
         return fail('Paystack payment details do not match this order total, currency or reference. The order remains unpaid. Please investigate.');
       }
-      paymentGatewayFee = Math.max(0, Number(payment.fees || 0) / 100);
+      paymentGatewayFee = verified.gatewayFeeNgn;
       paymentGatewayFeeSource = 'Paystack verified transaction';
     } else if (methodKind !== 'bank' && methodKind !== 'crypto') {
       return fail('This payment method cannot be manually overridden here. Use its official verification process. The order remains unpaid.');
@@ -9778,14 +10023,15 @@ export const handler = router({
     });
   }],
 
-  'GET /api/admin/multi/admins': [requirePrimaryOwner('view all marketplace administrators'), async () => {
+  'GET /api/admin/multi/admins': [requirePrimaryOwner('view all marketplace administrators'), async ({ query }) => {
     await ensureMultiAdminBootstrapped();
     const [accounts, roles] = await Promise.all([
       listCollection<AdminAccountRecord>(COLLECTION_ADMIN_ACCOUNTS),
       getAllAdminRoles(),
     ]);
+    const includeRemoved = String(query.includeRemoved || '') === '1';
     const roleMap = new Map(roles.map((r) => [r.id, r]));
-    const sanitized = accounts
+    const sanitizedAll = accounts
       .map((acc) => {
         const isOwner = isPrimaryOwnerIdentity(acc);
         const role = roleMap.get(acc.roleId);
@@ -9807,7 +10053,13 @@ export const handler = router({
         if (b.isPrimaryOwner) return 1;
         return b.createdAt.localeCompare(a.createdAt);
       });
-    return json({ administrators: sanitized });
+    const activeTeam = sanitizedAll.filter((acc) => acc.status !== 'removed');
+    const removedTeam = sanitizedAll.filter((acc) => acc.status === 'removed');
+    return json({
+      administrators: includeRemoved ? sanitizedAll : activeTeam,
+      removedAdministrators: removedTeam,
+      removedCount: removedTeam.length,
+    });
   }],
 
   'POST /api/admin/multi/admins': [requirePrimaryOwner('appoint a new administrator'), async ({ body, adminContext, req }) => {
@@ -9988,6 +10240,7 @@ export const handler = router({
     await ensureMultiAdminBootstrapped();
     const [target] = await db.get<AdminAccountRecord>(COLLECTION_ADMIN_ACCOUNTS, [params.id], { consistent: true });
     if (!target) return fail('Administrator not found.', 404);
+    if (target.status === 'removed') return fail('Removed administrators cannot be edited.', 409);
 
     const guard = assertCanManageAdminTarget(adminContext!, target, 'change_permissions');
     if (!guard.ok) return fail(guard.error, guard.statusCode);
@@ -10144,7 +10397,7 @@ export const handler = router({
       id: params.id,
       record: {
         status: 'removed',
-        removedAt: now,
+        removedAt: target.removedAt || now,
         sessionVersion: nextVersion,
         updatedAt: now,
       },
@@ -10156,6 +10409,9 @@ export const handler = router({
       record: { role: 'customer', updatedAt: now },
     }], { patch: true }).catch(() => {});
 
+    // Remove admin notification preferences so removed admin stops receiving operational alerts
+    await db.delete(COLLECTION_ADMIN_NOTIFICATION_PREFS, [params.id]).catch(() => {});
+
     // Revoke any pending invitations for this admin
     const invites = await listCollection<AdminInvitationRecord>(COLLECTION_ADMIN_INVITATIONS);
     for (const inv of invites.filter((i) => i.adminId === params.id && i.status === 'pending')) {
@@ -10165,17 +10421,19 @@ export const handler = router({
       }], { patch: true }).catch(() => {});
     }
 
-    await recordAdminActivity({
-      actor: adminContext!,
-      actionPerformed: 'admin_removed',
-      category: 'administrators',
-      targetType: 'admin_account',
-      targetId: params.id,
-      summary: `Permanently removed administrator ${target.fullName} (${target.email}). Access and active sessions revoked immediately.`,
-      previousState: { status: target.status, roleName: target.roleName },
-      updatedState: { status: 'removed' },
-      req,
-    });
+    if (target.status !== 'removed') {
+      await recordAdminActivity({
+        actor: adminContext!,
+        actionPerformed: 'admin_removed',
+        category: 'administrators',
+        targetType: 'admin_account',
+        targetId: params.id,
+        summary: `Removed administrator ${target.fullName} (${target.email}). Access and active sessions revoked immediately.`,
+        previousState: { status: target.status, roleName: target.roleName },
+        updatedState: { status: 'removed' },
+        req,
+      });
+    }
 
     return json({ removed: true, message: `${target.fullName} has been removed and their access is revoked.` });
   }],

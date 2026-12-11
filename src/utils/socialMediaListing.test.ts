@@ -54,15 +54,31 @@ test('sanitizeSocialMediaDetails cleans paths, caps screenshots, and drops unsaf
   assert.deepEqual(cleaned.transferFeatures, ['Original Email (OG) Included', '2FA Reset Ready']);
 });
 
-test('validateSocialMediaListingForPublish requires platform and valid link only for Social Media category', () => {
+test('validateSocialMediaListingForPublish keeps social link and second-step details optional', () => {
   assert.deepEqual(validateSocialMediaListingForPublish('Digital Products', null), { ok: true });
+  assert.deepEqual(validateSocialMediaListingForPublish('Social Media', null), { ok: true });
 
-  const invalid = validateSocialMediaListingForPublish('Social Media', {
+  const withoutLink = validateSocialMediaListingForPublish('Social Media', {
     ...createDefaultSocialMediaDetails(),
-    platform: 'instagram',
+    platform: 'tiktok',
     accountLink: '',
   });
-  assert.equal(invalid.ok, false);
+  assert.deepEqual(withoutLink, { ok: true });
+
+  const otherWithoutNameOrLink = validateSocialMediaListingForPublish('Social Media', {
+    ...createDefaultSocialMediaDetails(),
+    platform: 'other',
+    customPlatformName: '',
+    accountLink: '',
+  });
+  assert.deepEqual(otherWithoutNameOrLink, { ok: true });
+
+  const invalidPlatform = validateSocialMediaListingForPublish('Social Media', {
+    ...createDefaultSocialMediaDetails(),
+    platform: 'invalid_network' as never,
+    accountLink: '',
+  });
+  assert.equal(invalidPlatform.ok, false);
 
   const valid = validateSocialMediaListingForPublish('Social Media', {
     ...createDefaultSocialMediaDetails(),
@@ -81,5 +97,15 @@ test('validateSocialMediaListingForPublish requires platform and valid link only
       monetized: true,
     }),
     'YouTube · 48K Subscribers · Monetized'
+  );
+  assert.equal(
+    summarizeSocialMediaBadge({
+      ...createDefaultSocialMediaDetails(),
+      platform: 'tiktok',
+      accountLink: '',
+      followersCount: '',
+      monetized: false,
+    }),
+    'TikTok · Account / Page'
   );
 });

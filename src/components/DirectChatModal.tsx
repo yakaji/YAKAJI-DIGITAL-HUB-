@@ -18,6 +18,7 @@ import {
   formatAudioDuration,
   type ChatAttachment,
 } from '../utils/notificationAndChat';
+import { readFileToBase64 } from '../utils/fileBase64';
 import { useSpeechDictation } from '../hooks/useSpeechDictation';
 import { DictateComposerButton, DictationStatusBar } from './DictateComposerButton';
 
@@ -71,15 +72,7 @@ interface DirectChatModalProps {
 }
 
 async function fileOrBlobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result || '');
-      resolve(result.split(',')[1] || '');
-    };
-    reader.onerror = () => reject(new Error('Could not read the selected media file.'));
-    reader.readAsDataURL(blob);
-  });
+  return readFileToBase64(blob);
 }
 
 function getAudioDurationFromFile(file: Blob): Promise<number | undefined> {
@@ -595,9 +588,9 @@ export function DirectChatModal({
                 multiple
                 hidden
                 onChange={(e) => {
-                  const files = e.target.files;
-                  void handleFilesSelected(files, 'image').finally(() => {
-                    e.target.value = '';
+                  const input = e.currentTarget;
+                  void handleFilesSelected(input.files, 'image').finally(() => {
+                    input.value = '';
                   });
                 }}
               />
@@ -607,9 +600,9 @@ export function DirectChatModal({
                 accept="video/mp4,video/webm,video/quicktime,video/*"
                 hidden
                 onChange={(e) => {
-                  const files = e.target.files;
-                  void handleFilesSelected(files, 'video').finally(() => {
-                    e.target.value = '';
+                  const input = e.currentTarget;
+                  void handleFilesSelected(input.files, 'video').finally(() => {
+                    input.value = '';
                   });
                 }}
               />
@@ -619,9 +612,9 @@ export function DirectChatModal({
                 accept="audio/*"
                 hidden
                 onChange={(e) => {
-                  const files = e.target.files;
-                  void handleFilesSelected(files, 'audio').finally(() => {
-                    e.target.value = '';
+                  const input = e.currentTarget;
+                  void handleFilesSelected(input.files, 'audio').finally(() => {
+                    input.value = '';
                   });
                 }}
               />

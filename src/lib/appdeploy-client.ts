@@ -1411,7 +1411,12 @@ export type AdminNotificationPrefRow = {
 export const multiAdminApi = {
   getMe: () => request<{ adminProfile: ResolvedAdminContext }>('GET', '/api/admin/multi/me'),
   getOverview: () => request<OwnerOverviewResponse>('GET', '/api/admin/multi/overview'),
-  listAdmins: () => request<{ administrators: AdminAccountRecord[] }>('GET', '/api/admin/multi/admins'),
+  listAdmins: () =>
+    request<{
+      administrators: AdminAccountRecord[];
+      removedAdministrators?: AdminAccountRecord[];
+      removedCount?: number;
+    }>('GET', '/api/admin/multi/admins'),
   createAdmin: (payload: {
     fullName: string;
     email: string;

@@ -29,6 +29,10 @@ import {
   Wallet
 } from 'lucide-react';
 import { ShopAvatar, ShopCoverBanner } from './ShopDirectoryView';
+import {
+  PRODUCT_MEDIA_ALL_ACCEPT,
+  PRODUCT_MEDIA_IMAGE_ONLY_ACCEPT,
+} from '../utils/mediaUpload';
 import { VerifiedShopBadge } from './VerifiedShopBadge';
 import { VendorAnnouncementPanel } from './VendorAnnouncementPanel';
 import { VendorVerificationWizard } from './VendorVerificationWizard';
@@ -1284,13 +1288,13 @@ export function VendorDashboard({
                       type="file"
                       multiple
                       disabled={productLimitReached}
-                      accept={isAdmin || entitlements.allowProductVideos ? 'image/*,video/mp4,video/webm,video/quicktime' : 'image/*'}
+                      accept={isAdmin || entitlements.allowProductVideos ? PRODUCT_MEDIA_ALL_ACCEPT : PRODUCT_MEDIA_IMAGE_ONLY_ACCEPT}
                       onChange={e => setSelectedFiles(Array.from(e.target.files || []))}
                     />
                     <small>
-                      {entitlements.planName}: up to {entitlements.maxProductImages} images (max 8MB each)
+                      {entitlements.planName}: up to {entitlements.maxProductImages} photos of any format (max 15MB each)
                       {isAdmin || entitlements.allowProductVideos
-                        ? ' and promo videos up to 30MB each.'
+                        ? ' and promo videos up to 35MB each.'
                         : ' · Promo video uploads unlock on Plus (₦5,000/mo).'}
                     </small>
                     {selectedFiles.length > 0 && <b>{selectedFiles.length} new file(s) selected</b>}
@@ -2186,12 +2190,18 @@ export function VendorDashboard({
                         <span>{shopMediaBusy === 'cover' ? 'Uploading cover...' : vendor.coverUrl ? 'Change cover image' : 'Upload cover image'}</span>
                         <input
                           type="file"
-                          accept="image/*"
+                          accept={PRODUCT_MEDIA_IMAGE_ONLY_ACCEPT}
                           disabled={Boolean(shopMediaBusy)}
                           onChange={(e) => {
-                            const file = e.target.files?.[0];
-                            e.target.value = '';
-                            if (file) void uploadVendorShopMedia('cover', file);
+                            const input = e.currentTarget;
+                            const file = input.files?.[0];
+                            if (file) {
+                              void uploadVendorShopMedia('cover', file).finally(() => {
+                                input.value = '';
+                              });
+                            } else {
+                              input.value = '';
+                            }
                           }}
                         />
                       </label>
@@ -2213,7 +2223,7 @@ export function VendorDashboard({
                   <div className="shop-media-card-head">
                     <div>
                       <b>Shop icon / logo</b>
-                      <small>Square brand avatar displayed on your storefront, cards, and product pages (JPG, PNG or WebP · up to 8MB)</small>
+                      <small>Square brand avatar displayed on your storefront, cards, and product pages (Any photo format · up to 15MB)</small>
                     </div>
                   </div>
                   <div className="shop-icon-preview-row">
@@ -2224,12 +2234,18 @@ export function VendorDashboard({
                         <span>{shopMediaBusy === 'icon' ? 'Uploading icon...' : vendor.iconUrl ? 'Change shop icon' : 'Upload shop icon'}</span>
                         <input
                           type="file"
-                          accept="image/*"
+                          accept={PRODUCT_MEDIA_IMAGE_ONLY_ACCEPT}
                           disabled={Boolean(shopMediaBusy)}
                           onChange={(e) => {
-                            const file = e.target.files?.[0];
-                            e.target.value = '';
-                            if (file) void uploadVendorShopMedia('icon', file);
+                            const input = e.currentTarget;
+                            const file = input.files?.[0];
+                            if (file) {
+                              void uploadVendorShopMedia('icon', file).finally(() => {
+                                input.value = '';
+                              });
+                            } else {
+                              input.value = '';
+                            }
                           }}
                         />
                       </label>

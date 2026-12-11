@@ -423,17 +423,11 @@ export function validateSocialMediaListingForPublish(
   if (String(category || '').trim().toLowerCase() !== 'social media') {
     return { ok: true };
   }
-  if (!details || !PLATFORM_IDS.has(details.platform)) {
-    return { ok: false, error: 'Select the popular social media platform you are selling.' };
+  if (!details) {
+    return { ok: true };
   }
-  if (details.platform === 'other' && !String(details.customPlatformName || '').trim()) {
-    return { ok: false, error: 'Enter the social platform name.' };
-  }
-  if (!details.accountLink || !sanitizeSocialAccountUrl(details.accountLink)) {
-    return {
-      ok: false,
-      error: `Enter a valid ${getSocialPlatformMeta(details.platform, details.customPlatformName).name} profile, channel, or group link (starting with https://).`,
-    };
+  if (details.platform && !PLATFORM_IDS.has(details.platform)) {
+    return { ok: false, error: 'Select a valid social media platform.' };
   }
   return { ok: true };
 }

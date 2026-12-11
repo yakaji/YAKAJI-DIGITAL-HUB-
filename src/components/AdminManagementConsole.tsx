@@ -11,6 +11,7 @@ import {
   KeyRound,
   Lock,
   Mail,
+  Plus,
   RefreshCw,
   Search,
   Send,
@@ -27,6 +28,7 @@ import {
   multiAdminApi,
   type AdminNotificationPrefRow,
 } from '../lib/appdeploy-client';
+import { suggestAdminUsername } from '../utils/adminDashboardNav';
 import {
   ADMIN_NOTIFICATION_EVENT_META,
   PERMISSION_ACTIONS,
@@ -56,6 +58,9 @@ type AdminManagementConsoleProps = {
   onError: (msg: string) => void;
 };
 
+type PrimaryConsoleTab = 'all' | 'add' | 'roles' | 'notifications' | 'logs';
+type TeamStatusFilter = 'all' | 'active' | 'invited' | 'suspended' | 'removed';
+
 type ConfirmDialogState =
   | null
   | {
@@ -66,6 +71,14 @@ type ConfirmDialogState =
       confirmLabel: string;
       reasonRequired?: boolean;
     };
+
+function normalizePrimaryTab(tab: MultiAdminTab): PrimaryConsoleTab {
+  if (tab === 'add') return 'add';
+  if (tab === 'roles' || tab === 'permissions') return 'roles';
+  if (tab === 'notifications' || tab === 'security') return 'notifications';
+  if (tab === 'logs') return 'logs';
+  return 'all';
+}
 
 function PermissionMatrixGrid({
   matrix,
@@ -217,6 +230,7 @@ export function AdminManagementConsole({
   const [busy, setBusy] = useState(false);
 
   const [admins, setAdmins] = useState<AdminAccountRecord[]>([]);
+  const [removedAdmins, setRemovedAdmins] = useState<AdminAccountRecord[]>([]);
   const [roles, setRoles] = useState<AdminRoleRecord[]>([]);
   const [invitations, setInvitations] = useState<Array<Omit<AdminInvitationRecord, 'tokenHash'>>>([]);
   const [activityLogs, setActivityLogs] = useState<AdminActivityLogRecord[]>([]);
@@ -226,16 +240,24 @@ export function AdminManagementConsole({
     Array<{ key: AdminNotificationEventType; label: string; category: PermissionCategory }>
   >([]);
 
-  // Search & filters
+  // Team list filters
+  const [teamFilter, setTeamFilter] = useState<TeamStatusFilter>('all');
   const [adminSearch, setAdminSearch] = useState('');
   const [adminRoleFilter, setAdminRoleFilter] = useState('all');
+
+  // Audit log filters
   const [logSearch, setLogSearch] = useState('');
   const [logAdminFilter, setLogAdminFilter] = useState('all');
   const [logCategoryFilter, setLogCategoryFilter] = useState('all');
   const [expandedLogIds, setExpandedLogIds] = useState<Record<string, boolean>>({});
-  const [inviteStatusFilter, setInviteStatusFilter] = useState<'all' | 'pending' | 'accepted' | 'revoked'>('all');
+
+  // Roles & permissions sub-view
+  const [rolesMode, setRolesMode] = useState<'roles' | 'overrides'>('roles');
+  const [showRoleEditor, setShowRoleEditor] = useState(false);
 
   // Add New Administrator form state
+  const [usernameEditedManually, setUsernameEditedManually] = useState(false);
+  const [showAdvancedAdd, setShowAdvancedAdd] = useState(false);
   const [addForm, setAddForm] = useState({
     fullName: '',
     email: '',
@@ -257,7 +279,7 @@ export function AdminManagementConsole({
     emailed?: boolean;
   } | null>(null);
 
-  // Edit Administrator drawer/modal
+  // Edit Administrator modal
   const [editingAdmin, setEditingAdmin] = useState<AdminAccountRecord | null>(null);
   const [editAdminForm, setEditAdminForm] = useState({
     fullName: '',
@@ -279,14 +301,13 @@ export function AdminManagementConsole({
   });
   const [roleMatrix, setRoleMatrix] = useState<AdminPermissionMatrix>(() => createEmptyPermissionMatrix(false));
 
-  // Dedicated Permission Matrix tab target
-  const [permTargetType, setPermTargetType] = useState<'role' | 'admin'>('role');
-  const [permTargetId, setPermTargetId] = useState('full_access_admin');
+  // Individual Admin Permission Overrides editor
+  const [permTargetAdminId, setPermTargetAdminId] = useState('');
   const [permTargetMatrix, setPermTargetMatrix] = useState<AdminPermissionMatrix>(() =>
     createEmptyPermissionMatrix(false)
   );
 
-  // Confirmation modal for destructive operations
+  // Confirmation modal
   const [confirmModal, setConfirmModal] = useState<ConfirmDialogState>(null);
   const [confirmReason, setConfirmReason] = useState('');
 
@@ -295,6 +316,16 @@ export function AdminManagementConsole({
   const [twoFaSecret, setTwoFaSecret] = useState('');
   const [twoFaOtpUri, setTwoFaOtpUri] = useState('');
   const [twoFaVerifyCode, setTwoFaVerifyCode] = useState('');
+
+  const primaryTab = normalizePrimaryTab(activeTab);
+
+  // Sync sub-filters when caller jumps to legacy tab IDs (e.g. 'suspended', 'invitations', 'permissions')
+  useEffect(() => {
+    if (activeTab === 'suspended') setTeamFilter('suspended');
+    else if (activeTab === 'invitations') setTeamFilter('invited');
+    else if (activeTab === 'all' && teamFilter === 'removed') setTeamFilter('all');
+    if (activeTab === 'permissions') setRolesMode('overrides');
+  }, [activeTab]);
 
   async function loadAllData() {
     setLoading(true);
@@ -307,9 +338,13 @@ export function AdminManagementConsole({
         multiAdminApi.listLoginEvents(),
         multiAdminApi.getNotificationPrefs(),
       ]);
-      const loadedAdmins = adminsRes.data?.administrators || [];
+      const loadedAdmins = (adminsRes.data?.administrators || []).filter((a) => a.status !== 'removed');
+      const loadedRemoved =
+        adminsRes.data?.removedAdministrators ||
+        (adminsRes.data?.administrators || []).filter((a) => a.status === 'removed');
       const loadedRoles = rolesRes.data?.roles || [];
       setAdmins(loadedAdmins);
+      setRemovedAdmins(loadedRemoved);
       setRoles(loadedRoles);
       setInvitations(invitesRes.data?.invitations || []);
       setActivityLogs(logsRes.data?.logs || []);
@@ -317,7 +352,6 @@ export function AdminManagementConsole({
       setNotifPrefs(prefsRes.data?.preferences || []);
       setNotifMeta(prefsRes.data?.eventMeta || []);
 
-      // Keep addForm matrix synced with chosen base role when overrides disabled
       const selectedBase = loadedRoles.find((r) => r.id === addForm.roleId);
       if (selectedBase && !addForm.useCustomOverrides) {
         setAddMatrix(normalizePermissionMatrix(selectedBase.permissions, false));
@@ -333,47 +367,57 @@ export function AdminManagementConsole({
     void loadAllData();
   }, []);
 
-  // Sync dedicated Permission Matrix editor whenever selection or datasets change
+  // Keep Individual Admin Permission Overrides matrix synced
   useEffect(() => {
-    if (permTargetType === 'role') {
-      const role = roles.find((r) => r.id === permTargetId) || roles.find((r) => !r.isOwnerRole) || roles[0];
-      if (role) {
-        if (role.id !== permTargetId) setPermTargetId(role.id);
-        setPermTargetMatrix(normalizePermissionMatrix(role.permissions, role.isOwnerRole));
-      }
+    const nonOwners = admins.filter((a) => !a.isPrimaryOwner);
+    const adm = nonOwners.find((a) => a.id === permTargetAdminId) || nonOwners[0];
+    if (adm) {
+      if (adm.id !== permTargetAdminId) setPermTargetAdminId(adm.id);
+      setPermTargetMatrix(normalizePermissionMatrix(adm.effectivePermissions, false));
     } else {
-      const adm = admins.find((a) => a.id === permTargetId) || admins.find((a) => !a.isPrimaryOwner) || admins[0];
-      if (adm) {
-        if (adm.id !== permTargetId) setPermTargetId(adm.id);
-        setPermTargetMatrix(
-          normalizePermissionMatrix(adm.effectivePermissions, adm.isPrimaryOwner)
-        );
-      }
+      setPermTargetAdminId('');
+      setPermTargetMatrix(createEmptyPermissionMatrix(false));
     }
-  }, [permTargetType, permTargetId, roles, admins]);
+  }, [permTargetAdminId, admins]);
 
   const nonOwnerRoles = useMemo(() => roles.filter((r) => !r.isOwnerRole), [roles]);
 
-  const filteredAdmins = useMemo(() => {
+  const inviteByAdminId = useMemo(() => {
+    const map = new Map<string, Omit<AdminInvitationRecord, 'tokenHash'>>();
+    for (const inv of invitations) {
+      if (!map.has(inv.adminId) || inv.status === 'pending') {
+        map.set(inv.adminId, inv);
+      }
+    }
+    return map;
+  }, [invitations]);
+
+  const activeCount = useMemo(
+    () => admins.filter((a) => a.status === 'active').length,
+    [admins]
+  );
+  const invitedCount = useMemo(
+    () => admins.filter((a) => a.status === 'invited').length,
+    [admins]
+  );
+  const suspendedCount = useMemo(
+    () => admins.filter((a) => a.status === 'suspended').length,
+    [admins]
+  );
+
+  const visibleTeamList = useMemo(() => {
+    const source = teamFilter === 'removed' ? removedAdmins : admins;
     const q = adminSearch.trim().toLowerCase();
-    return admins.filter((a) => {
+    return source.filter((a) => {
+      if (teamFilter === 'active' && a.status !== 'active') return false;
+      if (teamFilter === 'invited' && a.status !== 'invited') return false;
+      if (teamFilter === 'suspended' && a.status !== 'suspended') return false;
       if (adminRoleFilter !== 'all' && a.roleId !== adminRoleFilter) return false;
       if (!q) return true;
       return [a.fullName, a.email, a.username, a.phone, a.roleName, a.status]
         .some((v) => String(v || '').toLowerCase().includes(q));
     });
-  }, [admins, adminSearch, adminRoleFilter]);
-
-  const suspendedAdmins = useMemo(
-    () => admins.filter((a) => a.status === 'suspended'),
-    [admins]
-  );
-
-  const filteredInvitations = useMemo(() => {
-    return invitations.filter((inv) =>
-      inviteStatusFilter === 'all' ? true : inv.status === inviteStatusFilter
-    );
-  }, [invitations, inviteStatusFilter]);
+  }, [admins, removedAdmins, teamFilter, adminSearch, adminRoleFilter]);
 
   const filteredLogs = useMemo(() => {
     const q = logSearch.trim().toLowerCase();
@@ -419,12 +463,16 @@ export function AdminManagementConsole({
         addForm.useCustomOverrides && baseRole
           ? extractCustomOverrides(baseRole.permissions, addMatrix)
           : undefined;
+      const cleanUsername =
+        (addForm.username.trim() || suggestAdminUsername(addForm.fullName, addForm.email))
+          .toLowerCase()
+          .replace(/^@+/, '');
 
       const res = await multiAdminApi.createAdmin({
         fullName: addForm.fullName.trim(),
         email: addForm.email.trim().toLowerCase(),
         phone: addForm.phone.trim(),
-        username: addForm.username.trim().toLowerCase().replace(/^@+/, ''),
+        username: cleanUsername,
         roleId: addForm.roleId,
         status: addForm.sendInvitation ? 'invited' : addForm.status,
         sendInvitation: addForm.sendInvitation,
@@ -435,7 +483,7 @@ export function AdminManagementConsole({
           : {}),
       });
 
-      const msg = res.data?.message || 'Administrator created successfully.';
+      const msg = res.data?.message || 'Administrator added.';
       onFlash(msg);
 
       if (res.data?.inviteLink) {
@@ -460,6 +508,10 @@ export function AdminManagementConsole({
         twoFactorEnabled: false,
         useCustomOverrides: false,
       });
+      setUsernameEditedManually(false);
+      setShowAdvancedAdd(false);
+      setTeamFilter('all');
+      onTabChange('all');
       await loadAllData();
       onDataChanged?.();
     } catch (err: any) {
@@ -471,7 +523,7 @@ export function AdminManagementConsole({
 
   function openEditAdmin(admin: AdminAccountRecord) {
     if (admin.isPrimaryOwner) {
-      onError('The Primary Owner account is permanently protected and cannot be modified by admin controls.');
+      onError('The Primary Owner account is protected and cannot be modified.');
       return;
     }
     setEditingAdmin(admin);
@@ -533,10 +585,12 @@ export function AdminManagementConsole({
           confirmModal.id,
           confirmReason.trim() || 'Suspended by Primary Owner'
         );
-        onFlash(res.data?.message || 'Administrator suspended and active sessions revoked.');
+        onFlash(res.data?.message || 'Administrator suspended.');
       } else if (confirmModal.kind === 'remove') {
         const res = await multiAdminApi.removeAdmin(confirmModal.id);
-        onFlash(res.data?.message || 'Administrator permanently removed.');
+        const removedId = confirmModal.id;
+        setAdmins((curr) => curr.filter((a) => a.id !== removedId));
+        onFlash(res.data?.message || 'Administrator removed.');
       } else if (confirmModal.kind === 'delete_role') {
         const res = await multiAdminApi.deleteRole(confirmModal.id);
         onFlash(res.data?.message || 'Custom role deleted.');
@@ -590,6 +644,7 @@ export function AdminManagementConsole({
       }
       setRoleForm({ editingRoleId: '', name: '', description: '' });
       setRoleMatrix(createEmptyPermissionMatrix(false));
+      setShowRoleEditor(false);
       await loadAllData();
       onDataChanged?.();
     } catch (err: any) {
@@ -599,32 +654,22 @@ export function AdminManagementConsole({
     }
   }
 
-  async function handleSavePermissionMatrixTab() {
+  async function handleSaveAdminOverrides() {
+    const admin = admins.find((a) => a.id === permTargetAdminId);
+    if (!admin || admin.isPrimaryOwner) {
+      onError('Select an appointed administrator first.');
+      return;
+    }
     setBusy(true);
     try {
-      if (permTargetType === 'role') {
-        const role = roles.find((r) => r.id === permTargetId);
-        if (!role || role.isOwnerRole) {
-          onError('Primary Owner permissions are immutable.');
-          return;
-        }
-        const res = await multiAdminApi.updateRole(role.id, { permissions: permTargetMatrix });
-        onFlash(res.data?.message || `Updated permissions for role "${role.name}".`);
-      } else {
-        const admin = admins.find((a) => a.id === permTargetId);
-        if (!admin || admin.isPrimaryOwner) {
-          onError('Primary Owner permissions are immutable.');
-          return;
-        }
-        const baseRole = roles.find((r) => r.id === admin.roleId);
-        const diff = baseRole
-          ? extractCustomOverrides(baseRole.permissions, permTargetMatrix)
-          : permTargetMatrix;
-        const res = await multiAdminApi.updateAdmin(admin.id, {
-          customPermissions: Object.keys(diff).length ? diff : null,
-        });
-        onFlash(res.data?.message || `Saved permission overrides for ${admin.fullName}.`);
-      }
+      const baseRole = roles.find((r) => r.id === admin.roleId);
+      const diff = baseRole
+        ? extractCustomOverrides(baseRole.permissions, permTargetMatrix)
+        : permTargetMatrix;
+      const res = await multiAdminApi.updateAdmin(admin.id, {
+        customPermissions: Object.keys(diff).length ? diff : null,
+      });
+      onFlash(res.data?.message || `Saved permissions for ${admin.fullName}.`);
       await loadAllData();
       onDataChanged?.();
     } catch (err: any) {
@@ -648,7 +693,7 @@ export function AdminManagementConsole({
       onFlash(
         res.data?.emailed
           ? `New invitation link emailed to ${inv.email}.`
-          : `New invitation link generated for ${inv.email}. Copy and share it securely.`
+          : `New invitation link ready for ${inv.email}. Copy and share it.`
       );
       await loadAllData();
     } catch (err: any) {
@@ -662,7 +707,7 @@ export function AdminManagementConsole({
     setBusy(true);
     try {
       await multiAdminApi.updateNotificationPrefs(row.adminId, row.enabledEvents);
-      onFlash(`Notification preferences saved for ${row.name}.`);
+      onFlash(`Alert settings saved for ${row.name}.`);
       await loadAllData();
     } catch (err: any) {
       onError(err?.response?.data?.error || err?.message || 'Could not save notification preferences.');
@@ -715,7 +760,7 @@ export function AdminManagementConsole({
       setTwoFaSecret('');
       setTwoFaOtpUri('');
       setTwoFaVerifyCode('');
-      onFlash('TOTP two-factor authentication enabled for your account.');
+      onFlash('TOTP two-factor authentication enabled.');
       await loadAllData();
     } catch (err: any) {
       onError(err?.response?.data?.error || err?.message || 'Invalid 6-digit authenticator code.');
@@ -730,7 +775,7 @@ export function AdminManagementConsole({
       await multiAdminApi.disable2FA();
       setTwoFaSecret('');
       setTwoFaOtpUri('');
-      onFlash('Two-factor authentication disabled for your account.');
+      onFlash('Two-factor authentication disabled.');
       await loadAllData();
     } catch (err: any) {
       onError(err?.response?.data?.error || err?.message || 'Could not disable 2FA.');
@@ -791,40 +836,38 @@ export function AdminManagementConsole({
   function copyText(value: string, label: string) {
     if (navigator.clipboard) {
       navigator.clipboard.writeText(value).then(
-        () => onFlash(`${label} copied to clipboard.`),
+        () => onFlash(`${label} copied.`),
         () => onError('Copy failed. Please select and copy manually.')
       );
     }
   }
 
-  const tabs: Array<{ id: MultiAdminTab; label: string; count?: number }> = [
-    { id: 'all', label: 'All Administrators', count: admins.length },
-    { id: 'add', label: 'Add New Administrator' },
-    { id: 'roles', label: 'Administrator Roles', count: roles.length },
-    { id: 'permissions', label: 'Permission Management' },
+  const tabs: Array<{ id: PrimaryConsoleTab; label: string; count?: number }> = [
+    { id: 'all', label: 'Team Members', count: admins.length },
+    { id: 'add', label: 'Add Admin' },
+    { id: 'roles', label: 'Roles & Access', count: roles.length },
+    { id: 'notifications', label: 'Alerts & 2FA' },
     { id: 'logs', label: 'Activity Logs', count: activityLogs.length },
-    { id: 'suspended', label: 'Suspended', count: suspendedAdmins.length },
-    { id: 'invitations', label: 'Pending Invitations', count: invitations.filter((i) => i.status === 'pending').length },
-    { id: 'notifications', label: 'Notification Routing' },
-    { id: 'security', label: 'Login Monitor & 2FA' },
   ];
+
+  const nonOwnerAdmins = useMemo(() => admins.filter((a) => !a.isPrimaryOwner), [admins]);
 
   return (
     <section className="panel multi-admin-console" id="admin-management">
       <div className="panel-title">
         <div>
-          <span className="eyebrow">ENTERPRISE MULTI-ADMIN GOVERNANCE</span>
-          <h2>Administrator Management</h2>
+          <span className="eyebrow">ADMINISTRATOR TEAM DIRECTORY</span>
+          <h2>Manage Marketplace Admins</h2>
           <p className="muted">
-            Appoint department admins, define custom roles (e.g. Regional Marketplace Manager), control exact category × action permissions, inspect immutable audit logs, and route alerts.
+            Add new admins, change what they can access, pause an account, or remove any appointed admin in one click.
           </p>
         </div>
         <div className="admin-support-header-actions">
           <button type="button" className="secondary-btn" disabled={loading} onClick={() => void loadAllData()}>
-            <RefreshCw size={15} /> {loading ? 'Refreshing...' : 'Refresh Directory'}
+            <RefreshCw size={15} /> {loading ? 'Refreshing...' : 'Refresh'}
           </button>
           <button type="button" className="primary-btn" onClick={() => onTabChange('add')}>
-            <UserPlus size={15} /> Add Administrator
+            <UserPlus size={15} /> Add Admin
           </button>
         </div>
       </div>
@@ -835,9 +878,12 @@ export function AdminManagementConsole({
             key={tab.id}
             type="button"
             role="tab"
-            aria-selected={activeTab === tab.id}
-            className={'multi-admin-tab' + (activeTab === tab.id ? ' active' : '')}
-            onClick={() => onTabChange(tab.id)}
+            aria-selected={primaryTab === tab.id}
+            className={'multi-admin-tab' + (primaryTab === tab.id ? ' active' : '')}
+            onClick={() => {
+              if (tab.id === 'all') setTeamFilter('all');
+              onTabChange(tab.id);
+            }}
           >
             <span>{tab.label}</span>
             {typeof tab.count === 'number' && <b className="tabular-nums">{tab.count}</b>}
@@ -849,12 +895,12 @@ export function AdminManagementConsole({
         <div className="invite-link-callout" role="status">
           <div className="invite-link-callout-copy">
             <strong>
-              <CheckCircle2 size={16} /> Secure invitation ready for {latestInviteBanner.fullName} ({latestInviteBanner.roleName})
+              <CheckCircle2 size={16} /> Invitation ready for {latestInviteBanner.fullName} ({latestInviteBanner.roleName})
             </strong>
             <small>
               {latestInviteBanner.emailed
-                ? `Invitation email dispatched to ${latestInviteBanner.email}. You can also copy the single-use setup link below:`
-                : `Share this private single-use setup link with ${latestInviteBanner.email} so they can set their own password:`}
+                ? `Email sent to ${latestInviteBanner.email}. You can also copy the setup link below:`
+                : `Share this private single-use setup link with ${latestInviteBanner.email} so they can set their password:`}
             </small>
             <code className="invite-link-code">{latestInviteBanner.inviteLink}</code>
           </div>
@@ -877,9 +923,49 @@ export function AdminManagementConsole({
         </div>
       )}
 
-      {/* TAB 1: ALL ADMINISTRATORS */}
-      {activeTab === 'all' && (
+      {/* TAB 1: TEAM MEMBERS */}
+      {primaryTab === 'all' && (
         <div className="multi-admin-section">
+          <div className="multi-admin-filter-chips" role="group" aria-label="Filter team by status">
+            <button
+              type="button"
+              className={'team-filter-chip' + (teamFilter === 'all' ? ' active' : '')}
+              onClick={() => setTeamFilter('all')}
+            >
+              All team <span className="tabular-nums">{admins.length}</span>
+            </button>
+            <button
+              type="button"
+              className={'team-filter-chip' + (teamFilter === 'active' ? ' active' : '')}
+              onClick={() => setTeamFilter('active')}
+            >
+              Active <span className="tabular-nums">{activeCount}</span>
+            </button>
+            <button
+              type="button"
+              className={'team-filter-chip' + (teamFilter === 'invited' ? ' active' : '')}
+              onClick={() => setTeamFilter('invited')}
+            >
+              Pending invites <span className="tabular-nums">{invitedCount}</span>
+            </button>
+            <button
+              type="button"
+              className={'team-filter-chip' + (teamFilter === 'suspended' ? ' active' : '')}
+              onClick={() => setTeamFilter('suspended')}
+            >
+              Suspended <span className="tabular-nums">{suspendedCount}</span>
+            </button>
+            {removedAdmins.length > 0 && (
+              <button
+                type="button"
+                className={'team-filter-chip' + (teamFilter === 'removed' ? ' active' : '')}
+                onClick={() => setTeamFilter('removed')}
+              >
+                Removed history <span className="tabular-nums">{removedAdmins.length}</span>
+              </button>
+            )}
+          </div>
+
           <div className="multi-admin-toolbar">
             <label className="admin-inline-search">
               <Search size={15} />
@@ -887,11 +973,11 @@ export function AdminManagementConsole({
                 type="search"
                 value={adminSearch}
                 onChange={(e) => setAdminSearch(e.target.value)}
-                placeholder="Search administrators by name, email, username, or role..."
+                placeholder="Search by name, email, username, or role..."
               />
             </label>
             <select value={adminRoleFilter} onChange={(e) => setAdminRoleFilter(e.target.value)}>
-              <option value="all">All roles ({admins.length})</option>
+              <option value="all">All roles</option>
               {roles.map((r) => (
                 <option key={r.id} value={r.id}>
                   {r.name}
@@ -901,22 +987,26 @@ export function AdminManagementConsole({
           </div>
 
           <div className="multi-admin-card-list">
-            {filteredAdmins.length ? (
-              filteredAdmins.map((admin) => {
+            {visibleTeamList.length ? (
+              visibleTeamList.map((admin) => {
                 const grantedCount = countEnabledPermissions(admin.effectivePermissions);
-                const hasOverrides = Boolean(
-                  admin.customPermissions && Object.keys(admin.customPermissions).length > 0
-                );
+                const isRemoved = admin.status === 'removed';
+                const pendingInvite = admin.status === 'invited' ? inviteByAdminId.get(admin.id) : undefined;
                 return (
                   <article
                     key={admin.id}
-                    className={'multi-admin-row-card' + (admin.isPrimaryOwner ? ' is-owner' : '')}
+                    className={
+                      'multi-admin-row-card' +
+                      (admin.isPrimaryOwner ? ' is-owner' : '') +
+                      (isRemoved ? ' is-removed' : '')
+                    }
                   >
                     <div className="multi-admin-row-main">
                       <div className="multi-admin-row-top">
                         <b>{admin.fullName}</b>
-                        <span className={'status ' + (admin.isPrimaryOwner ? 'approved' : '')}>
-                          {admin.isPrimaryOwner && <Lock size={11} />}
+                        <span className="team-meta-sep" aria-hidden="true">·</span>
+                        <span className="team-role-label">
+                          {admin.isPrimaryOwner && <Lock size={12} />}
                           {admin.roleName}
                         </span>
                         <span
@@ -924,33 +1014,26 @@ export function AdminManagementConsole({
                             'status ' +
                             (admin.status === 'active'
                               ? 'approved'
-                              : admin.status === 'suspended'
+                              : admin.status === 'suspended' || admin.status === 'removed'
                                 ? 'rejected'
                                 : 'pending')
                           }
                         >
                           {admin.status}
                         </span>
-                        {admin.isPrimaryOwner && (
-                          <span className="status approved">Permanent Protected Super Owner</span>
-                        )}
-                        {admin.twoFactorEnabled && (
-                          <span className="status approved">
-                            2FA ({admin.twoFactorMethod === 'totp' ? 'Authenticator' : 'Email'})
-                          </span>
-                        )}
                       </div>
                       <small>
                         {admin.email} · @{admin.username}
                         {admin.phone ? ` · ${admin.phone}` : ''}
                       </small>
                       <small className="tabular-nums">
-                        {grantedCount} granted permissions
-                        {hasOverrides ? ' (custom overrides applied)' : ''} ·{' '}
-                        {admin.lastLoginAt
-                          ? `Last login ${new Date(admin.lastLoginAt).toLocaleString()}`
-                          : 'No logins yet'}
-                        {admin.suspendedReason ? ` · Suspended: ${admin.suspendedReason}` : ''}
+                        {isRemoved
+                          ? `Removed ${admin.removedAt ? new Date(admin.removedAt).toLocaleString() : ''} · Access & login revoked`
+                          : `${grantedCount} permissions · ${
+                              admin.lastLoginAt
+                                ? `Last sign-in ${new Date(admin.lastLoginAt).toLocaleString()}`
+                                : 'Has not signed in yet'
+                            }${admin.suspendedReason ? ` · Reason: ${admin.suspendedReason}` : ''}`}
                       </small>
                     </div>
 
@@ -958,61 +1041,80 @@ export function AdminManagementConsole({
                       {admin.isPrimaryOwner ? (
                         <div className="owner-protected-note">
                           <ShieldCheck size={15} />
-                          <span>Protected Owner — Cannot be edited, suspended, demoted, or removed</span>
+                          <span>Primary Owner · Protected</span>
                         </div>
+                      ) : isRemoved ? (
+                        <span className="muted">Access permanently revoked</span>
                       ) : (
                         <>
+                          {admin.status === 'invited' && pendingInvite && pendingInvite.status === 'pending' && (
+                            <button
+                              type="button"
+                              className="secondary-btn compact-btn"
+                              disabled={busy}
+                              onClick={() => void handleResendInvite(pendingInvite)}
+                            >
+                              <Mail size={14} /> Copy / Resend Invite
+                            </button>
+                          )}
+
                           <button
                             type="button"
                             className="secondary-btn compact-btn"
+                            aria-label={`Edit role for ${admin.fullName}`}
                             disabled={busy}
                             onClick={() => openEditAdmin(admin)}
                           >
-                            <Edit3 size={14} /> Edit Role &amp; Permissions
+                            <Edit3 size={14} /> Edit Role
                           </button>
+
                           {admin.status === 'suspended' ? (
                             <button
                               type="button"
                               className="primary-btn compact-btn"
+                              aria-label={`Reactivate ${admin.fullName}`}
                               disabled={busy}
                               onClick={() => void handleReactivateAdmin(admin.id)}
                             >
                               <UserCheck size={14} /> Reactivate
                             </button>
-                          ) : (
+                          ) : admin.status === 'active' ? (
                             <button
                               type="button"
                               className="secondary-btn compact-btn"
+                              aria-label={`Suspend ${admin.fullName}`}
                               disabled={busy}
                               onClick={() => {
                                 setConfirmReason('');
                                 setConfirmModal({
                                   kind: 'suspend',
                                   id: admin.id,
-                                  title: `Suspend ${admin.fullName}?`,
+                                  title: `Pause ${admin.fullName}?`,
                                   description:
-                                    'Suspending immediately blocks console login and invalidates any active sessions.',
-                                  confirmLabel: 'Suspend Administrator',
+                                    'They will be signed out immediately and cannot open the admin dashboard until you reactivate them.',
+                                  confirmLabel: 'Suspend Admin',
                                   reasonRequired: true,
                                 });
                               }}
                             >
                               <UserX size={14} /> Suspend
                             </button>
-                          )}
+                          ) : null}
+
                           <button
                             type="button"
                             className="secondary-btn danger-outline-btn compact-btn"
+                            aria-label={`Remove ${admin.fullName}`}
                             disabled={busy}
                             onClick={() => {
                               setConfirmReason('');
                               setConfirmModal({
                                 kind: 'remove',
                                 id: admin.id,
-                                title: `Permanently remove ${admin.fullName}?`,
+                                title: `Remove ${admin.fullName} from admin team?`,
                                 description:
-                                  'This revokes all administrator privileges, cancels pending invitations, and removes this admin account permanently.',
-                                confirmLabel: 'Permanently Remove',
+                                  'This removes their administrator role right away and ends their admin access. Their customer orders or wallet (if any) stay safe.',
+                                confirmLabel: 'Remove Admin',
                               });
                             }}
                           >
@@ -1025,19 +1127,27 @@ export function AdminManagementConsole({
                 );
               })
             ) : (
-              <p className="muted">No administrators match your search or role filter.</p>
+              <div className="chart-empty compact">
+                <UserCheck size={26} />
+                <b>No administrators in this view</b>
+                <small>
+                  {teamFilter === 'all'
+                    ? 'Click "Add Admin" above to appoint a marketplace administrator.'
+                    : 'Switch filter above or add a new administrator.'}
+                </small>
+              </div>
             )}
           </div>
         </div>
       )}
 
-      {/* TAB 2: ADD NEW ADMINISTRATOR */}
-      {activeTab === 'add' && (
+      {/* TAB 2: ADD ADMIN */}
+      {primaryTab === 'add' && (
         <form className="multi-admin-section" onSubmit={(e) => void handleAddAdmin(e)}>
           <div className="multi-admin-subhead">
-            <h3>Appoint a New Administrator</h3>
+            <h3>Add a New Administrator</h3>
             <p className="muted">
-              Invite a team member via single-use email setup link so they set their own private password, or activate directly with a temporary password.
+              Enter their name, email, and role. Send an invitation link or set a password so they can sign in right away.
             </p>
           </div>
 
@@ -1049,48 +1159,42 @@ export function AdminManagementConsole({
                 minLength={2}
                 maxLength={100}
                 value={addForm.fullName}
-                onChange={(e) => setAddForm({ ...addForm, fullName: e.target.value })}
+                onChange={(e) => {
+                  const fullName = e.target.value;
+                  setAddForm((curr) => ({
+                    ...curr,
+                    fullName,
+                    username: usernameEditedManually
+                      ? curr.username
+                      : suggestAdminUsername(fullName, curr.email),
+                  }));
+                }}
                 placeholder="e.g. Ibrahim Musa"
               />
             </label>
+
             <label>
               Email address *
               <input
                 required
                 type="email"
                 value={addForm.email}
-                onChange={(e) => setAddForm({ ...addForm, email: e.target.value })}
+                onChange={(e) => {
+                  const email = e.target.value;
+                  setAddForm((curr) => ({
+                    ...curr,
+                    email,
+                    username: usernameEditedManually
+                      ? curr.username
+                      : suggestAdminUsername(curr.fullName, email),
+                  }));
+                }}
                 placeholder="admin.name@example.com"
               />
             </label>
+
             <label>
-              Phone number
-              <input
-                type="tel"
-                value={addForm.phone}
-                onChange={(e) => setAddForm({ ...addForm, phone: e.target.value })}
-                placeholder="+234 800 000 0000"
-              />
-            </label>
-            <label>
-              Administrator username *
-              <input
-                required
-                minLength={3}
-                maxLength={32}
-                pattern="[a-zA-Z0-9._\-]{3,32}"
-                value={addForm.username}
-                onChange={(e) =>
-                  setAddForm({
-                    ...addForm,
-                    username: e.target.value.toLowerCase().replace(/[^a-z0-9._-]/g, ''),
-                  })
-                }
-                placeholder="e.g. ibrahim.orders"
-              />
-            </label>
-            <label>
-              Administrator role *
+              Admin role *
               <select
                 value={addForm.roleId}
                 onChange={(e) => {
@@ -1112,8 +1216,9 @@ export function AdminManagementConsole({
                 {roles.find((r) => r.id === addForm.roleId)?.description || 'Selected administrator role.'}
               </small>
             </label>
+
             <label>
-              Onboarding &amp; account status *
+              How should they sign in? *
               <select
                 value={addForm.sendInvitation ? 'invited' : addForm.status}
                 onChange={(e) => {
@@ -1125,15 +1230,15 @@ export function AdminManagementConsole({
                   });
                 }}
               >
-                <option value="invited">Send Secure Email Invitation (Recommended)</option>
-                <option value="active">Activate Immediately (Set Temporary Password)</option>
-                <option value="suspended">Create in Suspended State</option>
+                <option value="invited">Send Invite Link (they set their own password)</option>
+                <option value="active">Set Password Now (active immediately)</option>
+                <option value="suspended">Save as Paused / Suspended</option>
               </select>
             </label>
 
             {!addForm.sendInvitation && addForm.status === 'active' && (
               <label className="full-field">
-                Initial private password (min 8 characters) *
+                Temporary sign-in password (min 8 characters) *
                 <input
                   required
                   type="password"
@@ -1142,81 +1247,220 @@ export function AdminManagementConsole({
                   autoComplete="new-password"
                   value={addForm.password}
                   onChange={(e) => setAddForm({ ...addForm, password: e.target.value })}
-                  placeholder="Minimum 8 characters — stored with salted scrypt encryption"
+                  placeholder="Enter at least 8 characters"
                 />
               </label>
             )}
-          </div>
 
-          <div className="multi-admin-toggles-row">
-            <label className="multi-check-card">
+            <label>
+              Phone number (optional)
               <input
-                type="checkbox"
-                checked={addForm.twoFactorEnabled}
-                onChange={(e) => setAddForm({ ...addForm, twoFactorEnabled: e.target.checked })}
+                type="tel"
+                value={addForm.phone}
+                onChange={(e) => setAddForm({ ...addForm, phone: e.target.value })}
+                placeholder="+234 800 000 0000"
               />
-              <div>
-                <b>Require Two-Factor Verification (Email OTP)</b>
-                <small>Prompts this admin for a 6-digit verification code on sign-in.</small>
-              </div>
             </label>
 
-            <label className="multi-check-card">
+            <label>
+              Username *
               <input
-                type="checkbox"
-                checked={addForm.useCustomOverrides}
+                required
+                minLength={3}
+                maxLength={32}
+                pattern="[a-zA-Z0-9._\-]{3,32}"
+                value={addForm.username}
                 onChange={(e) => {
-                  const checked = e.target.checked;
-                  setAddForm({ ...addForm, useCustomOverrides: checked });
-                  const roleObj = roles.find((r) => r.id === addForm.roleId);
-                  if (checked && roleObj) {
-                    setAddMatrix(normalizePermissionMatrix(roleObj.permissions, false));
-                  }
+                  setUsernameEditedManually(true);
+                  setAddForm({
+                    ...addForm,
+                    username: e.target.value.toLowerCase().replace(/[^a-z0-9._-]/g, ''),
+                  });
                 }}
+                placeholder="auto-generated from name/email"
               />
-              <div>
-                <b>Customize Individual Permissions</b>
-                <small>Fine-tune category switches on top of the selected role.</small>
-              </div>
+              <small>Auto-filled from email or name. You can edit if needed.</small>
             </label>
           </div>
 
-          {addForm.useCustomOverrides && (
+          <div>
+            <button
+              type="button"
+              className="secondary-btn compact-btn"
+              onClick={() => setShowAdvancedAdd((v) => !v)}
+            >
+              <Sliders size={14} />{' '}
+              {showAdvancedAdd ? 'Hide optional 2FA & custom permissions' : 'Optional: 2FA & custom permissions'}
+            </button>
+          </div>
+
+          {showAdvancedAdd && (
+            <div className="multi-admin-toggles-row">
+              <label className="multi-check-card">
+                <input
+                  type="checkbox"
+                  checked={addForm.twoFactorEnabled}
+                  onChange={(e) => setAddForm({ ...addForm, twoFactorEnabled: e.target.checked })}
+                />
+                <div>
+                  <b>Require Email OTP Verification on Sign-in</b>
+                  <small>Sends a 6-digit security code when this admin signs in.</small>
+                </div>
+              </label>
+
+              <label className="multi-check-card">
+                <input
+                  type="checkbox"
+                  checked={addForm.useCustomOverrides}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setAddForm({ ...addForm, useCustomOverrides: checked });
+                    const roleObj = roles.find((r) => r.id === addForm.roleId);
+                    if (checked && roleObj) {
+                      setAddMatrix(normalizePermissionMatrix(roleObj.permissions, false));
+                    }
+                  }}
+                />
+                <div>
+                  <b>Customize Individual Permissions</b>
+                  <small>Fine-tune what this person can see or edit beyond their role.</small>
+                </div>
+              </label>
+            </div>
+          )}
+
+          {showAdvancedAdd && addForm.useCustomOverrides && (
             <div className="multi-admin-matrix-box">
               <div className="multi-admin-subhead">
-                <h4>Custom Permission Overrides ({countEnabledPermissions(addMatrix)} enabled)</h4>
-                <p className="muted">
-                  Override any category × action below. Administrator mutation powers remain restricted to the Primary Owner.
-                </p>
+                <h4>Custom Permissions ({countEnabledPermissions(addMatrix)} enabled)</h4>
               </div>
               <PermissionMatrixGrid matrix={addMatrix} onChange={setAddMatrix} />
             </div>
           )}
 
           <div className="multi-admin-form-footer">
+            <button
+              type="button"
+              className="secondary-btn"
+              disabled={busy}
+              onClick={() => onTabChange('all')}
+            >
+              Cancel
+            </button>
             <button type="submit" className="primary-btn" disabled={busy}>
               <Send size={15} />{' '}
               {busy
-                ? 'Creating administrator...'
+                ? 'Adding admin...'
                 : addForm.sendInvitation
-                  ? 'Create & Send Secure Invitation'
-                  : 'Create Administrator Account'}
+                  ? 'Add Admin & Create Invite Link'
+                  : 'Create Admin Account'}
             </button>
           </div>
         </form>
       )}
 
-      {/* TAB 3: ADMINISTRATOR ROLES */}
-      {activeTab === 'roles' && (
+      {/* TAB 3: ROLES & ACCESS */}
+      {primaryTab === 'roles' && (
         <div className="multi-admin-section">
-          <div className="roles-two-col">
-            <div className="roles-list-pane">
-              <div className="multi-admin-subhead">
-                <h3>Available Roles ({roles.length})</h3>
-                <p className="muted">
-                  Includes 8 enterprise preset roles plus unlimited custom roles you create.
-                </p>
-              </div>
+          <div className="multi-admin-toolbar">
+            <div className="profit-cal-tabs" role="tablist">
+              <button
+                type="button"
+                className={rolesMode === 'roles' ? 'active' : ''}
+                onClick={() => setRolesMode('roles')}
+              >
+                Roles ({roles.length})
+              </button>
+              <button
+                type="button"
+                className={rolesMode === 'overrides' ? 'active' : ''}
+                onClick={() => setRolesMode('overrides')}
+              >
+                Per-Admin Overrides
+              </button>
+            </div>
+            {rolesMode === 'roles' && (
+              <button
+                type="button"
+                className="primary-btn compact-btn"
+                onClick={() => {
+                  setRoleForm({ editingRoleId: '', name: '', description: '' });
+                  setRoleMatrix(createEmptyPermissionMatrix(false));
+                  setShowRoleEditor((v) => !v);
+                }}
+              >
+                <Plus size={14} /> {showRoleEditor ? 'Close Role Form' : 'Create Custom Role'}
+              </button>
+            )}
+          </div>
+
+          {rolesMode === 'roles' ? (
+            <>
+              {showRoleEditor && (
+                <form className="role-editor-pane" onSubmit={(e) => void handleSaveRole(e)}>
+                  <div className="panel-title">
+                    <div>
+                      <h3>
+                        {roleForm.editingRoleId
+                          ? `Edit Role: ${roleForm.name}`
+                          : 'Create Custom Administrator Role'}
+                      </h3>
+                      <p className="muted">
+                        Choose a clear title and tick the exact sections this role can view or manage.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      className="secondary-btn compact-btn"
+                      onClick={() => setShowRoleEditor(false)}
+                    >
+                      Close
+                    </button>
+                  </div>
+
+                  <div className="product-form">
+                    <label className="full-field">
+                      Role name *
+                      <input
+                        required
+                        minLength={3}
+                        maxLength={80}
+                        value={roleForm.name}
+                        onChange={(e) => setRoleForm({ ...roleForm, name: e.target.value })}
+                        placeholder="e.g. Regional Manager"
+                      />
+                    </label>
+                    <label className="full-field">
+                      Role description
+                      <textarea
+                        rows={2}
+                        maxLength={300}
+                        value={roleForm.description}
+                        onChange={(e) => setRoleForm({ ...roleForm, description: e.target.value })}
+                        placeholder="What does this role handle?"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="multi-admin-matrix-box">
+                    <div className="multi-admin-subhead">
+                      <h4>Role Permissions ({countEnabledPermissions(roleMatrix)} enabled)</h4>
+                    </div>
+                    <PermissionMatrixGrid matrix={roleMatrix} onChange={setRoleMatrix} />
+                  </div>
+
+                  <div className="multi-admin-form-footer">
+                    <button type="submit" className="primary-btn" disabled={busy}>
+                      <Check size={15} />{' '}
+                      {busy
+                        ? 'Saving role...'
+                        : roleForm.editingRoleId
+                          ? 'Save Role'
+                          : 'Create Role'}
+                    </button>
+                  </div>
+                </form>
+              )}
 
               <div className="roles-stack">
                 {roles.map((role) => (
@@ -1228,13 +1472,14 @@ export function AdminManagementConsole({
                       <div>
                         <b>{role.name}</b>
                         <div className="role-badges-line">
-                          {role.isOwnerRole ? (
-                            <span className="status approved"><Lock size={11} /> Immutable Super Owner</span>
-                          ) : role.isSystem ? (
-                            <span className="status">System Preset</span>
-                          ) : (
-                            <span className="status pending">Custom Role</span>
-                          )}
+                          <span>
+                            {role.isOwnerRole
+                              ? 'Primary Owner · Full Locked Access'
+                              : role.isSystem
+                                ? 'Built-in Role'
+                                : 'Custom Role'}
+                          </span>
+                          <span>·</span>
                           <span className="muted tabular-nums">
                             {countEnabledPermissions(role.permissions)} permissions
                           </span>
@@ -1252,9 +1497,10 @@ export function AdminManagementConsole({
                                 description: role.description,
                               });
                               setRoleMatrix(normalizePermissionMatrix(role.permissions, false));
+                              setShowRoleEditor(true);
                             }}
                           >
-                            <Edit3 size={13} /> Edit
+                            <Edit3 size={13} /> Edit Permissions
                           </button>
                           {!role.isSystem && (
                             <button
@@ -1265,13 +1511,12 @@ export function AdminManagementConsole({
                                   kind: 'delete_role',
                                   id: role.id,
                                   title: `Delete custom role "${role.name}"?`,
-                                  description:
-                                    'Only custom roles with no assigned administrators can be deleted.',
-                                  confirmLabel: 'Delete Custom Role',
+                                  description: 'Only roles with no assigned administrators can be deleted.',
+                                  confirmLabel: 'Delete Role',
                                 })
                               }
                             >
-                              <Trash2 size={13} />
+                              <Trash2 size={13} /> Delete
                             </button>
                           )}
                         </div>
@@ -1281,440 +1526,129 @@ export function AdminManagementConsole({
                   </article>
                 ))}
               </div>
-            </div>
-
-            <form className="role-editor-pane" onSubmit={(e) => void handleSaveRole(e)}>
-              <div className="panel-title">
-                <div>
-                  <h3>
-                    {roleForm.editingRoleId
-                      ? `Edit Role: ${roleForm.name}`
-                      : 'Create Custom Administrator Role'}
-                  </h3>
-                  <p className="muted">
-                    Create custom titles like &ldquo;Regional Marketplace Manager&rdquo; with exact permission switches.
-                  </p>
-                </div>
-                {roleForm.editingRoleId && (
-                  <button
-                    type="button"
-                    className="secondary-btn compact-btn"
-                    onClick={() => {
-                      setRoleForm({ editingRoleId: '', name: '', description: '' });
-                      setRoleMatrix(createEmptyPermissionMatrix(false));
-                    }}
-                  >
-                    New Role
-                  </button>
-                )}
-              </div>
-
-              <div className="product-form">
-                <label className="full-field">
-                  Role name *
-                  <input
-                    required
-                    minLength={3}
-                    maxLength={80}
-                    value={roleForm.name}
-                    onChange={(e) => setRoleForm({ ...roleForm, name: e.target.value })}
-                    placeholder="e.g. Regional Marketplace Manager"
-                  />
-                </label>
-                <label className="full-field">
-                  Role description
-                  <textarea
-                    rows={2}
-                    maxLength={300}
-                    value={roleForm.description}
-                    onChange={(e) => setRoleForm({ ...roleForm, description: e.target.value })}
-                    placeholder="Describe this role's operational scope..."
-                  />
-                </label>
-              </div>
-
-              <div className="multi-admin-matrix-box">
-                <div className="multi-admin-subhead">
-                  <h4>Role Permissions ({countEnabledPermissions(roleMatrix)} enabled)</h4>
-                </div>
-                <PermissionMatrixGrid matrix={roleMatrix} onChange={setRoleMatrix} />
-              </div>
-
-              <div className="multi-admin-form-footer">
-                <button type="submit" className="primary-btn" disabled={busy}>
-                  <Check size={15} />{' '}
-                  {busy
-                    ? 'Saving role...'
-                    : roleForm.editingRoleId
-                      ? 'Save Role Permissions'
-                      : 'Create Custom Role'}
+            </>
+          ) : nonOwnerAdmins.length ? (
+            <div className="multi-admin-section">
+              <div className="perm-target-selector">
+                <select value={permTargetAdminId} onChange={(e) => setPermTargetAdminId(e.target.value)}>
+                  {nonOwnerAdmins.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.fullName} ({a.roleName})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="primary-btn"
+                  disabled={busy || !permTargetAdminId}
+                  onClick={() => void handleSaveAdminOverrides()}
+                >
+                  <Sliders size={15} /> {busy ? 'Saving...' : 'Save Admin Permissions'}
                 </button>
               </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* TAB 4: PERMISSION MANAGEMENT MATRIX */}
-      {activeTab === 'permissions' && (
-        <div className="multi-admin-section">
-          <div className="multi-admin-subhead">
-            <h3>Granular Permission Management</h3>
-            <p className="muted">
-              Select either an administrator role or an individual appointed administrator to toggle VIEW, CREATE, EDIT, DELETE, APPROVE, REJECT, and MANAGE across all 17 marketplace domains.
-            </p>
-          </div>
-
-          <div className="perm-target-selector">
-            <div className="profit-cal-tabs" role="tablist">
-              <button
-                type="button"
-                className={permTargetType === 'role' ? 'active' : ''}
-                onClick={() => {
-                  setPermTargetType('role');
-                  setPermTargetId(nonOwnerRoles[0]?.id || 'full_access_admin');
-                }}
-              >
-                Configure by Role
-              </button>
-              <button
-                type="button"
-                className={permTargetType === 'admin' ? 'active' : ''}
-                onClick={() => {
-                  setPermTargetType('admin');
-                  const firstNonOwner = admins.find((a) => !a.isPrimaryOwner);
-                  setPermTargetId(firstNonOwner?.id || admins[0]?.id || '');
-                }}
-              >
-                Configure Individual Admin Overrides
-              </button>
-            </div>
-
-            {permTargetType === 'role' ? (
-              <select value={permTargetId} onChange={(e) => setPermTargetId(e.target.value)}>
-                {roles.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.name} {r.isOwnerRole ? '(Protected Owner)' : ''}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <select value={permTargetId} onChange={(e) => setPermTargetId(e.target.value)}>
-                {admins.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.fullName} — {a.roleName} {a.isPrimaryOwner ? '(Protected Owner)' : ''}
-                  </option>
-                ))}
-              </select>
-            )}
-
-            <button
-              type="button"
-              className="primary-btn"
-              disabled={
-                busy ||
-                (permTargetType === 'role' && Boolean(roles.find((r) => r.id === permTargetId)?.isOwnerRole)) ||
-                (permTargetType === 'admin' && Boolean(admins.find((a) => a.id === permTargetId)?.isPrimaryOwner))
-              }
-              onClick={() => void handleSavePermissionMatrixTab()}
-            >
-              <Sliders size={15} /> {busy ? 'Saving...' : 'Save Permission Matrix'}
-            </button>
-          </div>
-
-          {((permTargetType === 'role' && roles.find((r) => r.id === permTargetId)?.isOwnerRole) ||
-            (permTargetType === 'admin' && admins.find((a) => a.id === permTargetId)?.isPrimaryOwner)) && (
-            <div className="auth-alert auth-alert-info">
-              <Lock size={16} />
-              <p>
-                Primary Owner permissions are permanently locked to full unrestricted access and cannot be reduced or modified.
-              </p>
-            </div>
-          )}
-
-          <PermissionMatrixGrid
-            matrix={permTargetMatrix}
-            onChange={setPermTargetMatrix}
-            disabled={
-              (permTargetType === 'role' && Boolean(roles.find((r) => r.id === permTargetId)?.isOwnerRole)) ||
-              (permTargetType === 'admin' && Boolean(admins.find((a) => a.id === permTargetId)?.isPrimaryOwner))
-            }
-          />
-        </div>
-      )}
-
-      {/* TAB 5: IMMUTABLE ACTIVITY LOGS */}
-      {activeTab === 'logs' && (
-        <div className="multi-admin-section">
-          <div className="audit-immutable-banner">
-            <Lock size={15} />
-            <span>
-              <strong>Immutable Audit Trail:</strong> Every administrative action, before/after state diff, IP address, and session context is permanently recorded. Log entries cannot be edited or deleted.
-            </span>
-          </div>
-
-          <div className="multi-admin-toolbar">
-            <label className="admin-inline-search">
-              <Search size={15} />
-              <input
-                type="search"
-                value={logSearch}
-                onChange={(e) => setLogSearch(e.target.value)}
-                placeholder="Search logs by admin, action, target ID, or IP..."
-              />
-            </label>
-            <select value={logAdminFilter} onChange={(e) => setLogAdminFilter(e.target.value)}>
-              <option value="all">All administrators</option>
-              {admins.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.fullName} ({a.roleName})
-                </option>
-              ))}
-            </select>
-            <select value={logCategoryFilter} onChange={(e) => setLogCategoryFilter(e.target.value)}>
-              <option value="all">All categories</option>
-              {[...PERMISSION_CATEGORIES, 'security', 'auth', 'system'].map((cat) => (
-                <option key={cat} value={cat}>
-                  {cat}
-                </option>
-              ))}
-            </select>
-            <button type="button" className="secondary-btn" onClick={exportLogsCsv}>
-              <Download size={14} /> Export CSV ({filteredLogs.length})
-            </button>
-          </div>
-
-          <div className="multi-admin-card-list">
-            {filteredLogs.length ? (
-              filteredLogs.slice(0, 120).map((log) => {
-                const isExpanded = Boolean(expandedLogIds[log.id]);
-                const hasDiff = Boolean(log.previousState || log.updatedState);
-                return (
-                  <article className="audit-log-card" key={log.id}>
-                    <div className="audit-log-head">
-                      <div>
-                        <div className="audit-log-title-line">
-                          <strong>{log.summary || log.actionPerformed}</strong>
-                          <span className="status">{log.category}</span>
-                          <span className="status approved">{log.actionPerformed.replace(/_/g, ' ')}</span>
-                        </div>
-                        <small>
-                          Admin: <b>{log.adminName}</b> ({log.roleName}) · Target: {log.targetType}{' '}
-                          <code>{log.targetId || '—'}</code> · {new Date(log.createdAt).toLocaleString()}
-                        </small>
-                        <small>
-                          IP: {log.ipAddress || 'unknown'} · Status: {log.accountStatus}
-                          {log.sessionInfo ? ` · ${log.sessionInfo}` : ''}
-                        </small>
-                      </div>
-                      {hasDiff && (
-                        <button
-                          type="button"
-                          className="secondary-btn compact-btn"
-                          onClick={() =>
-                            setExpandedLogIds((prev) => ({ ...prev, [log.id]: !prev[log.id] }))
-                          }
-                        >
-                          <FileClock size={14} /> {isExpanded ? 'Hide State Diff' : 'Before / After'}
-                        </button>
-                      )}
-                    </div>
-
-                    {isExpanded && hasDiff && (
-                      <div className="audit-diff-grid">
-                        <div>
-                          <small>Previous State</small>
-                          <pre>{JSON.stringify(log.previousState ?? null, null, 2)}</pre>
-                        </div>
-                        <div>
-                          <small>Updated State</small>
-                          <pre>{JSON.stringify(log.updatedState ?? null, null, 2)}</pre>
-                        </div>
-                      </div>
-                    )}
-                  </article>
-                );
-              })
-            ) : (
-              <p className="muted">No administrator activity log entries match your filters.</p>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* TAB 6: SUSPENDED ADMINISTRATORS */}
-      {activeTab === 'suspended' && (
-        <div className="multi-admin-section">
-          <div className="multi-admin-subhead">
-            <h3>Suspended Administrators ({suspendedAdmins.length})</h3>
-            <p className="muted">
-              Suspended accounts cannot sign in and any active sessions were invalidated immediately upon suspension.
-            </p>
-          </div>
-          {suspendedAdmins.length ? (
-            <div className="multi-admin-card-list">
-              {suspendedAdmins.map((admin) => (
-                <article className="multi-admin-row-card" key={admin.id}>
-                  <div className="multi-admin-row-main">
-                    <div className="multi-admin-row-top">
-                      <b>{admin.fullName}</b>
-                      <span className="status">{admin.roleName}</span>
-                      <span className="status rejected">suspended</span>
-                    </div>
-                    <small>
-                      {admin.email} · @{admin.username}
-                      {admin.suspendedAt
-                        ? ` · Suspended ${new Date(admin.suspendedAt).toLocaleString()}`
-                        : ''}
-                    </small>
-                    <small>Reason: {admin.suspendedReason || 'Suspended by Primary Owner'}</small>
-                  </div>
-                  <div className="multi-admin-row-actions">
-                    <button
-                      type="button"
-                      className="primary-btn compact-btn"
-                      disabled={busy}
-                      onClick={() => void handleReactivateAdmin(admin.id)}
-                    >
-                      <UserCheck size={14} /> Reactivate Access
-                    </button>
-                    <button
-                      type="button"
-                      className="secondary-btn danger-outline-btn compact-btn"
-                      disabled={busy}
-                      onClick={() =>
-                        setConfirmModal({
-                          kind: 'remove',
-                          id: admin.id,
-                          title: `Permanently remove ${admin.fullName}?`,
-                          description: 'This permanently deletes the suspended administrator account.',
-                          confirmLabel: 'Permanently Remove',
-                        })
-                      }
-                    >
-                      <Trash2 size={14} /> Remove Permanently
-                    </button>
-                  </div>
-                </article>
-              ))}
+              <PermissionMatrixGrid matrix={permTargetMatrix} onChange={setPermTargetMatrix} />
             </div>
           ) : (
             <div className="chart-empty compact">
-              <CheckCircle2 size={26} />
-              <b>No suspended administrators</b>
-              <small>All appointed administrators are currently active or awaiting invitation activation.</small>
+              <UsersHintIcon />
+              <b>No appointed team admins yet</b>
+              <small>Add an administrator first to customize their individual permissions.</small>
             </div>
           )}
         </div>
       )}
 
-      {/* TAB 7: PENDING INVITATIONS */}
-      {activeTab === 'invitations' && (
+      {/* TAB 4: ALERTS & 2FA SECURITY */}
+      {primaryTab === 'notifications' && (
         <div className="multi-admin-section">
-          <div className="multi-admin-toolbar">
-            <div className="profit-cal-tabs" role="tablist">
-              {(['all', 'pending', 'accepted', 'revoked'] as const).map((statusKey) => (
-                <button
-                  key={statusKey}
-                  type="button"
-                  className={inviteStatusFilter === statusKey ? 'active' : ''}
-                  onClick={() => setInviteStatusFilter(statusKey)}
-                >
-                  {statusKey.charAt(0).toUpperCase() + statusKey.slice(1)} (
-                  {statusKey === 'all'
-                    ? invitations.length
-                    : invitations.filter((i) => i.status === statusKey).length}
-                  )
-                </button>
-              ))}
+          <div className="security-2fa-box">
+            <div className="panel-title">
+              <div>
+                <h3><KeyRound size={16} /> Primary Owner Two-Factor Authentication (2FA)</h3>
+                <p className="muted">
+                  Optionally require a 6-digit code from an authenticator app or email whenever signing in as Owner.
+                </p>
+              </div>
+              <span className={'status ' + (ownerAccount?.twoFactorEnabled ? 'approved' : '')}>
+                {ownerAccount?.twoFactorEnabled
+                  ? `Enabled (${ownerAccount.twoFactorMethod === 'totp' ? 'Authenticator' : 'Email OTP'})`
+                  : 'Off'}
+              </span>
             </div>
-          </div>
 
-          <div className="multi-admin-card-list">
-            {filteredInvitations.length ? (
-              filteredInvitations.map((inv) => {
-                const isExpired = inv.status === 'pending' && new Date(inv.expiresAt).getTime() <= Date.now();
-                return (
-                  <article className="multi-admin-row-card" key={inv.id}>
-                    <div className="multi-admin-row-main">
-                      <div className="multi-admin-row-top">
-                        <b>{inv.fullName}</b>
-                        <span className="status">{inv.roleName}</span>
-                        <span
-                          className={
-                            'status ' +
-                            (inv.status === 'accepted'
-                              ? 'approved'
-                              : inv.status === 'revoked' || isExpired
-                                ? 'rejected'
-                                : 'pending')
-                          }
-                        >
-                          {isExpired ? 'expired' : inv.status}
-                        </span>
-                      </div>
-                      <small>
-                        {inv.email} · @{inv.username} · Invited by {inv.invitedByName}
-                      </small>
-                      <small>
-                        Created {new Date(inv.createdAt).toLocaleString()} · Expires{' '}
-                        {new Date(inv.expiresAt).toLocaleString()}
-                      </small>
-                    </div>
-
-                    <div className="multi-admin-row-actions">
-                      {inv.status === 'pending' && (
-                        <>
-                          <button
-                            type="button"
-                            className="secondary-btn compact-btn"
-                            disabled={busy}
-                            onClick={() => void handleResendInvite(inv)}
-                          >
-                            <Mail size={14} /> Resend &amp; Copy Link
-                          </button>
-                          <button
-                            type="button"
-                            className="secondary-btn danger-outline-btn compact-btn"
-                            disabled={busy}
-                            onClick={() =>
-                              setConfirmModal({
-                                kind: 'revoke_invite',
-                                id: inv.id,
-                                title: `Revoke invitation for ${inv.email}?`,
-                                description:
-                                  'The invitation link will stop working immediately and cannot be used to activate an account.',
-                                confirmLabel: 'Revoke Invitation',
-                              })
-                            }
-                          >
-                            <X size={14} /> Revoke
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  </article>
-                );
-              })
+            {ownerAccount?.twoFactorEnabled ? (
+              <div className="owner-2fa-active-bar">
+                <p className="muted">
+                  Your Primary Owner account is protected with 2FA.
+                </p>
+                <button
+                  type="button"
+                  className="secondary-btn danger-outline-btn"
+                  disabled={busy}
+                  onClick={() => void handleOwnerDisable2FA()}
+                >
+                  Disable 2FA
+                </button>
+              </div>
             ) : (
-              <div className="chart-empty compact">
-                <Mail size={26} />
-                <b>No invitations match this filter</b>
-                <small>Send a new administrator invitation from the Add New Administrator tab.</small>
+              <div className="owner-2fa-setup-box">
+                <div className="owner-2fa-controls">
+                  <select
+                    value={twoFaMethod}
+                    onChange={(e) => setTwoFaMethod(e.target.value as 'totp' | 'email_otp')}
+                  >
+                    <option value="totp">Authenticator App (TOTP)</option>
+                    <option value="email_otp">Email Verification Code</option>
+                  </select>
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    disabled={busy}
+                    onClick={() => void handleOwnerSetup2FA()}
+                  >
+                    {twoFaMethod === 'totp' ? 'Generate Secret' : 'Enable Email OTP'}
+                  </button>
+                </div>
+
+                {twoFaSecret && (
+                  <form className="totp-verify-card" onSubmit={(e) => void handleOwnerConfirmTotp(e)}>
+                    <p>
+                      Add this key to your authenticator app, then enter the 6-digit code to activate:
+                    </p>
+                    <div className="totp-secret-row">
+                      <code>{twoFaSecret}</code>
+                      <button
+                        type="button"
+                        className="secondary-btn compact-btn"
+                        onClick={() => copyText(twoFaSecret, 'Authenticator secret')}
+                      >
+                        <Copy size={13} /> Copy
+                      </button>
+                    </div>
+                    {twoFaOtpUri && <small className="muted">URI: {twoFaOtpUri}</small>}
+                    <div className="totp-code-confirm-row">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        required
+                        value={twoFaVerifyCode}
+                        onChange={(e) => setTwoFaVerifyCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        placeholder="6-digit code"
+                      />
+                      <button type="submit" className="primary-btn" disabled={busy || twoFaVerifyCode.length !== 6}>
+                        Activate 2FA
+                      </button>
+                    </div>
+                  </form>
+                )}
               </div>
             )}
           </div>
-        </div>
-      )}
 
-      {/* TAB 8: NOTIFICATION ROUTING */}
-      {activeTab === 'notifications' && (
-        <div className="multi-admin-section">
           <div className="multi-admin-subhead">
-            <h3><Bell size={16} /> Admin Notification Routing</h3>
-            <p className="muted">
-              Control which administrators receive alerts for orders, vendors, affiliates, deposits, withdrawals, support complaints, and system events. Non-owner admins only receive events aligned with their assigned permissions.
-            </p>
+            <h3><Bell size={16} /> Admin Alert Routing</h3>
+            <p className="muted">Choose which operational notifications each active administrator receives.</p>
           </div>
 
           <div className="multi-admin-card-list">
@@ -1725,7 +1659,7 @@ export function AdminManagementConsole({
                     <b>{row.name}</b>
                     <small>
                       {row.email} · {row.roleName}
-                      {row.isPrimaryOwner ? ' · Protected Super Owner' : ''}
+                      {row.isPrimaryOwner ? ' · Owner' : ''}
                     </small>
                   </div>
                   <button
@@ -1734,7 +1668,7 @@ export function AdminManagementConsole({
                     disabled={busy}
                     onClick={() => void handleSaveNotificationRow(row)}
                   >
-                    Save Preferences
+                    Save Alerts
                   </button>
                 </div>
 
@@ -1755,7 +1689,7 @@ export function AdminManagementConsole({
                         className={'notif-event-toggle' + (!hasPerm ? ' is-unpermitted' : '')}
                         title={
                           !hasPerm
-                            ? `Requires "${ev.category}" view permission for this admin to receive alerts.`
+                            ? `Requires "${ev.category}" permission for this admin.`
                             : ev.label
                         }
                       >
@@ -1767,7 +1701,7 @@ export function AdminManagementConsole({
                         />
                         <span>
                           <b>{ev.label}</b>
-                          <small>{hasPerm ? `Category: ${ev.category}` : `No ${ev.category} permission`}</small>
+                          <small>{hasPerm ? ev.category : `No ${ev.category} access`}</small>
                         </span>
                       </label>
                     );
@@ -1776,113 +1710,20 @@ export function AdminManagementConsole({
               </article>
             ))}
           </div>
-        </div>
-      )}
-
-      {/* TAB 9: LOGIN MONITOR & 2FA */}
-      {activeTab === 'security' && (
-        <div className="multi-admin-section">
-          <div className="security-2fa-box">
-            <div className="panel-title">
-              <div>
-                <h3><KeyRound size={16} /> Primary Owner Two-Factor Authentication (Optional 2FA)</h3>
-                <p className="muted">
-                  Add an authenticator app (TOTP) or 6-digit email verification code challenge to your Primary Owner login.
-                </p>
-              </div>
-              <span className={'status ' + (ownerAccount?.twoFactorEnabled ? 'approved' : '')}>
-                {ownerAccount?.twoFactorEnabled
-                  ? `Enabled (${ownerAccount.twoFactorMethod === 'totp' ? 'Authenticator TOTP' : 'Email OTP'})`
-                  : 'Disabled'}
-              </span>
-            </div>
-
-            {ownerAccount?.twoFactorEnabled ? (
-              <div className="owner-2fa-active-bar">
-                <p className="muted">
-                  Your Primary Owner account requires a 6-digit verification code whenever signing in.
-                </p>
-                <button
-                  type="button"
-                  className="secondary-btn danger-outline-btn"
-                  disabled={busy}
-                  onClick={() => void handleOwnerDisable2FA()}
-                >
-                  Disable 2FA
-                </button>
-              </div>
-            ) : (
-              <div className="owner-2fa-setup-box">
-                <div className="owner-2fa-controls">
-                  <select
-                    value={twoFaMethod}
-                    onChange={(e) => setTwoFaMethod(e.target.value as 'totp' | 'email_otp')}
-                  >
-                    <option value="totp">Authenticator App (TOTP · Google/Microsoft Authenticator)</option>
-                    <option value="email_otp">Email One-Time Verification Code</option>
-                  </select>
-                  <button
-                    type="button"
-                    className="primary-btn"
-                    disabled={busy}
-                    onClick={() => void handleOwnerSetup2FA()}
-                  >
-                    {twoFaMethod === 'totp' ? 'Generate Authenticator Secret' : 'Enable Email OTP 2FA'}
-                  </button>
-                </div>
-
-                {twoFaSecret && (
-                  <form className="totp-verify-card" onSubmit={(e) => void handleOwnerConfirmTotp(e)}>
-                    <p>
-                      Enter this Base32 secret key into your authenticator app, then enter the 6-digit code below to activate TOTP:
-                    </p>
-                    <div className="totp-secret-row">
-                      <code>{twoFaSecret}</code>
-                      <button
-                        type="button"
-                        className="secondary-btn compact-btn"
-                        onClick={() => copyText(twoFaSecret, 'Authenticator secret')}
-                      >
-                        <Copy size={13} /> Copy Secret
-                      </button>
-                    </div>
-                    {twoFaOtpUri && <small className="muted">URI: {twoFaOtpUri}</small>}
-                    <div className="totp-code-confirm-row">
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        maxLength={6}
-                        required
-                        value={twoFaVerifyCode}
-                        onChange={(e) => setTwoFaVerifyCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                        placeholder="Enter 6-digit code"
-                      />
-                      <button type="submit" className="primary-btn" disabled={busy || twoFaVerifyCode.length !== 6}>
-                        Verify &amp; Activate TOTP
-                      </button>
-                    </div>
-                  </form>
-                )}
-              </div>
-            )}
-          </div>
 
           <div className="multi-admin-subhead">
-            <h3><ShieldAlert size={16} /> Administrator Login &amp; Access Monitoring ({loginEvents.length})</h3>
-            <p className="muted">
-              Tracks successful logins, failed attempts, 2FA challenges, and blocked attempts from suspended or removed admins.
-            </p>
+            <h3><ShieldAlert size={16} /> Recent Admin Sign-Ins ({loginEvents.length})</h3>
           </div>
 
           <div className="multi-admin-card-list">
             {loginEvents.length ? (
-              loginEvents.slice(0, 60).map((ev) => (
+              loginEvents.slice(0, 25).map((ev) => (
                 <article className="audit-log-card" key={ev.id}>
                   <div className="audit-log-head">
                     <div>
                       <div className="audit-log-title-line">
                         <strong>{ev.adminName || ev.email}</strong>
-                        <span className="status">{ev.roleName}</span>
+                        <span className="muted">· {ev.roleName}</span>
                         <span
                           className={
                             'status ' +
@@ -1896,16 +1737,110 @@ export function AdminManagementConsole({
                           {ev.outcome.replace(/_/g, ' ')}
                         </span>
                       </div>
-                      <small>
+                      <small className="tabular-nums">
                         {ev.email} · {new Date(ev.createdAt).toLocaleString()} · IP: {ev.ipAddress || 'unknown'}
+                        {ev.reason ? ` · ${ev.reason}` : ''}
                       </small>
-                      {ev.reason && <small>Detail: {ev.reason}</small>}
                     </div>
                   </div>
                 </article>
               ))
             ) : (
               <p className="muted">No administrator login events logged yet.</p>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 5: ACTIVITY LOGS */}
+      {primaryTab === 'logs' && (
+        <div className="multi-admin-section">
+          <div className="audit-immutable-banner">
+            <Lock size={15} />
+            <span>
+              <strong>Permanent Audit Trail:</strong> Every admin action and state change is logged automatically and cannot be deleted.
+            </span>
+          </div>
+
+          <div className="multi-admin-toolbar">
+            <label className="admin-inline-search">
+              <Search size={15} />
+              <input
+                type="search"
+                value={logSearch}
+                onChange={(e) => setLogSearch(e.target.value)}
+                placeholder="Search logs by admin, action, or reference..."
+              />
+            </label>
+            <select value={logAdminFilter} onChange={(e) => setLogAdminFilter(e.target.value)}>
+              <option value="all">All admins</option>
+              {admins.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.fullName}
+                </option>
+              ))}
+            </select>
+            <select value={logCategoryFilter} onChange={(e) => setLogCategoryFilter(e.target.value)}>
+              <option value="all">All areas</option>
+              {[...PERMISSION_CATEGORIES, 'security', 'auth', 'system'].map((cat) => (
+                <option key={cat} value={cat}>
+                  {cat}
+                </option>
+              ))}
+            </select>
+            <button type="button" className="secondary-btn" onClick={exportLogsCsv}>
+              <Download size={14} /> Export CSV ({filteredLogs.length})
+            </button>
+          </div>
+
+          <div className="multi-admin-card-list">
+            {filteredLogs.length ? (
+              filteredLogs.slice(0, 100).map((log) => {
+                const isExpanded = Boolean(expandedLogIds[log.id]);
+                const hasDiff = Boolean(log.previousState || log.updatedState);
+                return (
+                  <article className="audit-log-card" key={log.id}>
+                    <div className="audit-log-head">
+                      <div>
+                        <div className="audit-log-title-line">
+                          <strong>{log.summary || log.actionPerformed}</strong>
+                          <span className="status approved">{log.actionPerformed.replace(/_/g, ' ')}</span>
+                        </div>
+                        <small className="tabular-nums">
+                          {log.adminName} ({log.roleName}) · {log.category} ·{' '}
+                          {new Date(log.createdAt).toLocaleString()} · IP {log.ipAddress || 'unknown'}
+                        </small>
+                      </div>
+                      {hasDiff && (
+                        <button
+                          type="button"
+                          className="secondary-btn compact-btn"
+                          onClick={() =>
+                            setExpandedLogIds((prev) => ({ ...prev, [log.id]: !prev[log.id] }))
+                          }
+                        >
+                          <FileClock size={14} /> {isExpanded ? 'Hide Details' : 'Details'}
+                        </button>
+                      )}
+                    </div>
+
+                    {isExpanded && hasDiff && (
+                      <div className="audit-diff-grid">
+                        <div>
+                          <small>Before</small>
+                          <pre>{JSON.stringify(log.previousState ?? null, null, 2)}</pre>
+                        </div>
+                        <div>
+                          <small>After</small>
+                          <pre>{JSON.stringify(log.updatedState ?? null, null, 2)}</pre>
+                        </div>
+                      </div>
+                    )}
+                  </article>
+                );
+              })
+            ) : (
+              <p className="muted">No activity log entries match your filters.</p>
             )}
           </div>
         </div>
@@ -1987,8 +1922,8 @@ export function AdminManagementConsole({
                     }
                   />
                   <div>
-                    <b>Require 2FA on Login</b>
-                    <small>Enables Email OTP or TOTP verification for this admin.</small>
+                    <b>Require 2FA on Sign-In</b>
+                    <small>Prompts for a verification code when signing in.</small>
                   </div>
                 </label>
 
@@ -2006,8 +1941,8 @@ export function AdminManagementConsole({
                     }}
                   />
                   <div>
-                    <b>Enable Custom Permission Overrides</b>
-                    <small>Uncheck to reset strictly to the assigned role defaults.</small>
+                    <b>Customize Individual Permissions</b>
+                    <small>Uncheck to reset to the selected role defaults.</small>
                   </div>
                 </label>
               </div>
@@ -2023,7 +1958,7 @@ export function AdminManagementConsole({
                   Cancel
                 </button>
                 <button type="submit" className="primary-btn" disabled={busy}>
-                  <Check size={15} /> {busy ? 'Saving...' : 'Save Administrator Changes'}
+                  <Check size={15} /> {busy ? 'Saving...' : 'Save Changes'}
                 </button>
               </div>
             </form>
@@ -2031,7 +1966,7 @@ export function AdminManagementConsole({
         </div>
       )}
 
-      {/* SENSITIVE ACTION CONFIRMATION MODAL */}
+      {/* CONFIRMATION MODAL */}
       {confirmModal && (
         <div className="overlay" onClick={() => !busy && setConfirmModal(null)}>
           <section className="multi-admin-confirm-modal" onClick={(e) => e.stopPropagation()}>
@@ -2047,11 +1982,11 @@ export function AdminManagementConsole({
 
             {confirmModal.reasonRequired && (
               <label className="confirm-reason-field">
-                Suspension reason
+                Reason (optional)
                 <input
                   value={confirmReason}
                   onChange={(e) => setConfirmReason(e.target.value)}
-                  placeholder="e.g. Temporary policy review"
+                  placeholder="e.g. Temporary review"
                 />
               </label>
             )}
@@ -2071,7 +2006,7 @@ export function AdminManagementConsole({
                 disabled={busy}
                 onClick={() => void executeConfirmModal()}
               >
-                {busy ? 'Processing...' : confirmModal.confirmLabel}
+                {busy ? 'Working...' : confirmModal.confirmLabel}
               </button>
             </div>
           </section>
@@ -2079,4 +2014,8 @@ export function AdminManagementConsole({
       )}
     </section>
   );
+}
+
+function UsersHintIcon() {
+  return <ShieldCheck size={26} />;
 }

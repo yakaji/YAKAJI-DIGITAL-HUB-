@@ -58,6 +58,7 @@ export function AffiliateDashboard({
   affiliateCryptoTxHash = '',
   setAffiliateCryptoTxHash,
   submitAffiliateCryptoTx,
+  paystackReady = false,
 }: {
   user: { userId: string; email?: string; name?: string } | null;
   signIn: () => Promise<void>;
@@ -112,6 +113,7 @@ export function AffiliateDashboard({
   affiliateCryptoTxHash?: string;
   setAffiliateCryptoTxHash?: (next: string) => void;
   submitAffiliateCryptoTx?: (e: FormEvent) => Promise<void>;
+  paystackReady?: boolean;
 }) {
   const [activeTab, setActiveTab] = useState<AffiliateTab>('catalog');
   const [productQuery, setProductQuery] = useState('');
@@ -462,7 +464,9 @@ export function AffiliateDashboard({
                   onChange={e => setAffiliateForm({ ...affiliateForm, paymentMethod: e.target.value })}
                 >
                   <option value="Wallet">1. Pay from marketplace wallet</option>
-                  <option value="Paystack">2. Pay with Paystack</option>
+                  <option value="Paystack" disabled={!paystackReady}>
+                    2. Pay with Paystack{paystackReady ? '' : ' — awaiting setup'}
+                  </option>
                   <option value="Bank transfer">3. Manual bank transfer</option>
                   {activeCryptoWallets.length > 0 ? (
                     <option value="Crypto">

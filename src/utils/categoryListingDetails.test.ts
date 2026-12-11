@@ -67,3 +67,12 @@ test('formatCategorySpecEntries and summarizeCategorySpecsLine order fields acco
     'Web / Mobile App Development · 48 Hours · 3 Revisions'
   );
 });
+
+test('category specs are completely optional across Electronics, Digital Services, and Other', () => {
+  for (const cat of ['Electronics', 'Digital Services', 'Other']) {
+    assert.deepEqual(sanitizeCategorySpecs(cat, undefined), {});
+    assert.deepEqual(sanitizeCategorySpecs(cat, {}), {});
+    assert.deepEqual(formatCategorySpecEntries(cat, {}), []);
+    assert.equal(summarizeCategorySpecsLine(cat, {}), '');
+  }
+});
