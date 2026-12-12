@@ -120,7 +120,7 @@ import {
 } from './utils/announcements';
 import {
   ArrowLeft, ArrowRight, Award, BarChart3, Bell, BookOpen, Briefcase, Building2, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp,
-  Code2, Coins, Copy, Download, Droplets, ExternalLink, Eye, FileArchive, FileText, Film, Globe, GraduationCap, Headphones, Heart, History, Home, ImagePlus, Laptop, LayoutDashboard,
+  Code2, Coins, Copy, Download, Droplets, ExternalLink, Eye, FileArchive, FileText, Film, Globe, GraduationCap, Headphones, Heart, History, Home, Laptop, LayoutDashboard,
   Lock, LogIn, LogOut, MapPin, Megaphone, Menu, MessageCircle, MessageSquare, Package,
   PlayCircle, Plus, Search, Share2, ShieldCheck, Shirt, ShoppingBag, Star, Store, Tag,
   Trash2, TrendingUp, Truck, UploadCloud, UserRound, Users, Utensils, Wallet, X, Zap
@@ -169,9 +169,13 @@ import { peekFileHeaderBytes, readFileToBase64 } from './utils/fileBase64';
 import {
   MAX_PRODUCT_IMAGE_BYTES,
   MAX_PRODUCT_VIDEO_BYTES,
-  PRODUCT_MEDIA_ALL_ACCEPT,
   classifyProductMediaFile,
 } from './utils/mediaUpload';
+import { ProductMediaPicker } from './components/ProductMediaPicker';
+import { PrivacyPolicyPage } from './components/PrivacyPolicyPage';
+import { PRIVACY_POLICY_META, isPrivacyPolicyPath } from './utils/privacyPolicy';
+import { TermsOfServicePage } from './components/TermsOfServicePage';
+import { TERMS_OF_SERVICE_META, isTermsOfServicePath } from './utils/termsOfService';
 
 type User = {
   userId: string;
@@ -473,7 +477,7 @@ function App() {
     description: '',
     returnPolicy: '',
   });
-  const [page, setPage] = useState<'home' | 'catalog' | 'category' | 'properties' | 'shops' | 'shop' | 'vendor' | 'admin' | 'admin-history' | 'admin-invite' | 'profile' | 'wallet' | 'support' | 'orders' | 'affiliate' | 'login' | 'signup' | 'reset-password'>('home');
+  const [page, setPage] = useState<'home' | 'catalog' | 'category' | 'properties' | 'shops' | 'shop' | 'vendor' | 'admin' | 'admin-history' | 'admin-invite' | 'profile' | 'wallet' | 'support' | 'privacy' | 'terms' | 'orders' | 'affiliate' | 'login' | 'signup' | 'reset-password'>('home');
   const [adminProfile, setAdminProfile] = useState<ResolvedAdminContext | null>(null);
   const [inviteToken, setInviteToken] = useState('');
   const [multiAdminTab, setMultiAdminTab] = useState<MultiAdminTab>('all');
@@ -741,6 +745,22 @@ function App() {
     setMobileMenuOpen(false);
     if (window.location.pathname !== '/properties') pushCleanPath('/properties');
     void loadProperties();
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+  function navigatePrivacy() {
+    setPage('privacy');
+    setMobileMenuOpen(false);
+    if (!isPrivacyPolicyPath(window.location.pathname)) {
+      pushCleanPath(PRIVACY_POLICY_META.canonicalPath);
+    }
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+  function navigateTerms() {
+    setPage('terms');
+    setMobileMenuOpen(false);
+    if (!isTermsOfServicePath(window.location.pathname)) {
+      pushCleanPath(TERMS_OF_SERVICE_META.canonicalPath);
+    }
     window.scrollTo({ top: 0, behavior: 'auto' });
   }
   function navigateListProperty() {
@@ -1952,6 +1972,14 @@ function App() {
         setPage('support');
         return;
       }
+      if (isPrivacyPolicyPath(path)) {
+        setPage('privacy');
+        return;
+      }
+      if (isTermsOfServicePath(path)) {
+        setPage('terms');
+        return;
+      }
       if (path === '/login') {
         setPage('login');
         return;
@@ -1966,7 +1994,7 @@ function App() {
       }
       if (path === '/') {
         setCategory('All');
-        setPage(current => (['catalog', 'category', 'properties', 'profile', 'wallet', 'shops', 'shop', 'admin', 'admin-history', 'admin-invite', 'login', 'signup', 'reset-password'].includes(current) ? 'home' : current));
+        setPage(current => (['catalog', 'category', 'properties', 'profile', 'wallet', 'shops', 'shop', 'admin', 'admin-history', 'admin-invite', 'privacy', 'terms', 'login', 'signup', 'reset-password'].includes(current) ? 'home' : current));
       }
     };
     applyPath();
@@ -4527,6 +4555,8 @@ function App() {
           else navigateLogin();
         }}
         onBackHome={navigateHome}
+        onOpenPrivacy={navigatePrivacy}
+        onOpenTerms={navigateTerms}
       />
     )}
 
@@ -5112,6 +5142,30 @@ function App() {
       </section>
       <section className="panel"><h2>Refund & Return Policy</h2><p>Contact support within 48 hours after delivery if an item is damaged, incorrect or significantly different from its listing. Keep the product, packaging and proof of purchase while your request is reviewed.</p><p>Digital products and services are generally not returnable after delivery, download, access or activation, except where delivery failed, the product is materially defective or applicable law requires otherwise.</p><p>Refunds are not automatic. The support team reviews each request, may ask for photos or order details, and confirms whether it is approved. Approved refunds are returned through the original payment method where possible. Bank-transfer refunds may require verified bank details.</p><p><b>How to request:</b> Send your order number, reason and supporting evidence through this chat, WhatsApp or email. Do not send passwords, card PINs or OTPs.</p></section>
     </main>}
+    {page === 'privacy' && (
+      <PrivacyPolicyPage
+        onBackHome={navigateHome}
+        onOpenSupport={() => {
+          setPage('support');
+          pushCleanPath('/contact');
+          window.scrollTo({ top: 0, behavior: 'auto' });
+        }}
+        onOpenTerms={navigateTerms}
+        onNotice={flash}
+      />
+    )}
+    {page === 'terms' && (
+      <TermsOfServicePage
+        onBackHome={navigateHome}
+        onOpenSupport={() => {
+          setPage('support');
+          pushCleanPath('/contact');
+          window.scrollTo({ top: 0, behavior: 'auto' });
+        }}
+        onOpenPrivacy={navigatePrivacy}
+        onNotice={flash}
+      />
+    )}
     {page === 'orders' && <main className="workspace">
       <button className="back-link" onClick={navigateHome}><ArrowLeft size={16}/> Back to marketplace</button>
       <div className="workspace-heading"><div><span className="eyebrow">YOUR PURCHASES &amp; DIGITAL LIBRARY</span><h1>My Orders &amp; Downloads</h1><p>Track deliveries, open instant eBook and course downloads, or email an extra copy anytime.</p></div><button className="secondary-btn" onClick={loadCustomerOrders} disabled={customerOrdersLoading}>{customerOrdersLoading ? 'Refreshing...' : 'Refresh history'}</button></div>
@@ -6127,7 +6181,7 @@ function App() {
       <section className="panel" id="admin-products"><div className="panel-title" id="product-editor"><div><h2>{editing ? 'Edit marketplace product' : 'Add a product to Yakaji Digital Hub'}</h2><p>Publish products directly to the marketplace. Add photos, videos, social media profiles, category specs, eBooks, course files, options and stock.</p></div>{editing && <button className="secondary-btn" onClick={startNewProduct}>Cancel edit</button>}</div><form className="product-form" onSubmit={saveProduct}><label>Product name<input required value={draft.name} onChange={e => setDraft({...draft,name:e.target.value})} placeholder="Enter product name"/></label><label>Category<select value={draft.category} onChange={e => { const nextCategory = e.target.value; setDraft(current => ({ ...current, category: nextCategory, ...(nextCategory === 'Social Media' && !current.socialMediaDetails ? { socialMediaDetails: createDefaultSocialMediaDetails() } : {}), ...(!editing && current.digitalAssets.length === 0 ? { digitalProductType: getDefaultDigitalProductType(nextCategory) } : {}) })); }}>{categories.map(x=><option key={x}>{x}</option>)}</select></label><label>Standard price (₦)<input required type="number" min="1" value={draft.price} onChange={e => setDraft({...draft,price:e.target.value})}/></label>
         <label>Discount method<select value={draft.discountMode} onChange={e=>setDraft({...draft,discountMode:e.target.value,discountValue:''})}><option value="none">No discount</option><option value="manual">Enter discount price</option><option value="percentage">Enter discount percentage</option></select></label>
         {draft.discountMode !== 'none' && <label>{draft.discountMode === 'manual' ? 'Discount price (₦)' : 'Discount percentage (%)'}<input required type="number" min="1" max={draft.discountMode === 'percentage' ? 99 : undefined} step="1" value={draft.discountValue} onChange={e=>setDraft({...draft,discountValue:e.target.value})}/><small>{draft.discountMode === 'manual' ? 'Enter the exact sale price. It must be lower than the standard price.' : 'The sale price will be calculated automatically from the standard price.'}</small></label>}
-        {draft.discountMode !== 'none' && <><label>Discount starts (optional)<input type="datetime-local" value={draft.discountStartAt} onChange={e=>setDraft({...draft,discountStartAt:e.target.value})}/></label><label>Discount ends (optional)<input type="datetime-local" value={draft.discountEndAt} onChange={e=>setDraft({...draft,discountEndAt:e.target.value})}/></label></>}<label>Available stock<input required type="number" min="0" value={draft.stock} onChange={e => setDraft({...draft,stock:e.target.value})}/></label><label>Product label<input value={draft.tag} onChange={e => setDraft({...draft,tag:e.target.value})} placeholder="New / Popular / Sale"/></label><label>Options / variations<input value={draft.options} onChange={e => setDraft({...draft,options:e.target.value})} placeholder="Small, Medium, Large or Basic, Pro"/></label><label>Affiliate commission (%)<input type="number" required min="0" max="25" step="1" value={draft.affiliateCommissionPercent} onChange={e => setDraft({...draft,affiliateCommissionPercent:e.target.value})}/><small>Choose 0% to disable affiliate earnings, or 5%–25% to pay an affiliate on verified sales.</small></label>{isPrimaryOwner && <label>Marketplace commission (%)<input type="number" min="0" max="100" step="0.1" value={draft.marketplaceCommissionPercent} onChange={e=>setDraft({...draft,marketplaceCommissionPercent:e.target.value})} placeholder={'Use marketplace default: '+(settings?.commissionPercent ?? 8)+'%'}/><small>Owner only. Leave blank to use the current marketplace default of {settings?.commissionPercent ?? 8}%.</small></label>}<label className="full-field">Description<textarea required rows={3} value={draft.description} onChange={e => setDraft({...draft,description:e.target.value})} placeholder="Describe the product clearly"/></label><label className="full-field upload-field"><span><ImagePlus/> Product images and videos (optional when editing)</span><input type="file" multiple accept={PRODUCT_MEDIA_ALL_ACCEPT} onChange={e => setSelectedFiles(Array.from(e.target.files || []))}/><small>Choose new photos or videos to add. Existing media stays unless you remove it below. Any photo format up to 15MB and videos up to 35MB each.</small>{selectedFiles.length > 0 && <b>{selectedFiles.length} new file(s) selected</b>}{(draft.images.length + draft.videos.length > 0) && <small>{draft.images.length} saved image(s), {draft.videos.length} saved video(s)</small>}</label>{editing && draft.id && <div className="full-field product-media-editor"><b>Current product photos</b><div className="product-media-edit-grid">{(products.find(p=>p.id===draft.id)?.images || []).map((src,index)=><div className="product-media-edit-item" key={draft.images[index] || index}><img src={src} alt={'Product photo '+(index+1)}/><button type="button" className="danger-icon" onClick={()=>setDraft(current=>({...current,images:current.images.filter((_,i)=>i!==index)}))}>Remove photo</button></div>)}</div><small>Photo changes are optional. Removing a photo updates the product gallery when you save.</small></div>}{draft.category === 'Social Media' ? <SocialMediaListingEditor value={draft.socialMediaDetails} disabled={busy} onChange={(nextSocial) => setDraft(current => ({ ...current, socialMediaDetails: nextSocial }))}/> : <CategorySpecsEditor category={draft.category} value={draft.categorySpecs} disabled={busy} onChange={(nextSpecs) => setDraft(current => ({ ...current, categorySpecs: nextSpecs }))}/>}<DigitalAssetsEditor productId={editing ? draft.id : undefined} category={draft.category} digitalProductType={draft.digitalProductType} digitalAssets={draft.digitalAssets} digitalDeliveryNote={draft.digitalDeliveryNote} disabled={busy} onChangeType={(nextType) => setDraft(current => ({ ...current, digitalProductType: nextType }))} onChangeAssets={(nextAssets) => setDraft(current => ({ ...current, digitalAssets: nextAssets }))} onChangeNote={(nextNote) => setDraft(current => ({ ...current, digitalDeliveryNote: nextNote }))}/><button className="primary-btn" disabled={busy}>{busy ? 'Saving product...' : editing ? 'Save changes' : 'Publish product'} <UploadCloud size={17}/></button></form>
+        {draft.discountMode !== 'none' && <><label>Discount starts (optional)<input type="datetime-local" value={draft.discountStartAt} onChange={e=>setDraft({...draft,discountStartAt:e.target.value})}/></label><label>Discount ends (optional)<input type="datetime-local" value={draft.discountEndAt} onChange={e=>setDraft({...draft,discountEndAt:e.target.value})}/></label></>}<label>Available stock<input required type="number" min="0" value={draft.stock} onChange={e => setDraft({...draft,stock:e.target.value})}/></label><label>Product label<input value={draft.tag} onChange={e => setDraft({...draft,tag:e.target.value})} placeholder="New / Popular / Sale"/></label><label>Options / variations<input value={draft.options} onChange={e => setDraft({...draft,options:e.target.value})} placeholder="Small, Medium, Large or Basic, Pro"/></label><label>Affiliate commission (%)<input type="number" required min="0" max="25" step="1" value={draft.affiliateCommissionPercent} onChange={e => setDraft({...draft,affiliateCommissionPercent:e.target.value})}/><small>Choose 0% to disable affiliate earnings, or 5%–25% to pay an affiliate on verified sales.</small></label>{isPrimaryOwner && <label>Marketplace commission (%)<input type="number" min="0" max="100" step="0.1" value={draft.marketplaceCommissionPercent} onChange={e=>setDraft({...draft,marketplaceCommissionPercent:e.target.value})} placeholder={'Use marketplace default: '+(settings?.commissionPercent ?? 8)+'%'}/><small>Owner only. Leave blank to use the current marketplace default of {settings?.commissionPercent ?? 8}%.</small></label>}<label className="full-field">Description<textarea required rows={3} value={draft.description} onChange={e => setDraft({...draft,description:e.target.value})} placeholder="Describe the product clearly"/></label><ProductMediaPicker selectedFiles={selectedFiles} onChangeFiles={setSelectedFiles} allowVideos={true} disabled={busy} savedImagesCount={draft.images.length} savedVideosCount={draft.videos.length} helperText="Choose photos or videos directly from your gallery. Existing media stays unless you remove it below. Any photo format up to 15MB and videos up to 35MB each." />{editing && draft.id && <div className="full-field product-media-editor"><b>Current product photos</b><div className="product-media-edit-grid">{(products.find(p=>p.id===draft.id)?.images || []).map((src,index)=><div className="product-media-edit-item" key={draft.images[index] || index}><img src={src} alt={'Product photo '+(index+1)}/><button type="button" className="danger-icon" onClick={()=>setDraft(current=>({...current,images:current.images.filter((_,i)=>i!==index)}))}>Remove photo</button></div>)}</div><small>Photo changes are optional. Removing a photo updates the product gallery when you save.</small></div>}{draft.category === 'Social Media' ? <SocialMediaListingEditor value={draft.socialMediaDetails} disabled={busy} onChange={(nextSocial) => setDraft(current => ({ ...current, socialMediaDetails: nextSocial }))}/> : <CategorySpecsEditor category={draft.category} value={draft.categorySpecs} disabled={busy} onChange={(nextSpecs) => setDraft(current => ({ ...current, categorySpecs: nextSpecs }))}/>}<DigitalAssetsEditor productId={editing ? draft.id : undefined} category={draft.category} digitalProductType={draft.digitalProductType} digitalAssets={draft.digitalAssets} digitalDeliveryNote={draft.digitalDeliveryNote} disabled={busy} onChangeType={(nextType) => setDraft(current => ({ ...current, digitalProductType: nextType }))} onChangeAssets={(nextAssets) => setDraft(current => ({ ...current, digitalAssets: nextAssets }))} onChangeNote={(nextNote) => setDraft(current => ({ ...current, digitalDeliveryNote: nextNote }))}/><button className="primary-btn" disabled={busy}>{busy ? 'Saving product...' : editing ? 'Save changes' : 'Publish product'} <UploadCloud size={17}/></button></form>
       </section>
       )}
 
@@ -7380,6 +7434,8 @@ function App() {
             <button onClick={navigateProperties}>Properties</button>
             <button onClick={() => { setPage('support'); pushCleanPath('/contact'); window.scrollTo({ top: 0, behavior: 'auto' }); }}>Contact Us</button>
             <button onClick={() => setPage('support')}>Help &amp; Support</button>
+            <button onClick={navigateTerms}>Terms of Service</button>
+            <button onClick={navigatePrivacy}>Privacy Policy</button>
             <button onClick={openVendor}>Vendor Portal</button>
             <button onClick={openAffiliate}>Affiliate Programme</button>
             <button onClick={() => { if (user) void openWallet(); else navigateLogin(); }}>My Wallet</button>
@@ -7388,7 +7444,7 @@ function App() {
         </div>
         <div className="footer-bottom">
           <span>© {new Date().getFullYear()} Yakaji Digital Hub. All rights reserved.</span>
-          <span>Secure Checkout · Verified Independent Vendors</span>
+          <span>Secure Checkout · Verified Independent Vendors · <button type="button" className="footer-legal-link" onClick={navigateTerms}>Terms of Service</button> · <button type="button" className="footer-legal-link" onClick={navigatePrivacy}>Privacy Policy</button></span>
         </div>
       </div>
     </footer>

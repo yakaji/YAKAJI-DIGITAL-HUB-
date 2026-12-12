@@ -29,10 +29,8 @@ import {
   Wallet
 } from 'lucide-react';
 import { ShopAvatar, ShopCoverBanner } from './ShopDirectoryView';
-import {
-  PRODUCT_MEDIA_ALL_ACCEPT,
-  PRODUCT_MEDIA_IMAGE_ONLY_ACCEPT,
-} from '../utils/mediaUpload';
+import { PRODUCT_MEDIA_IMAGE_ONLY_ACCEPT } from '../utils/mediaUpload';
+import { ProductMediaPicker } from './ProductMediaPicker';
 import { VerifiedShopBadge } from './VerifiedShopBadge';
 import { VendorAnnouncementPanel } from './VendorAnnouncementPanel';
 import { VendorVerificationWizard } from './VendorVerificationWizard';
@@ -1280,28 +1278,19 @@ export function VendorDashboard({
                       placeholder="Describe the product clearly"
                     />
                   </label>
-                  <label className="full-field upload-field">
-                    <span>
-                      <ImagePlus /> Product {isAdmin || entitlements.allowProductVideos ? 'images and videos' : 'images'} (optional when editing)
-                    </span>
-                    <input
-                      type="file"
-                      multiple
-                      disabled={productLimitReached}
-                      accept={isAdmin || entitlements.allowProductVideos ? PRODUCT_MEDIA_ALL_ACCEPT : PRODUCT_MEDIA_IMAGE_ONLY_ACCEPT}
-                      onChange={e => setSelectedFiles(Array.from(e.target.files || []))}
-                    />
-                    <small>
-                      {entitlements.planName}: up to {entitlements.maxProductImages} photos of any format (max 15MB each)
-                      {isAdmin || entitlements.allowProductVideos
+                  <ProductMediaPicker
+                    selectedFiles={selectedFiles}
+                    onChangeFiles={setSelectedFiles}
+                    allowVideos={Boolean(isAdmin || entitlements.allowProductVideos)}
+                    disabled={productLimitReached}
+                    savedImagesCount={draft.images.length}
+                    savedVideosCount={draft.videos.length}
+                    helperText={`${entitlements.planName}: up to ${entitlements.maxProductImages} photos of any format (max 15MB each)${
+                      isAdmin || entitlements.allowProductVideos
                         ? ' and promo videos up to 35MB each.'
-                        : ' · Promo video uploads unlock on Plus (₦5,000/mo).'}
-                    </small>
-                    {selectedFiles.length > 0 && <b>{selectedFiles.length} new file(s) selected</b>}
-                    {draft.images.length + draft.videos.length > 0 && (
-                      <small>{draft.images.length} saved image(s), {draft.videos.length} saved video(s)</small>
-                    )}
-                  </label>
+                        : ' · Promo video uploads unlock on Plus (₦5,000/mo).'
+                    }`}
+                  />
                   {editing && draft.id && (
                     <div className="full-field product-media-editor">
                       <b>Current product photos</b>

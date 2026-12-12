@@ -90,6 +90,24 @@ test('classifyProductMediaFile rejects non-media executables and documents', () 
   assert.equal(classifyProductMediaFile({ fileName: 'payload.exe', contentType: 'application/octet-stream' }), null);
   assert.ok(MAX_PRODUCT_IMAGE_BYTES >= 15 * 1024 * 1024);
   assert.ok(MAX_PRODUCT_VIDEO_BYTES >= 35 * 1024 * 1024);
-  assert.ok(PRODUCT_MEDIA_IMAGE_ONLY_ACCEPT.includes('.heic'));
-  assert.ok(PRODUCT_MEDIA_ALL_ACCEPT.includes('.mov'));
+  assert.equal(PRODUCT_MEDIA_IMAGE_ONLY_ACCEPT, 'image/*');
+  assert.equal(PRODUCT_MEDIA_ALL_ACCEPT, 'image/*,video/*');
 });
+
+test('mergeSelectedMediaFiles appends new files and deduplicates repeats', async () => {
+  const { mergeSelectedMediaFiles, formatMediaBytesLabel } = await import('./mediaUpload');
+  const f1 = { name: 'a.jpg', size: 1024, lastModified: 100 } as File;
+  const f2 = { name: 'b.png', size: 2048, lastModified: 200 } as File;
+  const f1Dup = { name: 'a.jpg', size: 1024, lastModified: 100 } as File;
+  const v1 = { name: 'demo.mp4', size: 5 * 1024 * 1024, lastModified: 300 } as File;
+
+  const first = mergeSelectedMediaFiles([], [f1, f2]);
+  assert.equal(first.length, 2);
+
+  const second = mergeSelectedMediaFiles(first, [f1Dup, v1]);
+  assert.equal(second.length, 3);
+  assert.equal(second[2].name, 'demo.mp4');
+  assert.equal(formatMediaBytesLabel(1024), '1 KB');
+  assert.equal(formatMediaBytesLabel(2.5 * 1024 * 1024), '2.5 MB');
+});
+

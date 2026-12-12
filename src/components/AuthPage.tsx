@@ -45,6 +45,8 @@ type AuthPageProps = {
   onAuthenticated: (user: AuthUser, noticeMessage?: string) => Promise<void> | void;
   onNavigateMode: (mode: 'login' | 'signup') => void;
   onBackHome: () => void;
+  onOpenPrivacy?: () => void;
+  onOpenTerms?: () => void;
 };
 
 export function AuthPage({
@@ -56,6 +58,8 @@ export function AuthPage({
   onAuthenticated,
   onNavigateMode,
   onBackHome,
+  onOpenPrivacy,
+  onOpenTerms,
 }: AuthPageProps) {
   const [mode, setMode] = useState<AuthFlowMode>(initialMode);
   const [fullName, setFullName] = useState('');
@@ -926,6 +930,23 @@ export function AuthPage({
               >
                 {mode === 'login' ? 'Create an account' : 'Sign in instead'}
               </button>
+            </div>
+          )}
+
+          {(onOpenTerms || onOpenPrivacy) && (
+            <div className="auth-card-legal">
+              <span>By continuing, you agree to our </span>
+              {onOpenTerms && (
+                <button type="button" className="auth-inline-link" onClick={onOpenTerms}>
+                  Terms of Service
+                </button>
+              )}
+              {onOpenTerms && onOpenPrivacy && <span aria-hidden="true"> · </span>}
+              {onOpenPrivacy && (
+                <button type="button" className="auth-inline-link" onClick={onOpenPrivacy}>
+                  Privacy Policy
+                </button>
+              )}
             </div>
           )}
         </div>

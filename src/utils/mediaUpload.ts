@@ -7,10 +7,37 @@ export const MAX_PRODUCT_VIDEO_BYTES = 35 * 1024 * 1024;
 export const MAX_IMAGE_BASE64_LENGTH = Math.ceil(MAX_PRODUCT_IMAGE_BYTES * 1.38);
 export const MAX_VIDEO_BASE64_LENGTH = Math.ceil(MAX_PRODUCT_VIDEO_BYTES * 1.38);
 
-export const PRODUCT_MEDIA_IMAGE_ONLY_ACCEPT =
-  'image/*,.png,.jpg,.jpeg,.jfif,.pjpeg,.pjp,.webp,.gif,.heic,.heif,.avif,.bmp,.dib,.tif,.tiff,.svg,.ico,.cur,.dng,.raw,.cr2,.nef,.arw';
+// Pure MIME wildcards ensure Android Chrome & iOS Safari open the native
+// Photos / Media Gallery picker directly instead of falling back to a generic file browser.
+export const PRODUCT_MEDIA_IMAGE_ONLY_ACCEPT = 'image/*';
 
-export const PRODUCT_MEDIA_ALL_ACCEPT = `${PRODUCT_MEDIA_IMAGE_ONLY_ACCEPT},video/*,.mp4,.mov,.qt,.webm,.m4v,.mkv,.avi,.3gp,.3g2,.wmv,.flv,.mpeg,.mpg,.ogv,.ts`;
+export const PRODUCT_MEDIA_VIDEO_ONLY_ACCEPT = 'video/*';
+
+export const PRODUCT_MEDIA_ALL_ACCEPT = 'image/*,video/*';
+
+export function mergeSelectedMediaFiles(existing: File[], incoming: File[]): File[] {
+  if (!incoming.length) return existing;
+  const seen = new Set(
+    existing.map((f) => `${f.name}::${f.size}::${f.lastModified}`)
+  );
+  const merged = [...existing];
+  for (const file of incoming) {
+    const key = `${file.name}::${file.size}::${file.lastModified}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(file);
+    }
+  }
+  return merged;
+}
+
+export function formatMediaBytesLabel(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
 
 const IMAGE_EXTENSION_TO_MIME: Record<string, string> = {
   png: 'image/png',
