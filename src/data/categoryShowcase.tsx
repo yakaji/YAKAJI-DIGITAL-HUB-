@@ -1,16 +1,16 @@
 import type { ReactNode } from 'react';
-import catDigitalGoodsImg from '../assets/images/cat_digital_goods_1795440369144.jpg';
-import catOnlineCoursesImg from '../assets/images/cat_online_courses_1795440369861.jpg';
-import catSocialMediaImg from '../assets/images/cat_social_media_1795440370014.jpg';
-import catDigitalServicesImg from '../assets/images/cat_digital_services_1795440369921.jpg';
-import catElectronicsImg from '../assets/images/cat_electronics_1795440369553.jpg';
-import catFashionImg from '../assets/images/cat_fashion_1795440371337.jpg';
-import catHomeLivingImg from '../assets/images/cat_home_living_1795440371630.jpg';
-import catSpecialOffersImg from '../assets/images/cat_special_offers_1795440371255.jpg';
-import catBeautyCareImg from '../assets/images/cat_beauty_care_1795440370229.jpg';
-import catFoodGroceriesImg from '../assets/images/cat_food_groceries_1795440370165.jpg';
-import catOtherImg from '../assets/images/cat_marketplace_other_1795440371461.jpg';
-import heroMarketImg from '../assets/images/hero_marketplace_hub_1795438758209.jpg';
+import catDigitalGoodsImg from '../assets/images/cat_digital_goods_1795440369144.webp';
+import catOnlineCoursesImg from '../assets/images/cat_online_courses_1795440369861.webp';
+import catSocialMediaImg from '../assets/images/cat_social_media_1795440370014.webp';
+import catDigitalServicesImg from '../assets/images/cat_digital_services_1795440369921.webp';
+import catElectronicsImg from '../assets/images/cat_electronics_1795440369553.webp';
+import catFashionImg from '../assets/images/cat_fashion_1795440371337.webp';
+import catHomeLivingImg from '../assets/images/cat_home_living_1795440371630.webp';
+import catSpecialOffersImg from '../assets/images/cat_special_offers_1795440371255.webp';
+import catBeautyCareImg from '../assets/images/cat_beauty_care_1795440370229.webp';
+import catFoodGroceriesImg from '../assets/images/cat_food_groceries_1795440370165.webp';
+import catOtherImg from '../assets/images/cat_marketplace_other_1795440371461.webp';
+import heroMarketImg from '../assets/images/hero_marketplace_hub_1795438758209.webp';
 import {
   Award,
   BookOpen,

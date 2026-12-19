@@ -1,15 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import { auth, api, exchangeSupabaseSession, multiAdminApi, notifications, propertyApi, verifyPasswordResetToken, ws } from './lib/appdeploy-client';
 import { readCachedCatalog, resolveInitialCatalogState, writeCachedCatalog } from './utils/catalogBootstrap';
 import { supabase } from './lib/supabase';
-import { AuthPage, type RecoveryTokens } from './components/AuthPage';
-import { AdminInviteAcceptView } from './components/AdminInviteAcceptView';
-import { AdminOwnerControlCenter, type MultiAdminTab } from './components/AdminOwnerControlCenter';
-import { AdminManagementConsole } from './components/AdminManagementConsole';
-import { AdminNotificationsCenter } from './components/AdminNotificationsCenter';
-import { PropertiesPage } from './components/PropertiesPage';
-import { UserProfilePage } from './components/UserProfilePage';
-import { CustomerWalletWorkspace } from './components/CustomerWalletWorkspace';
+import type { RecoveryTokens } from './components/AuthPage';
+import type { MultiAdminTab } from './components/AdminOwnerControlCenter';
 import { resolveWalletTabFromTarget, type WalletWorkspaceTab } from './utils/walletWorkspace';
 import {
   PRIMARY_OWNER_EMAIL,
@@ -37,11 +31,22 @@ import {
   type PropertyType,
 } from './utils/properties';
 import { ORDER_FORMSPREE_ENDPOINT, submitOrderToFormspree } from './utils/formspreeCheckout';
-import { NetlifyContactForm } from './components/NetlifyContactForm';
-import heroMarketImg from './assets/images/hero_marketplace_hub_1795438758209.jpg';
-import heroCoursesImg from './assets/images/hero_online_courses_1795438758229.jpg';
-import heroServicesImg from './assets/images/hero_digital_services_1795438758557.jpg';
-import heroDealsImg from './assets/images/hero_curated_deals_1795438758085.jpg';
+import heroWomanBannerImg from './assets/images/hero_yakaji_woman_showcase_1797453660959.webp';
+import heroCoursesImg from './assets/images/hero_online_courses_1795438758229.webp';
+import heroServicesImg from './assets/images/hero_digital_services_1795438758557.webp';
+import heroDealsImg from './assets/images/hero_curated_deals_1795438758085.webp';
+import promoBestDealsImg from './assets/images/promo_best_deals_headphones_1797453662363.webp';
+import promoElectronicsPurpleImg from './assets/images/promo_electronics_laptop_purple_1797453661524.webp';
+import bannerSmartTvImg from './assets/images/banner_smart_tv_emerald_1797453660933.webp';
+import bannerFashionGoldImg from './assets/images/banner_fashion_hoodie_gold_1797453662854.webp';
+import bannerDigitalGreenImg from './assets/images/banner_digital_laptop_green_1797453661541.webp';
+import { MarketplaceLogo } from './components/MarketplaceLogo';
+import {
+  curateHomepageSections,
+  getProductDiscountBadgeText,
+  getProductSavingsAmount,
+  getRelatedProducts,
+} from './utils/storefrontSections';
 import {
   shopShowcaseCategories,
   extraCategoryPages,
@@ -51,9 +56,7 @@ import {
   CategoryLogoCluster,
   CategoryHighlightIcon
 } from './data/categoryShowcase';
-import { AdminProfitCalendar } from './components/AdminProfitCalendar';
-import { AdminOrderRow, isFulfilledOrderStatus, type AdminOrderPatchPayload, type AdminOrderRecord } from './components/AdminOrderRow';
-import { AdminOrderDetailsModal } from './components/AdminOrderDetailsModal';
+import type { AdminOrderPatchPayload, AdminOrderRecord } from './components/AdminOrderRow';
 import {
   BULK_ORDER_STATUSES,
   areAllVisibleOrdersSelected,
@@ -63,12 +66,22 @@ import {
   toggleOrderSelection,
   toggleSelectAllVisibleOrders,
 } from './utils/bulkOrderActions';
-import { VendorDashboard, type VendorAccount, type VendorProfileFormState, type VendorTab, type VendorWithdrawFormState } from './components/VendorDashboard';
-import { AffiliateDashboard } from './components/AffiliateDashboard';
-import { OrderHistoryChart } from './components/OrderHistoryChart';
-import { ShopAvatar, ShopDirectoryPage, ShopStorefrontPage } from './components/ShopDirectoryView';
+import type { VendorAccount, VendorProfileFormState, VendorTab, VendorWithdrawFormState } from './components/VendorDashboard';
+import type { BoostCreatePayload, BoostCreateResponse } from './components/VendorProductBoostManager';
+import {
+  circulateFeedWithBoosts,
+  interleavePromotedByPriority,
+  isProductBoostActive,
+  selectPromotedShowcaseProducts,
+  sortProductsWithActiveBoosts,
+  type ProductBoostRecord,
+} from './utils/productBoost';
+import { PromotedShowcaseCarousel } from './components/PromotedShowcaseCarousel';
+import { SponsoredAdBanner } from './components/SponsoredAdBanner';
+import type { AdminBoostRow } from './components/AdminBoostQueue';
+import { ShopAvatar } from './components/ShopAvatar';
 import { VerifiedShopBadge } from './components/VerifiedShopBadge';
-import { AdminVerificationQueue, type AdminVerificationRow } from './components/AdminVerificationQueue';
+import type { AdminVerificationRow } from './components/AdminVerificationQueue';
 import { filterAndSortShops, type PublicShop } from './utils/shopDirectory';
 import {
   getEntitlementsForPlan,
@@ -81,17 +94,12 @@ import {
   type VerificationPaymentMethod,
   type VerificationTierId,
 } from './utils/vendorVerification';
-import { AnnouncementBoard } from './components/AnnouncementBoard';
-import { AdminCryptoPanel } from './components/AdminCryptoPanel';
-import { CryptoTxVerificationTracker } from './components/CryptoTxVerificationTracker';
-import { CryptoWalletQrPanel } from './components/CryptoWalletQrPanel';
-import { AdminSendGridPanel, type AdminEmailStatusData } from './components/AdminSendGridPanel';
-import { AdminPaystackPanel } from './components/AdminPaystackPanel';
+import type { AdminEmailStatusData } from './components/AdminSendGridPanel';
 import { type PaystackStatusSummary } from './utils/paystack';
-import { DirectChatModal } from './components/DirectChatModal';
 import { DictateComposerButton, DictationStatusBar } from './components/DictateComposerButton';
 import { useSpeechDictation } from './hooks/useSpeechDictation';
 import { formatPaymentStatusLabel, type EmailActivitySettings } from './utils/cryptoQrAndEmail';
+import { formatPaystackChannelLabel, resolveOrderPaymentReference } from './utils/paymentReceipts';
 import {
   parseNotificationTarget,
   type ChatAttachment,
@@ -122,14 +130,10 @@ import {
   ArrowLeft, ArrowRight, Award, BarChart3, Bell, BookOpen, Briefcase, Building2, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp,
   Code2, Coins, Copy, Download, Droplets, ExternalLink, Eye, FileArchive, FileText, Film, Globe, GraduationCap, Headphones, Heart, History, Home, Laptop, LayoutDashboard,
   Lock, LogIn, LogOut, MapPin, Megaphone, Menu, MessageCircle, MessageSquare, Package,
-  PlayCircle, Plus, Search, Share2, ShieldCheck, Shirt, ShoppingBag, Star, Store, Tag,
+  PlayCircle, Plus, Rocket, Search, Share2, ShieldCheck, Shirt, ShoppingBag, Star, Store, Tag,
   Trash2, TrendingUp, Truck, UploadCloud, UserRound, Users, Utensils, Wallet, X, Zap
 } from 'lucide-react';
-import { DigitalAssetsEditor } from './components/DigitalAssetsEditor';
-import { CustomerDigitalDownloadsBlock, DigitalPurchaseSuccessModal } from './components/CustomerDigitalDelivery';
-import { SocialMediaListingEditor } from './components/SocialMediaListingEditor';
 import { SocialPlatformIcon } from './components/SocialPlatformIcon';
-import { CategorySpecsEditor } from './components/CategorySpecsEditor';
 import {
   formatCategorySpecEntries,
   summarizeCategorySpecsLine,
@@ -148,6 +152,7 @@ import {
   getDefaultDigitalProductType,
   getDigitalKindLabel,
   getDigitalProductSummaryLine,
+  isDigitalCategory,
   resolveDigitalProductType,
   type DigitalAssetRecord,
   type DigitalProductType,
@@ -171,11 +176,46 @@ import {
   MAX_PRODUCT_VIDEO_BYTES,
   classifyProductMediaFile,
 } from './utils/mediaUpload';
-import { ProductMediaPicker } from './components/ProductMediaPicker';
-import { PrivacyPolicyPage } from './components/PrivacyPolicyPage';
 import { PRIVACY_POLICY_META, isPrivacyPolicyPath } from './utils/privacyPolicy';
-import { TermsOfServicePage } from './components/TermsOfServicePage';
 import { TERMS_OF_SERVICE_META, isTermsOfServicePath } from './utils/termsOfService';
+
+const AuthPage = lazy(() => import('./components/AuthPage').then(m => ({ default: m.AuthPage })));
+const AdminInviteAcceptView = lazy(() => import('./components/AdminInviteAcceptView').then(m => ({ default: m.AdminInviteAcceptView })));
+const AdminOwnerControlCenter = lazy(() => import('./components/AdminOwnerControlCenter').then(m => ({ default: m.AdminOwnerControlCenter })));
+const AdminManagementConsole = lazy(() => import('./components/AdminManagementConsole').then(m => ({ default: m.AdminManagementConsole })));
+const AdminNotificationsCenter = lazy(() => import('./components/AdminNotificationsCenter').then(m => ({ default: m.AdminNotificationsCenter })));
+const PropertiesPage = lazy(() => import('./components/PropertiesPage').then(m => ({ default: m.PropertiesPage })));
+const UserProfilePage = lazy(() => import('./components/UserProfilePage').then(m => ({ default: m.UserProfilePage })));
+const CustomerWalletWorkspace = lazy(() => import('./components/CustomerWalletWorkspace').then(m => ({ default: m.CustomerWalletWorkspace })));
+const NetlifyContactForm = lazy(() => import('./components/NetlifyContactForm').then(m => ({ default: m.NetlifyContactForm })));
+const AdminProfitCalendar = lazy(() => import('./components/AdminProfitCalendar').then(m => ({ default: m.AdminProfitCalendar })));
+const AdminOrderRow = lazy(() => import('./components/AdminOrderRow').then(m => ({ default: m.AdminOrderRow })));
+const AdminOrderDetailsModal = lazy(() => import('./components/AdminOrderDetailsModal').then(m => ({ default: m.AdminOrderDetailsModal })));
+const VendorDashboard = lazy(() => import('./components/VendorDashboard').then(m => ({ default: m.VendorDashboard })));
+const AffiliateDashboard = lazy(() => import('./components/AffiliateDashboard').then(m => ({ default: m.AffiliateDashboard })));
+const OrderHistoryChart = lazy(() => import('./components/OrderHistoryChart').then(m => ({ default: m.OrderHistoryChart })));
+const ShopDirectoryPage = lazy(() => import('./components/ShopDirectoryView').then(m => ({ default: m.ShopDirectoryPage })));
+const ShopStorefrontPage = lazy(() => import('./components/ShopDirectoryView').then(m => ({ default: m.ShopStorefrontPage })));
+const AdminVerificationQueue = lazy(() => import('./components/AdminVerificationQueue').then(m => ({ default: m.AdminVerificationQueue })));
+const AdminBoostQueue = lazy(() => import('./components/AdminBoostQueue').then(m => ({ default: m.AdminBoostQueue })));
+const AnnouncementBoard = lazy(() => import('./components/AnnouncementBoard').then(m => ({ default: m.AnnouncementBoard })));
+const AdminCryptoPanel = lazy(() => import('./components/AdminCryptoPanel').then(m => ({ default: m.AdminCryptoPanel })));
+const CryptoTxVerificationTracker = lazy(() => import('./components/CryptoTxVerificationTracker').then(m => ({ default: m.CryptoTxVerificationTracker })));
+const CryptoWalletQrPanel = lazy(() => import('./components/CryptoWalletQrPanel').then(m => ({ default: m.CryptoWalletQrPanel })));
+const AdminSendGridPanel = lazy(() => import('./components/AdminSendGridPanel').then(m => ({ default: m.AdminSendGridPanel })));
+const AdminPaystackPanel = lazy(() => import('./components/AdminPaystackPanel').then(m => ({ default: m.AdminPaystackPanel })));
+const DirectChatModal = lazy(() => import('./components/DirectChatModal').then(m => ({ default: m.DirectChatModal })));
+const DigitalAssetsEditor = lazy(() => import('./components/DigitalAssetsEditor').then(m => ({ default: m.DigitalAssetsEditor })));
+const CustomerDigitalDownloadsBlock = lazy(() => import('./components/CustomerDigitalDelivery').then(m => ({ default: m.CustomerDigitalDownloadsBlock })));
+const DigitalPurchaseSuccessModal = lazy(() => import('./components/CustomerDigitalDelivery').then(m => ({ default: m.DigitalPurchaseSuccessModal })));
+const SocialMediaListingEditor = lazy(() => import('./components/SocialMediaListingEditor').then(m => ({ default: m.SocialMediaListingEditor })));
+const CategorySpecsEditor = lazy(() => import('./components/CategorySpecsEditor').then(m => ({ default: m.CategorySpecsEditor })));
+const ProductMediaPicker = lazy(() => import('./components/ProductMediaPicker').then(m => ({ default: m.ProductMediaPicker })));
+const PrivacyPolicyPage = lazy(() => import('./components/PrivacyPolicyPage').then(m => ({ default: m.PrivacyPolicyPage })));
+const TermsOfServicePage = lazy(() => import('./components/TermsOfServicePage').then(m => ({ default: m.TermsOfServicePage })));
+
+const isFulfilledOrderStatus = (status?: string) =>
+  ['Completed', 'Cancelled', 'Refunded', 'Returned'].includes(String(status || ''));
 
 type User = {
   userId: string;
@@ -207,6 +247,13 @@ type Product = {
   digitalAssetsMeta?: PublicDigitalAssetMeta[];
   socialMediaDetails?: SocialMediaListingDetails;
   categorySpecs?: CategorySpecsRecord;
+  isBoosted?: boolean;
+  boostId?: string;
+  boostTier?: string;
+  boostTierName?: string;
+  boostPriorityRank?: number;
+  boostExpiresAt?: string;
+  createdAt?: string;
 };
 type Vendor = VendorAccount;
 type MarketSettings = {
@@ -236,19 +283,20 @@ const blankDraft: ProductDraft = { name: '', category: 'Digital Products', price
 const categories = ['Digital Products', 'Electronics', 'Fashion', 'Beauty & Personal Care', 'Home & Living', 'Food & Groceries', 'Digital Courses', 'Social Media', 'Digital Services', 'Other'];
 const heroSlides = [
   {
-    eyebrow: 'YAKAJI DIGITAL HUB · GLOBAL MARKETPLACE',
-    title: 'Discover Curated',
-    highlight: 'Digital & Physical',
-    ending: 'Products',
-    description: 'Shop with confidence across verified digital downloads, online courses, business services, and everyday physical goods from trusted independent vendors.',
-    button: 'Start Shopping',
+    eyebrow: '',
+    title: '',
+    highlight: 'Yakaji Digital Hub',
+    ending: 'Premium International Marketplace',
+    description: 'Shop Smart. Live Better.',
+    button: 'Shop Now',
     category: 'All',
     action: 'shop',
-    trust: ['Verified Vendors', 'Instant Digital Access', 'Protected Payments'],
+    trust: ['100% Secure', 'Fast Delivery', 'Easy Return'],
     visualTitle: 'SHOP · SELL · GROW',
     visualSubtitle: 'Curated products from verified independent sellers',
     footnote: 'Trusted Marketplace',
-    image: heroMarketImg
+    image: heroWomanBannerImg,
+    fullBleedScene: true
   },
   {
     eyebrow: 'LEARN · BUILD · SUCCEED',
@@ -351,7 +399,31 @@ function App() {
   activeChatIdRef.current = activeChatId;
   const [announcement, setAnnouncement] = useState({ title: '', message: '', audience: 'all' });
   const [announcementHistory, setAnnouncementHistory] = useState<any[]>([]);
-  const [marketAnnouncements, setMarketAnnouncements] = useState<MarketplaceAnnouncement[]>([]);
+  const [initialCatalogBootstrap] = useState(() => {
+    const win = typeof window !== 'undefined'
+      ? (window as Window & { __YAKAJI_INITIAL_CATALOG__?: unknown }).__YAKAJI_INITIAL_CATALOG__
+      : undefined;
+    const storage = typeof localStorage !== 'undefined' ? localStorage : null;
+    const resolved = resolveInitialCatalogState<Product, PublicShop>({
+      windowBootstrap: win,
+      cachedCatalog: readCachedCatalog<Product, PublicShop>(storage),
+    });
+    const hasFreshWindowPayload = Boolean(
+      win &&
+        typeof win === 'object' &&
+        Array.isArray((win as { products?: unknown[] }).products) &&
+        'publicSettings' in win &&
+        'paystackStatus' in win
+    );
+    return { ...resolved, hasFreshWindowPayload };
+  });
+  const initialPaystackStatus = (initialCatalogBootstrap.paystackStatus as PaystackStatusSummary | null) || null;
+  const initialPaystackReady = Boolean(initialPaystackStatus?.paystackConfigured && initialPaystackStatus?.paystackValid);
+  const [marketAnnouncements, setMarketAnnouncements] = useState<MarketplaceAnnouncement[]>(() =>
+    Array.isArray(initialCatalogBootstrap.announcements)
+      ? (initialCatalogBootstrap.announcements as unknown as MarketplaceAnnouncement[])
+      : []
+  );
   const [dismissedAnnouncementIds, setDismissedAnnouncementIds] = useState<string[]>(() => {
     try {
       const parsed = JSON.parse(localStorage.getItem('yakaji-dismissed-announcements') || '[]');
@@ -368,11 +440,16 @@ function App() {
   const [vendorAnnouncementBusy, setVendorAnnouncementBusy] = useState(false);
   const [cancellingVendorAnnouncementId, setCancellingVendorAnnouncementId] = useState('');
   const [cryptoSettings, setCryptoSettings] = useState<CryptoSettings>(DEFAULT_CRYPTO_SETTINGS);
-  const [publicCrypto, setPublicCrypto] = useState<PublicCryptoSettings>(DEFAULT_CRYPTO_SETTINGS);
+  const [publicCrypto, setPublicCrypto] = useState<PublicCryptoSettings>(() =>
+    initialCatalogBootstrap.publicCrypto ? normalizeCryptoSettings(initialCatalogBootstrap.publicCrypto) : DEFAULT_CRYPTO_SETTINGS
+  );
   const [cryptoSettingsBusy, setCryptoSettingsBusy] = useState(false);
   const [cryptoRateSyncBusy, setCryptoRateSyncBusy] = useState(false);
   const [submittingCryptoTxOrderId, setSubmittingCryptoTxOrderId] = useState('');
-  const [cryptoWalletId, setCryptoWalletId] = useState('');
+  const [cryptoWalletId, setCryptoWalletId] = useState(() => {
+    const crypto = initialCatalogBootstrap.publicCrypto ? normalizeCryptoSettings(initialCatalogBootstrap.publicCrypto) : DEFAULT_CRYPTO_SETTINGS;
+    return getActiveCryptoWallets(crypto)[0]?.id || '';
+  });
   const [cryptoTxHash, setCryptoTxHash] = useState('');
   const [cryptoPaymentOrder, setCryptoPaymentOrder] = useState<{
     orderNumber: string;
@@ -389,16 +466,6 @@ function App() {
     transferFeeNgn: number;
     totalUsdt: number;
   } | null>(null);
-  const [initialCatalogBootstrap] = useState(() => {
-    const win = typeof window !== 'undefined'
-      ? (window as Window & { __YAKAJI_INITIAL_CATALOG__?: unknown }).__YAKAJI_INITIAL_CATALOG__
-      : undefined;
-    const storage = typeof localStorage !== 'undefined' ? localStorage : null;
-    return resolveInitialCatalogState<Product, PublicShop>({
-      windowBootstrap: win,
-      cachedCatalog: readCachedCatalog<Product, PublicShop>(storage),
-    });
-  });
   const [products, setProducts] = useState<Product[]>(() => initialCatalogBootstrap.products);
   const [catalogReady, setCatalogReady] = useState<boolean>(() => initialCatalogBootstrap.hasPreloadedProducts);
   const [recentlyAddedIds, setRecentlyAddedIds] = useState<Record<string, boolean>>({});
@@ -407,12 +474,14 @@ function App() {
   const [orders, setOrders] = useState<Order[]>([]);
   const [vendorReports, setVendorReports] = useState<any>(null);
   const [adminAnalytics, setAdminAnalytics] = useState<any>(null);
-  const [settings, setSettings] = useState<MarketSettings>(DEFAULT_MARKET_SETTINGS);
+  const [settings, setSettings] = useState<MarketSettings>(() =>
+    normalizeMarketSettings(initialCatalogBootstrap.publicSettings, DEFAULT_MARKET_SETTINGS)
+  );
   const [wallet,setWallet]=useState<any>(null);
   const [walletSummary,setWalletSummary]=useState<any>(null);
   const [walletTab, setWalletTab] = useState<WalletWorkspaceTab>('overview');
   const [walletTopupAmount,setWalletTopupAmount]=useState('');
-  const [walletTopupMethod,setWalletTopupMethod]=useState('Bank transfer');
+  const [walletTopupMethod,setWalletTopupMethod]=useState(() => initialPaystackReady ? 'Paystack' : 'Bank transfer');
   const [walletTopupEmail,setWalletTopupEmail]=useState('');
   const [walletTopupCryptoWalletId,setWalletTopupCryptoWalletId]=useState('');
   const [walletTopupCryptoTxHash,setWalletTopupCryptoTxHash]=useState('');
@@ -450,7 +519,9 @@ function App() {
   const [vendor, setVendor] = useState<Vendor | null>(null);
   const [shops, setShops] = useState<PublicShop[]>(() => initialCatalogBootstrap.shops);
   const [shopsLoading, setShopsLoading] = useState(false);
-  const [followedShopIds, setFollowedShopIds] = useState<string[]>([]);
+  const [followedShopIds, setFollowedShopIds] = useState<string[]>(() =>
+    initialCatalogBootstrap.shops.filter(item => item.isFollowed).map(item => item.id)
+  );
   const [followBusyId, setFollowBusyId] = useState('');
   const [shopsInitialMode, setShopsInitialMode] = useState<'all' | 'following'>('all');
   const [activeShopId, setActiveShopId] = useState('');
@@ -463,8 +534,14 @@ function App() {
   const [vendorVerificationBusy, setVendorVerificationBusy] = useState(false);
   const [vendorVerificationDocBusy, setVendorVerificationDocBusy] = useState<'' | 'cac' | 'national_id'>('');
   const [vendorRequestedTab, setVendorRequestedTab] = useState<VendorTab | ''>('');
+  const [vendorBoosts, setVendorBoosts] = useState<ProductBoostRecord[]>([]);
+  const [vendorBoostWalletBalance, setVendorBoostWalletBalance] = useState(0);
+  const [vendorBoostBusy, setVendorBoostBusy] = useState(false);
   const [adminVerifications, setAdminVerifications] = useState<AdminVerificationRow[]>([]);
   const [adminVerifyBusy, setAdminVerifyBusy] = useState(false);
+  const [adminBoosts, setAdminBoosts] = useState<AdminBoostRow[]>([]);
+  const [adminBoostBusy, setAdminBoostBusy] = useState(false);
+  const trackedBoostImpressionsRef = useRef<Set<string>>(new Set());
   const [vendorProfileForm, setVendorProfileForm] = useState<VendorProfileFormState>({
     shopName: '',
     phone: '',
@@ -536,10 +613,14 @@ function App() {
   const [heroSlide, setHeroSlide] = useState(0);
   const [heroTouchStart, setHeroTouchStart] = useState<number | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [allCategoriesOpen, setAllCategoriesOpen] = useState(false);
+  const navCatWrapRef = useRef<HTMLDivElement | null>(null);
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
   const [search, setSearch] = useState('');
   const [sortBy, setSortBy] = useState('featured');
   const [showFavoritesOnly, setShowFavoritesOnly] = useState(false);
+  const [showDiscountedOnly, setShowDiscountedOnly] = useState(false);
+  const [homeCuratedTab, setHomeCuratedTab] = useState<'bestSellers' | 'recentlyAdded' | 'recommended'>('bestSellers');
   const [favorites, setFavorites] = useState<string[]>(() => {
     try { return JSON.parse(localStorage.getItem('yakaji-market-favorites') || '[]'); }
     catch { return []; }
@@ -554,17 +635,23 @@ function App() {
   const [couponDraft, setCouponDraft] = useState({ code: '', discountType: 'percentage', discountValue: '10', productIds: [] as string[], minOrderAmount: '', maxDiscount: '', usageLimit: '0', startsAt: '', expiresAt: '' });
   const [checkoutOpen, setCheckoutOpen] = useState(false);
   const [manualTransferOrder, setManualTransferOrder] = useState<{orderNumber:string;total:number;creditAmount?:number;fee?:number}|null>(null);
-  const [paystackReady, setPaystackReady] = useState(false);
-  const [paystackMode, setPaystackMode] = useState('');
-  const [paystackStatus, setPaystackStatus] = useState<PaystackStatusSummary | null>(null);
+  const [paystackReady, setPaystackReady] = useState(() => initialPaystackReady);
+  const [paystackMode, setPaystackMode] = useState(() => String(initialPaystackStatus?.mode || ''));
+  const [paystackStatus, setPaystackStatus] = useState<PaystackStatusSummary | null>(() => initialPaystackStatus);
   const [customerOrders, setCustomerOrders] = useState<Order[]>([]);
   const [customerOrdersLoading, setCustomerOrdersLoading] = useState(false);
+  const [emailDeliveryConfigured, setEmailDeliveryConfigured] = useState<boolean | undefined>(undefined);
   const [digitalSuccessOrder, setDigitalSuccessOrder] = useState<{
     orderId: string;
     orderNumber: string;
     email?: string;
     digitalDownloads: OrderDigitalProductBundle[];
     digitalAccessToken?: string;
+    autoEmailSent?: boolean;
+    autoEmailedTo?: string;
+    autoAttachedCount?: number;
+    autoEmailError?: string;
+    emailServiceConfigured?: boolean;
   } | null>(null);
   const [highlightedOrderId, setHighlightedOrderId] = useState('');
   const notificationDeepLinkHandledRef = useRef(false);
@@ -605,7 +692,7 @@ function App() {
   const [draft, setDraft] = useState<ProductDraft>(blankDraft);
   const [editing, setEditing] = useState(false);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
-  const [customer, setCustomer] = useState({ name: '', phone: '', email: '', address: '', paymentMethod: 'Bank transfer' });
+  const [customer, setCustomer] = useState({ name: '', phone: '', email: '', address: '', paymentMethod: initialPaystackReady ? 'Paystack' : 'Bank transfer' });
   const [shopForm, setShopForm] = useState({ shopName: '', phone: '', description: '' });
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
@@ -696,18 +783,22 @@ function App() {
   function navigateHome() {
     setCategory('All');
     setShowFavoritesOnly(false);
+    setShowDiscountedOnly(false);
     setPage('home');
     setMobileMenuOpen(false);
+    setAllCategoriesOpen(false);
     if (window.location.pathname !== '/') pushCleanPath('/');
     window.scrollTo({ top: 0, behavior: 'auto' });
   }
-  function navigateCatalog(opts?: { sort?: string; favoritesOnly?: boolean; categoryFilter?: string }) {
+  function navigateCatalog(opts?: { sort?: string; favoritesOnly?: boolean; categoryFilter?: string; discountedOnly?: boolean }) {
     setCategory(opts?.categoryFilter ?? 'All');
     setSocialPlatformFilter('all');
     setShowFavoritesOnly(Boolean(opts?.favoritesOnly));
+    setShowDiscountedOnly(Boolean(opts?.discountedOnly));
     if (opts?.sort) setSortBy(opts.sort);
     setPage('catalog');
     setMobileMenuOpen(false);
+    setAllCategoriesOpen(false);
     if (window.location.pathname !== '/catalog') pushCleanPath('/catalog');
     window.scrollTo({ top: 0, behavior: 'auto' });
   }
@@ -717,9 +808,11 @@ function App() {
     setCategory(meta.filterCategory);
     setSocialPlatformFilter('all');
     setShowFavoritesOnly(false);
+    setShowDiscountedOnly(meta.slug === 'special-offers' ? false : false);
     setSortBy(meta.defaultSort || 'featured');
     setPage('category');
     setMobileMenuOpen(false);
+    setAllCategoriesOpen(false);
     const targetPath = '/category/' + meta.slug;
     if (window.location.pathname !== targetPath) pushCleanPath(targetPath);
     window.scrollTo({ top: 0, behavior: 'auto' });
@@ -729,6 +822,7 @@ function App() {
     setAuthRouteNotice('');
     setPage('login');
     setMobileMenuOpen(false);
+    setAllCategoriesOpen(false);
     if (window.location.pathname !== '/login') pushCleanPath('/login');
     window.scrollTo({ top: 0, behavior: 'auto' });
   }
@@ -737,12 +831,14 @@ function App() {
     setAuthRouteNotice('');
     setPage('signup');
     setMobileMenuOpen(false);
+    setAllCategoriesOpen(false);
     if (window.location.pathname !== '/signup') pushCleanPath('/signup');
     window.scrollTo({ top: 0, behavior: 'auto' });
   }
   function navigateProperties() {
     setPage('properties');
     setMobileMenuOpen(false);
+    setAllCategoriesOpen(false);
     if (window.location.pathname !== '/properties') pushCleanPath('/properties');
     void loadProperties();
     window.scrollTo({ top: 0, behavior: 'auto' });
@@ -824,19 +920,21 @@ function App() {
       setShopsLoading(false);
     }
   }
-  async function loadShopDetail(shopId: string) {
+  async function loadShopDetail(shopId: string, silent = false) {
     if (!shopId) return;
-    setActiveShopLoading(true);
+    if (!silent) setActiveShopLoading(true);
     try {
       const r = await api.get('/api/shops/' + encodeURIComponent(shopId));
       setActiveShopDetail((r.data?.shop as PublicShop) || null);
       setActiveShopProducts(Array.isArray(r.data?.products) ? (r.data.products as Product[]) : []);
     } catch (e) {
-      setActiveShopDetail(null);
-      setActiveShopProducts([]);
-      setError(errorText(e));
+      if (!silent) {
+        setActiveShopDetail(null);
+        setActiveShopProducts([]);
+        setError(errorText(e));
+      }
     } finally {
-      setActiveShopLoading(false);
+      if (!silent) setActiveShopLoading(false);
     }
   }
   function navigateShops(mode: 'all' | 'following' = 'all') {
@@ -850,15 +948,17 @@ function App() {
   function openPublicShop(shopId: string) {
     if (!shopId) return;
     const fromCache = shops.find(s => s.id === shopId) || null;
+    const cachedProducts = approvedProducts.filter(p => p.vendorId === shopId);
     setActiveShopId(shopId);
     setActiveShopDetail(fromCache);
+    setActiveShopProducts(cachedProducts);
     setSelectedProduct(null);
     setPage('shop');
     setMobileMenuOpen(false);
     const targetPath = '/shop/' + encodeURIComponent(shopId);
     if (window.location.pathname !== targetPath) pushCleanPath(targetPath);
     window.scrollTo({ top: 0, behavior: 'auto' });
-    void loadShopDetail(shopId);
+    void loadShopDetail(shopId, Boolean(fromCache));
   }
   async function toggleFollowShop(shop: PublicShop) {
     if (!user) {
@@ -1237,6 +1337,9 @@ function App() {
     try {
       const r = await api.get('/api/customer/orders');
       setCustomerOrders(r.data.orders || []);
+      if (typeof r.data?.emailDeliveryConfigured === 'boolean') {
+        setEmailDeliveryConfigured(r.data.emailDeliveryConfigured);
+      }
     } catch (e) { setError(errorText(e)); }
     finally { setCustomerOrdersLoading(false); }
   }
@@ -1303,13 +1406,14 @@ function App() {
     }
   }
   async function loadVendorWorkspace() {
-    const [p, o, c, walletResult, verResult, vendorAnnResult] = await Promise.all([
+    const [p, o, c, walletResult, verResult, vendorAnnResult, boostsResult] = await Promise.all([
       api.get('/api/vendor/products'),
       api.get('/api/vendor/orders'),
       api.get('/api/vendor/coupons'),
       api.get('/api/vendor/wallet'),
       api.get('/api/vendor/verification').catch(() => ({ data: null })),
       api.get('/api/vendor/announcements').catch(() => ({ data: { announcements: [], followerCount: 0 } })),
+      api.get('/api/vendor/boosts').catch(() => ({ data: null })),
     ]);
     const vendorProducts = Array.isArray(p.data?.products) ? p.data.products : [];
     setVendorCoupons(c.data?.coupons || []);
@@ -1327,6 +1431,17 @@ function App() {
         syncVendorProfileForm(verResult.data.vendor as Vendor);
       }
     }
+    if (boostsResult?.data) {
+      setVendorBoosts(Array.isArray(boostsResult.data.boosts) ? boostsResult.data.boosts : []);
+      setVendorBoostWalletBalance(
+        Number(boostsResult.data.spendableWalletBalance ?? walletResult.data?.walletBalance ?? 0)
+      );
+      if (boostsResult.data.publicCrypto) {
+        setPublicCrypto(normalizeCryptoSettings(boostsResult.data.publicCrypto));
+      }
+    } else if (walletResult.data?.walletBalance !== undefined) {
+      setVendorBoostWalletBalance(Number(walletResult.data.walletBalance || 0));
+    }
   }
   async function loadAdmin(overrideProfile?: ResolvedAdminContext | null) {
     let activeProfile = overrideProfile || adminProfile || user?.adminProfile || null;
@@ -1342,7 +1457,7 @@ function App() {
       owner || (activeProfile ? hasPermission(activeProfile, category, action) : false);
 
     if (owner) {
-      await api.post('/api/admin/products/affiliate-default', {}).catch(() => null);
+      void api.post('/api/admin/products/affiliate-default', {}).catch(() => null);
     }
 
     const canVendors = checkPerm('vendors', 'view');
@@ -1356,8 +1471,9 @@ function App() {
     const canMarketing = checkPerm('marketing', 'view');
     const canAnnouncements = canMarketing || checkPerm('notifications', 'view');
     const canAffiliates = checkPerm('affiliates', 'view');
+    const canBoosts = canMarketing || canVendors || checkPerm('financial', 'view');
 
-    const [v, o, p, a, s, w, u, t, c, af, announcements, mailStatus, secStatus, bkpRes, verRes, cryptoRes, payStatusRes] = await Promise.all([
+    const [v, o, p, a, s, w, u, t, c, af, announcements, mailStatus, secStatus, bkpRes, verRes, boostsRes, cryptoRes, payStatusRes] = await Promise.all([
       canVendors ? api.get('/api/admin/vendors') : Promise.resolve({ data: { vendors: [] } }),
       canOrders ? api.get('/api/admin/orders') : Promise.resolve({ data: { orders: [] } }),
       canProducts ? api.get('/api/admin/products') : Promise.resolve({ data: { products: [] } }),
@@ -1373,6 +1489,7 @@ function App() {
       owner ? api.get('/api/admin/security').catch(() => ({ data: null })) : Promise.resolve({ data: null }),
       owner ? api.get('/api/admin/backups').catch(() => ({ data: null })) : Promise.resolve({ data: null }),
       canVendors ? api.get('/api/admin/verifications').catch(() => ({ data: { verifications: [] } })) : Promise.resolve({ data: { verifications: [] } }),
+      canBoosts ? api.get('/api/admin/boosts').catch(() => ({ data: { boosts: [] } })) : Promise.resolve({ data: { boosts: [] } }),
       canSettings ? api.get('/api/admin/crypto-settings').catch(() => ({ data: null })) : Promise.resolve({ data: null }),
       canSettings ? api.get('/api/payments/status').catch(() => ({ data: null })) : Promise.resolve({ data: null }),
     ]);
@@ -1392,6 +1509,7 @@ function App() {
     if (secStatus?.data) setAdminSecurity(secStatus.data);
     if (bkpRes?.data?.backups) setAdminBackups(bkpRes.data.backups);
     setAdminVerifications(verRes?.data?.verifications || []);
+    setAdminBoosts(boostsRes?.data?.boosts || []);
     if (cryptoRes?.data?.crypto) {
       setCryptoSettings(normalizeCryptoSettings(cryptoRes.data.crypto));
     }
@@ -1415,7 +1533,35 @@ function App() {
   useEffect(() => {
     let active = true;
 
+    const persistCache = (payload: {
+      products: Product[];
+      shops: PublicShop[];
+      publicSettings?: Record<string, unknown> | null;
+      publicCrypto?: Record<string, unknown> | null;
+      announcements?: Array<Record<string, unknown>>;
+      paystackStatus?: Record<string, unknown> | null;
+    }) => {
+      writeCachedCatalog(
+        payload,
+        typeof localStorage !== 'undefined' ? localStorage : null
+      );
+    };
+
     const loadPublicCatalogAndConfig = async () => {
+      if (initialCatalogBootstrap.hasFreshWindowPayload && initialCatalogBootstrap.hasPreloadedProducts) {
+        persistCache({
+          products: initialCatalogBootstrap.products,
+          shops: initialCatalogBootstrap.shops,
+          publicSettings: initialCatalogBootstrap.publicSettings || null,
+          publicCrypto: initialCatalogBootstrap.publicCrypto || null,
+          announcements: initialCatalogBootstrap.announcements,
+          paystackStatus: initialCatalogBootstrap.paystackStatus || null,
+        });
+        window.setTimeout(() => {
+          if (active) void loadProperties();
+        }, 600);
+        return;
+      }
       try {
         const [r, s, sh, ann] = await Promise.all([
           api.get('/api/products'),
@@ -1426,12 +1572,9 @@ function App() {
         if (!active) return;
         const freshProducts = Array.isArray(r.data?.products) ? (r.data.products as Product[]) : [];
         const loadedShops = Array.isArray(sh.data?.shops) ? (sh.data.shops as PublicShop[]) : [];
+        const nextAnns = Array.isArray(ann.data?.announcements) ? ann.data.announcements : [];
         setProducts(freshProducts);
         setCatalogReady(true);
-        writeCachedCatalog(
-          { products: freshProducts, shops: loadedShops },
-          typeof localStorage !== 'undefined' ? localStorage : null
-        );
         setSettings(current => normalizeMarketSettings(s.data?.settings, current));
         if (s.data?.crypto) {
           const normalizedCrypto = normalizeCryptoSettings(s.data.crypto);
@@ -1447,7 +1590,15 @@ function App() {
             ? (sh.data.followedShopIds as string[])
             : loadedShops.filter(item => item.isFollowed).map(item => item.id)
         );
-        setMarketAnnouncements(Array.isArray(ann.data?.announcements) ? ann.data.announcements : []);
+        setMarketAnnouncements(nextAnns);
+        persistCache({
+          products: freshProducts,
+          shops: loadedShops,
+          publicSettings: (s.data?.settings as Record<string, unknown>) || null,
+          publicCrypto: (s.data?.crypto as Record<string, unknown>) || null,
+          announcements: nextAnns as Array<Record<string, unknown>>,
+          paystackStatus: initialCatalogBootstrap.paystackStatus || null,
+        });
         if (Array.isArray(ann.data?.dismissedIds) && ann.data.dismissedIds.length) {
           setDismissedAnnouncementIds((current) => {
             const merged = [...new Set([...current, ...ann.data.dismissedIds.map(String)])];
@@ -1463,6 +1614,23 @@ function App() {
         }
       }
     };
+
+    const scheduleIdlePrefetch = () => {
+      const prefetchCommonRoutes = () => {
+        if (!active) return;
+        void import('./components/ShopDirectoryView');
+        void import('./components/AuthPage');
+        void import('./components/CustomerWalletWorkspace');
+        void import('./components/UserProfilePage');
+      };
+      const ric = (window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
+      if (typeof ric === 'function') {
+        ric(prefetchCommonRoutes, { timeout: 2200 });
+      } else {
+        window.setTimeout(prefetchCommonRoutes, 900);
+      }
+    };
+    scheduleIdlePrefetch();
 
     const restoreSignedInAccount = async () => {
       try {
@@ -1552,6 +1720,19 @@ function App() {
       }).catch(e => setError(errorText(e)));
       return;
     }
+    if (params.get('vendor_boost') === 'paystack') {
+      if (!user) return;
+      const reference = params.get('reference') || params.get('trxref');
+      window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+      setVendorRequestedTab('boosts');
+      setPage('vendor');
+      if (!reference) { setError('Paystack returned without a boost payment reference. Check your Boost Campaigns tab.'); return; }
+      api.post('/api/vendor/boosts/paystack/verify', { reference }).then(async () => {
+        await Promise.all([loadProducts(), loadVendorWorkspace()]);
+        flash('Product boost payment confirmed! Your product is now actively promoted.');
+      }).catch(e => setError(errorText(e)));
+      return;
+    }
     if (params.get('wallet') === 'paystack') {
       if (!user) return;
       const reference = params.get('reference') || params.get('trxref');
@@ -1593,6 +1774,14 @@ function App() {
             email: r.data.email ? String(r.data.email) : undefined,
             digitalDownloads: r.data.digitalDownloads as OrderDigitalProductBundle[],
             digitalAccessToken: r.data.digitalAccessToken ? String(r.data.digitalAccessToken) : undefined,
+            autoEmailSent: Boolean(r.data?.emailDelivery?.digitalProductEmailSent),
+            autoEmailedTo: String(r.data?.emailDelivery?.digitalProductEmailRecipient || r.data?.email || ''),
+            autoAttachedCount: Number(r.data?.emailDelivery?.digitalProductAttachedCount || 0),
+            autoEmailError: String(r.data?.emailDelivery?.digitalProductEmailError || ''),
+            emailServiceConfigured:
+              typeof r.data?.emailDelivery?.digitalProductEmailConfigured === 'boolean'
+                ? r.data.emailDelivery.digitalProductEmailConfigured
+                : undefined,
           });
         }
         if (user) {
@@ -1608,6 +1797,7 @@ function App() {
   }, [user]);
 
   useEffect(() => {
+    if (initialCatalogBootstrap.hasFreshWindowPayload && initialPaystackStatus) return;
     api.get('/api/payments/status').then(r => {
       const nextStatus = r.data as PaystackStatusSummary;
       const ready = Boolean(nextStatus.paystackConfigured && nextStatus.paystackValid);
@@ -2190,11 +2380,94 @@ function App() {
 
   const activeCategoryMeta = useMemo(() => resolveCategoryMeta(activeCategorySlug), [activeCategorySlug]);
   const approvedProducts = useMemo(() => products.filter(p => p.status === 'approved'), [products]);
-  const homeTrendingProducts = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const list = approvedProducts.filter(p => !q || p.name.toLowerCase().includes(q) || p.description.toLowerCase().includes(q) || (p.vendorName || '').toLowerCase().includes(q));
-    return list.slice(0, 8);
-  }, [approvedProducts, search]);
+  const activeMarketplaceAds = useMemo(
+    () => interleavePromotedByPriority(selectPromotedShowcaseProducts(approvedProducts, 24)),
+    [approvedProducts]
+  );
+
+  const [marketAdCycleTick, setMarketAdCycleTick] = useState(0);
+
+  useEffect(() => {
+    if (!activeMarketplaceAds.length) return;
+    if (typeof window === 'undefined') return;
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (reduced) return;
+    const interval = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      setMarketAdCycleTick((t) => (t + 1) % 10000);
+    }, 6000);
+    return () => window.clearInterval(interval);
+  }, [activeMarketplaceAds.length]);
+
+  const curatedHomeSections = useMemo(
+    () => curateHomepageSections(approvedProducts, { search, favorites, followedShopIds }),
+    [approvedProducts, search, favorites, followedShopIds]
+  );
+  const homeTrendingProducts = useMemo(
+    () =>
+      circulateFeedWithBoosts(
+        curatedHomeSections.trending,
+        curatedHomeSections.promoted,
+        marketAdCycleTick,
+        { maxFeedSize: 8 }
+      ),
+    [curatedHomeSections.trending, curatedHomeSections.promoted, marketAdCycleTick]
+  );
+  const homeSpecialOffers = useMemo(
+    () =>
+      circulateFeedWithBoosts(
+        curatedHomeSections.specialOffers,
+        curatedHomeSections.promoted.filter((p) => Boolean(p.discountActive && Number(p.discountPercent || 0) > 0)),
+        marketAdCycleTick,
+        { maxFeedSize: 6 }
+      ),
+    [curatedHomeSections.specialOffers, curatedHomeSections.promoted, marketAdCycleTick]
+  );
+
+  const resolveShopVerificationForAd = useMemo(
+    () => (p: Product) => {
+      const cardShop = shops.find((s) => s.id === p.vendorId);
+      const isVerifiedVendor = Boolean(p.vendorVerified || cardShop?.isVerified);
+      const tier = p.vendorVerificationTier || cardShop?.verificationTier;
+      const badgeScope = p.vendorBadgeScope || cardShop?.badgeScope || (tier ? getEntitlementsForPlan(tier).badgeScope : 'none');
+      return {
+        verified: isVerifiedVendor && badgeScope !== 'shop' && badgeScope !== 'none',
+        tierId: tier,
+      };
+    },
+    [shops]
+  );
+
+  const recordBoostImpressions = useMemo(
+    () => (shownProducts: ReadonlyArray<Product>) => {
+      if (!shownProducts.length) return;
+      const unseenIds = shownProducts
+        .map((p) => p.id)
+        .filter((id) => id && !trackedBoostImpressionsRef.current.has(id));
+      if (!unseenIds.length) return;
+      unseenIds.forEach((id) => trackedBoostImpressionsRef.current.add(id));
+      api.post('/api/boosts/impressions', { productIds: unseenIds }).catch(() => {});
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!allCategoriesOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (navCatWrapRef.current && !navCatWrapRef.current.contains(event.target as Node)) {
+        setAllCategoriesOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setAllCategoriesOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [allCategoriesOpen]);
 
   const visibleProducts = useMemo(() => {
     const q = search.toLowerCase();
@@ -2202,6 +2475,7 @@ function App() {
       (category === 'All' || p.category === category) &&
       (category !== 'Social Media' || socialPlatformFilter === 'all' || p.socialMediaDetails?.platform === socialPlatformFilter) &&
       (!showFavoritesOnly || favorites.includes(p.id)) &&
+      (!showDiscountedOnly || Boolean(p.discountActive && Number(p.discountPercent || 0) > 0)) &&
       (p.name.toLowerCase().includes(q) ||
         p.description.toLowerCase().includes(q) ||
         (p.vendorName || '').toLowerCase().includes(q) ||
@@ -2209,10 +2483,21 @@ function App() {
         (p.socialMediaDetails?.niche || '').toLowerCase().includes(q))
     );
     if (sortBy === 'price-low') result.sort((a, b) => a.price - b.price);
-    if (sortBy === 'price-high') result.sort((a, b) => b.price - a.price);
-    if (sortBy === 'name') result.sort((a, b) => a.name.localeCompare(b.name));
+    else if (sortBy === 'price-high') result.sort((a, b) => b.price - a.price);
+    else if (sortBy === 'name') result.sort((a, b) => a.name.localeCompare(b.name));
+    else return sortProductsWithActiveBoosts(result, sortBy);
     return result;
-  }, [approvedProducts, category, socialPlatformFilter, search, sortBy, showFavoritesOnly, favorites]);
+  }, [approvedProducts, category, socialPlatformFilter, search, sortBy, showFavoritesOnly, showDiscountedOnly, favorites]);
+
+  const visiblePromotedProducts = useMemo(
+    () => interleavePromotedByPriority(selectPromotedShowcaseProducts(visibleProducts, 24)),
+    [visibleProducts]
+  );
+
+  const circulatingVisibleProducts = useMemo(() => {
+    if (sortBy !== 'featured') return visibleProducts;
+    return circulateFeedWithBoosts(visibleProducts, visiblePromotedProducts, marketAdCycleTick);
+  }, [visibleProducts, visiblePromotedProducts, sortBy, marketAdCycleTick]);
 
   const sortedAdminOrders = useMemo(
     () => [...orders].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))),
@@ -2333,6 +2618,9 @@ function App() {
     const url = new URL(window.location.href);
     url.searchParams.set('product', product.id);
     window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+    if (isProductBoostActive(product)) {
+      api.post('/api/products/' + encodeURIComponent(product.id) + '/boost-click', {}).catch(() => {});
+    }
   }
   function closeProduct() {
     setPhotoViewerOpen(false);
@@ -2402,6 +2690,13 @@ function App() {
       : Math.max(0, cartSubtotal - couponSavings) +
         (customer.paymentMethod === 'Bank transfer' ? transferFee : 0);
   const cartCount = cart.reduce((sum, line) => sum + line.quantity, 0);
+  const cartHasDigitalProducts = cart.some(line =>
+    Boolean(
+      line.product.isDigital ||
+        (line.product.digitalAssetsMeta && line.product.digitalAssetsMeta.length > 0) ||
+        isDigitalCategory(line.product.category)
+    )
+  );
   const activeCryptoWallets = useMemo(() => getActiveCryptoWallets(publicCrypto), [publicCrypto]);
   const enabledWithdrawalUsdtNetworks = useMemo(
     () => getEnabledWithdrawalUsdtNetworks(publicCrypto),
@@ -2638,7 +2933,13 @@ function App() {
       });
 
       setCart([]); setCheckoutOpen(false); setCouponCode(''); setAppliedCoupon(null); setCryptoTxHash('');
-      setCustomer({ name: '', phone: '', email: '', address: '', paymentMethod: paystackReady ? 'Paystack' : 'Bank transfer' });
+      setCustomer({
+        name: profile?.fullName || user?.name || '',
+        phone: profile?.phone || '',
+        email: profile?.email || user?.email || '',
+        address: profile?.address || '',
+        paymentMethod: paystackReady ? 'Paystack' : 'Bank transfer',
+      });
       if (customer.paymentMethod === 'Paystack' && r.data.authorizationUrl) {
         window.location.href = r.data.authorizationUrl;
         return;
@@ -2671,6 +2972,14 @@ function App() {
             email: r.data.email ? String(r.data.email) : undefined,
             digitalDownloads: r.data.digitalDownloads as OrderDigitalProductBundle[],
             digitalAccessToken: r.data.digitalAccessToken ? String(r.data.digitalAccessToken) : undefined,
+            autoEmailSent: Boolean(r.data?.emailDelivery?.digitalProductEmailSent),
+            autoEmailedTo: String(r.data?.emailDelivery?.digitalProductEmailRecipient || r.data?.email || ''),
+            autoAttachedCount: Number(r.data?.emailDelivery?.digitalProductAttachedCount || 0),
+            autoEmailError: String(r.data?.emailDelivery?.digitalProductEmailError || ''),
+            emailServiceConfigured:
+              typeof r.data?.emailDelivery?.digitalProductEmailConfigured === 'boolean'
+                ? r.data.emailDelivery.digitalProductEmailConfigured
+                : undefined,
           });
         }
         flash('Order ' + r.data.orderNumber + ' paid successfully. Exactly ' + money(Number(r.data.total)) + ' was deducted from your wallet.');
@@ -2686,11 +2995,12 @@ function App() {
     if (window.location.pathname !== '/wallet') pushCleanPath('/wallet');
     if (!user) { setPage('wallet'); await signIn(); return; }
     setError('');
+    setPage('wallet');
+    window.scrollTo({ top: 0, behavior: 'auto' });
     try {
       const [walletResult, withdrawalResult] = await Promise.all([api.get('/api/wallet'), api.get('/api/customer/withdrawals')]);
       setWalletSummary(walletResult.data);
       setCustomerWithdrawals(withdrawalResult.data.withdrawals || []);
-      setPage('wallet');
     } catch (e) { setError(errorText(e)); }
   }
   async function refreshWallet() {
@@ -3273,7 +3583,7 @@ function App() {
   }
   async function refreshPaystackStatus() {
     try {
-      const r = await api.get('/api/payments/status');
+      const r = await api.get('/api/payments/status?fresh=1');
       const nextStatus = r.data as PaystackStatusSummary;
       const ready = Boolean(nextStatus.paystackConfigured && nextStatus.paystackValid);
       setPaystackStatus(nextStatus);
@@ -3546,6 +3856,117 @@ function App() {
       setError(errorText(e));
     } finally {
       setVendorVerificationBusy(false);
+    }
+  }
+  async function refreshVendorBoosts() {
+    setVendorBoostBusy(true);
+    setError('');
+    try {
+      await loadVendorWorkspace();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setVendorBoostBusy(false);
+    }
+  }
+  async function createVendorProductBoost(payload: BoostCreatePayload): Promise<BoostCreateResponse | null> {
+    setVendorBoostBusy(true);
+    setError('');
+    try {
+      const r = await api.post('/api/vendor/boosts', payload);
+      const data = (r.data || {}) as BoostCreateResponse;
+      if (data.authorizationUrl) {
+        return data;
+      }
+      await Promise.all([loadProducts(), loadVendorWorkspace()]);
+      if (payload.paymentMethod === 'Wallet') {
+        flash('Product boost paid from wallet and activated! Your listing is now promoted.');
+      } else if (payload.paymentMethod === 'Bank transfer') {
+        flash('Bank transfer instructions generated. Once admin confirms, your promotion goes live.');
+      } else if (payload.paymentMethod === 'Crypto') {
+        flash('Crypto boost invoice created. Submit your TX hash if not yet attached.');
+      }
+      return data;
+    } catch (e) {
+      setError(errorText(e));
+      return null;
+    } finally {
+      setVendorBoostBusy(false);
+    }
+  }
+  async function verifyVendorBoostPaystack(reference: string) {
+    setVendorBoostBusy(true);
+    setError('');
+    try {
+      await api.post('/api/vendor/boosts/paystack/verify', { reference });
+      await Promise.all([loadProducts(), loadVendorWorkspace()]);
+      flash('Paystack boost payment verified and activated!');
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setVendorBoostBusy(false);
+    }
+  }
+  async function submitVendorBoostCryptoTx(boostId: string, txHash: string) {
+    setVendorBoostBusy(true);
+    setError('');
+    try {
+      await api.put('/api/vendor/boosts/' + encodeURIComponent(boostId) + '/crypto-tx', { txHash });
+      await loadVendorWorkspace();
+      flash('Crypto transaction hash submitted for admin verification.');
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setVendorBoostBusy(false);
+    }
+  }
+  async function updateVendorBoostStatus(boostId: string, action: 'pause' | 'resume' | 'cancel') {
+    setVendorBoostBusy(true);
+    setError('');
+    try {
+      await api.post('/api/vendor/boosts/' + encodeURIComponent(boostId) + '/status', { action });
+      await Promise.all([loadProducts(), loadVendorWorkspace()]);
+      flash(
+        action === 'pause'
+          ? 'Boost campaign paused.'
+          : action === 'resume'
+            ? 'Boost campaign resumed!'
+            : 'Unpaid boost request cancelled.'
+      );
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setVendorBoostBusy(false);
+    }
+  }
+  async function confirmAdminBoostPayment(boostId: string) {
+    setAdminBoostBusy(true);
+    setError('');
+    try {
+      await api.post('/api/admin/boosts/' + encodeURIComponent(boostId) + '/confirm-payment', {});
+      await Promise.all([loadAdmin(), loadProducts()]);
+      flash('Boost payment confirmed and campaign activated on marketplace.');
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setAdminBoostBusy(false);
+    }
+  }
+  async function updateAdminBoostStatus(
+    boostId: string,
+    status: 'active' | 'paused' | 'rejected' | 'expired',
+    reason?: string
+  ) {
+    setAdminBoostBusy(true);
+    setError('');
+    try {
+      await api.put('/api/admin/boosts/' + encodeURIComponent(boostId) + '/status', { status, reason });
+      await Promise.all([loadAdmin(), loadProducts()]);
+      flash(`Boost campaign marked as ${status}.`);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setAdminBoostBusy(false);
     }
   }
   async function uploadVendorVerificationDocument(kind: 'cac' | 'national_id', file: File) {
@@ -3869,15 +4290,16 @@ function App() {
         isPrimaryOwner ||
         Boolean(profile?.isPrimaryOwner) ||
         Boolean(profile && hasPermission(profile, 'support', 'view'));
-      if (canSupportDesk) {
-        const [supportRes, inbox] = await Promise.all([
-          api.get('/api/admin/support/settings'),
-          api.get('/api/admin/support/conversations'),
-        ]);
-        if (supportRes.data?.settings) setSupportAdminSettings(supportRes.data.settings);
-        setSupportConversations(inbox.data?.conversations || []);
-      }
-      await loadAdmin(profile);
+      const supportTask = canSupportDesk
+        ? Promise.all([
+            api.get('/api/admin/support/settings'),
+            api.get('/api/admin/support/conversations'),
+          ]).then(([supportRes, inbox]) => {
+            if (supportRes.data?.settings) setSupportAdminSettings(supportRes.data.settings);
+            setSupportConversations(inbox.data?.conversations || []);
+          })
+        : Promise.resolve();
+      await Promise.all([loadAdmin(profile), supportTask]);
       if (sectionParam) scrollToElementSoon(sectionParam);
     } catch (e) { setError(errorText(e)); }
   }
@@ -4248,11 +4670,13 @@ function App() {
     const hasImage = Boolean(cardPrimarySrc) && !failedImages['card:' + p.id];
     const hasAltImage = hasImage && Boolean(cardSecondarySrc) && cardSecondarySrc !== cardPrimarySrc && !failedImages['card-alt:' + p.id];
     const isAdded = Boolean(recentlyAddedIds[p.id]);
+    const discountBadge = getProductDiscountBadgeText(p);
     const cardStyle = { '--card-index': Math.min(index, 7) } as CSSProperties;
+    const isBoosted = isProductBoostActive(p);
     const socialSummary = p.category === 'Social Media' && p.socialMediaDetails
       ? summarizeSocialMediaBadge(p.socialMediaDetails)
       : '';
-    return <article className="product-card" key={p.id} style={cardStyle} onClick={() => openProduct(p)} onKeyDown={e => { if (e.key === 'Enter') openProduct(p); }} role="button" tabIndex={0}>
+    return <article className={'product-card' + (isBoosted ? ' is-promoted-card' : '')} key={p.id} style={cardStyle} onClick={() => openProduct(p)} onKeyDown={e => { if (e.key === 'Enter') openProduct(p); }} role="button" tabIndex={0}>
       <div className={hasAltImage ? 'product-media has-alt-image' : 'product-media'}>
         {hasImage
           ? <>
@@ -4260,8 +4684,9 @@ function App() {
                 className="product-img-primary"
                 src={cardPrimarySrc}
                 alt={p.name}
-                loading={index < 8 ? 'eager' : 'lazy'}
+                loading={index < 12 ? 'eager' : 'lazy'}
                 decoding="async"
+                fetchPriority={index < 4 ? 'high' : undefined}
                 referrerPolicy="no-referrer"
                 onError={() => markImageFailed('card:' + p.id)}
               />
@@ -4279,10 +4704,14 @@ function App() {
               )}
             </>
           : <div className="media-placeholder"><Package size={34}/><span>{p.category}</span></div>}
-        <button className={favorites.includes(p.id) ? 'favorite-btn saved' : 'favorite-btn'} aria-label={favorites.includes(p.id) ? 'Remove from saved products' : 'Save product'} onClick={e => { e.stopPropagation(); toggleFavorite(p.id); }}>
+        <button className={favorites.includes(p.id) ? 'favorite-btn saved' : 'favorite-btn'} aria-label={favorites.includes(p.id) ? `Remove ${p.name} from saved products` : `Save ${p.name}`} onClick={e => { e.stopPropagation(); toggleFavorite(p.id); }}>
           <Heart size={16} fill={favorites.includes(p.id) ? 'currentColor' : 'none'}/>
         </button>
-        {p.tag && <span className="product-tag">{p.tag}</span>}
+        {discountBadge ? (
+          <span className="product-tag is-discount">{discountBadge}</span>
+        ) : p.tag ? (
+          <span className="product-tag">{p.tag}</span>
+        ) : null}
         {p.category === 'Social Media' && p.socialMediaDetails && (
           <span className="product-social-badge">
             <SocialPlatformIcon platform={p.socialMediaDetails.platform} size="sm" customName={p.socialMediaDetails.customPlatformName} />
@@ -4294,6 +4723,12 @@ function App() {
       </div>
       <div className="product-body">
         <div className="product-meta-line">
+          {isBoosted && (
+            <>
+              <span className="product-promoted-text"><Megaphone size={11} /> Sponsored</span>
+              <span aria-hidden="true">·</span>
+            </>
+          )}
           <span className="product-meta-cat">{p.category}</span>
           <span aria-hidden="true">·</span>
           {(() => {
@@ -4328,26 +4763,37 @@ function App() {
           <small className="product-spec-summary">{summarizeCategorySpecsLine(p.category, p.categorySpecs, 2)}</small>
         )}
         {rating > 0 && <small className="product-rating-line"><Star size={13} fill="currentColor"/> {rating.toFixed(1)} <span>({reviewsTotal})</span></small>}
-        <div className="product-foot">
+        <div className="product-price-block">
           {p.discountActive ? <span className="sale-prices tabular-nums">
-            <span className="sale-prices-top"><del>{money(p.standardPrice || p.price)}</del><small>-{p.discountPercent}%</small></span>
-            <strong>{money(p.price)}</strong>
+            <span className="sale-prices-top"><strong>{money(p.price)}</strong><del>{money(p.standardPrice || p.price)}</del></span>
             <small className="price-usdt-line">≈ {usdtText(p.price)}</small>
           </span> : <div className="product-price-stack tabular-nums"><b>{money(p.price)}</b><small className="price-usdt-line">≈ {usdtText(p.price)}</small></div>}
+        </div>
+        <div className="product-card-actions">
           <button
-            className={isAdded ? 'is-added' : ''}
+            type="button"
+            className={isAdded ? 'product-add-btn is-added' : 'product-add-btn'}
             disabled={p.stock < 1}
+            aria-label={isAdded ? `Added ${p.name}` : p.stock < 1 ? `${p.name} sold out` : `Add ${p.name} to cart`}
             onClick={e => { e.stopPropagation(); addToCart(p); }}
           >
-            {isAdded ? <><Check size={15}/> Added</> : <><Plus size={15}/> {p.stock < 1 ? 'Sold out' : 'Add'}</>}
+            {isAdded ? <><Check size={14}/> Added</> : <><ShoppingBag size={14}/> {p.stock < 1 ? 'Sold out' : 'Add to Cart'}</>}
+          </button>
+          <button
+            type="button"
+            className="product-view-btn"
+            aria-label={`View details for ${p.name}`}
+            onClick={e => { e.stopPropagation(); openProduct(p); }}
+          >
+            <Eye size={14}/> <span>View</span>
           </button>
         </div>
         <small className="view-details-hint">
           {socialSummary
             ? `${getSocialListingTypeLabel(p.socialMediaDetails?.listingType)} · View proof & link`
             : (p.isDigital || (p.digitalAssetsMeta && p.digitalAssetsMeta.length > 0))
-              ? `${getDigitalProductSummaryLine(resolveDigitalProductType(p), p.digitalAssetsMeta?.length || 0)} · View details`
-              : (p.stock > 0 ? 'In stock · View details' : 'Currently unavailable')}
+              ? `${getDigitalProductSummaryLine(resolveDigitalProductType(p), p.digitalAssetsMeta?.length || 0)}`
+              : (p.stock > 0 ? `${p.stock} in stock · Instant checkout` : 'Currently unavailable')}
         </small>
       </div>
     </article>;
@@ -4357,13 +4803,15 @@ function App() {
     <div className="top-strip">
       <div className="top-strip-inner">
         <div className="top-strip-left">
-          <span className="top-strip-item"><ShieldCheck size={14}/> Buyer &amp; Payment Protection</span>
+          <span className="top-strip-item"><Globe size={14}/> Worldwide Shipping</span>
           <span className="top-strip-sep" aria-hidden="true">|</span>
-          <span className="top-strip-item"><Zap size={14}/> Instant Digital Delivery</span>
+          <span className="top-strip-item"><ShieldCheck size={14}/> Secure Payments</span>
           <span className="top-strip-sep" aria-hidden="true">|</span>
           <span className="top-strip-item"><Headphones size={14}/> 24/7 Live Support</span>
         </div>
         <div className="top-strip-right">
+          <span className="top-strip-welcome">Welcome to Yakaji Digital Hub!</span>
+          <span className="top-strip-sep" aria-hidden="true">|</span>
           {user ? <>
             <button type="button" onClick={openWallet}>Wallet: {money(walletSummary?.balance || 0)}</button>
             <span className="top-strip-sep" aria-hidden="true">|</span>
@@ -4380,8 +4828,7 @@ function App() {
     <header className="site-header">
       <div className="site-header-inner">
         <button className="brand" onClick={navigateHome} aria-label="Yakaji Digital Hub home">
-          <span className="brand-symbol">Y<span>.</span></span>
-          <span className="brand-wordmark"><b>Yakaji</b><small>Digital Hub</small></span>
+          <MarketplaceLogo size="md" />
         </button>
 
         <label className="header-search">
@@ -4391,7 +4838,7 @@ function App() {
             value={search}
             onChange={e => setSearch(e.target.value)}
             onKeyDown={e => { if (e.key === 'Enter' && page !== 'catalog' && page !== 'category') navigateCatalog(); }}
-            placeholder="Search products, courses, digital services or sellers..."
+            placeholder="Search for products, categories, courses or sellers..."
           />
           <button
             type="button"
@@ -4399,7 +4846,7 @@ function App() {
             aria-label="Search"
             onClick={() => { if (page !== 'catalog' && page !== 'category') navigateCatalog(); }}
           >
-            Search
+            <Search size={15}/> <span>Search</span>
           </button>
         </label>
 
@@ -4413,6 +4860,7 @@ function App() {
             aria-label="Saved wishlist"
           >
             <Heart size={17}/>
+            <span className="header-btn-sublabel">Wishlist</span>
             {favorites.length > 0 && <span className="header-count-badge">{favorites.length}</span>}
           </button>
           <button className="cart-btn" onClick={() => setCheckoutOpen(true)} aria-label="Open shopping cart">
@@ -4422,7 +4870,7 @@ function App() {
           </button>
           <button className="account-btn desktop-only-action" onClick={user ? openProfile : navigateLogin}>
             <UserRound size={16}/>
-            <span>{user ? (profile?.fullName?.split(' ')[0] || 'Account') : 'Sign in'}</span>
+            <span>{user ? (profile?.fullName?.split(' ')[0] || 'My Account') : 'My Account'}</span>
           </button>
           {user && <>
             <button className="header-icon-btn desktop-only-action" onClick={openWallet} aria-label="My wallet"><Wallet size={17}/><span>Wallet</span></button>
@@ -4437,25 +4885,61 @@ function App() {
 
     <div className="market-nav-wrap">
       <nav className="market-nav" aria-label="Main marketplace navigation">
-        <div className="market-nav-links">
-          <button className={page === 'home' ? 'nav-active' : ''} onClick={navigateHome}>Home</button>
-          <button className={page === 'catalog' ? 'nav-active' : ''} onClick={() => navigateCatalog()}>All Products</button>
-          <button className={page === 'properties' ? 'nav-active' : ''} onClick={navigateProperties}>Properties</button>
-          <button className={(page === 'shops' && shopsInitialMode === 'all') || page === 'shop' ? 'nav-active' : ''} onClick={() => navigateShops('all')}>View Shops</button>
-          <button className={page === 'shops' && shopsInitialMode === 'following' ? 'nav-active' : ''} onClick={() => navigateShops('following')}>Following{followedShopIds.length ? ` (${followedShopIds.length})` : ''}</button>
-          <button className={page === 'category' && activeCategorySlug === 'digital-products' ? 'nav-active' : ''} onClick={() => navigateCategory('Digital Products')}>Digital Products</button>
-          <button className={page === 'category' && activeCategorySlug === 'digital-courses' ? 'nav-active' : ''} onClick={() => navigateCategory('Digital Courses')}>Courses</button>
-          <button className={page === 'category' && activeCategorySlug === 'digital-services' ? 'nav-active' : ''} onClick={() => navigateCategory('Digital Services')}>Services</button>
-          <button className={page === 'category' && activeCategorySlug === 'electronics' ? 'nav-active' : ''} onClick={() => navigateCategory('Electronics')}>Electronics</button>
-          <button className={page === 'category' && activeCategorySlug === 'social-media' ? 'nav-active' : ''} onClick={() => navigateCategory('Social Media')}>Social Media</button>
+        <div className="market-nav-cat-dropdown" ref={navCatWrapRef}>
+          <button
+            type="button"
+            className="nav-all-cats-btn"
+            aria-expanded={allCategoriesOpen}
+            aria-haspopup="menu"
+            onClick={() => setAllCategoriesOpen(prev => !prev)}
+          >
+            <Menu size={16} />
+            <span>All Categories</span>
+            <ChevronDown size={15} />
+          </button>
+          {allCategoriesOpen && (
+            <div className="nav-cats-menu" role="menu" aria-label="Browse all categories">
+              <button type="button" role="menuitem" onClick={() => navigateCatalog()}>
+                <LayoutDashboard size={15}/> <span>All Products</span> <ChevronRight size={14}/>
+              </button>
+              {allCategoryPages.map(catItem => (
+                <button
+                  type="button"
+                  role="menuitem"
+                  key={catItem.slug}
+                  onClick={() => navigateCategory(catItem.slug)}
+                >
+                  {renderCategoryIcon(catItem.slug, 15)}
+                  <span>{catItem.title}</span>
+                  <ChevronRight size={14}/>
+                </button>
+              ))}
+              <button type="button" role="menuitem" onClick={navigateProperties}>
+                <Building2 size={15}/> <span>Properties</span> <ChevronRight size={14}/>
+              </button>
+            </div>
+          )}
         </div>
+
+        <div className="market-nav-links">
+          <button className={page === 'home' ? 'nav-active' : ''} onClick={navigateHome}><Home size={14}/> Home</button>
+          <button className={page === 'catalog' ? 'nav-active' : ''} onClick={() => navigateCatalog()}>All Products</button>
+          <button className={page === 'category' && activeCategorySlug === 'special-offers' ? 'nav-active' : ''} onClick={() => navigateCategory('special-offers')}>
+            Special Offers <span className="nav-hot-badge">Hot</span>
+          </button>
+          <button className={(page === 'shops' && shopsInitialMode === 'all') || page === 'shop' ? 'nav-active' : ''} onClick={() => navigateShops('all')}>Verified Sellers</button>
+          <button className={page === 'shops' && shopsInitialMode === 'following' ? 'nav-active' : ''} onClick={() => navigateShops('following')}>Following{followedShopIds.length ? ` (${followedShopIds.length})` : ''}</button>
+          <button className={page === 'category' && activeCategorySlug === 'digital-products' ? 'nav-active' : ''} onClick={() => navigateCategory('Digital Products')}>Digital Goods</button>
+          <button className={page === 'category' && activeCategorySlug === 'digital-courses' ? 'nav-active' : ''} onClick={() => navigateCategory('Digital Courses')}>Courses</button>
+        </div>
+
         <div className="market-nav-portals">
           <button className="nav-portal-link" onClick={openVendor}><Store size={14}/> Vendor Portal</button>
           <button className="nav-portal-link" onClick={openAffiliate}><TrendingUp size={14}/> Affiliate</button>
-          <button className="nav-portal-link" onClick={() => setPage('support')}><Headphones size={14}/> Support</button>
+          <button className="nav-support-cta" onClick={() => setPage('support')}><Headphones size={14}/> Support: 09042497253</button>
           {isAdmin && (
-            <button className="nav-portal-link" onClick={() => void openAdmin()}>
-              <ShieldCheck size={14}/> {isPrimaryOwner ? 'Owner Console' : (adminProfile?.roleName || 'Admin Console')}
+            <button className="nav-portal-link is-admin" onClick={() => void openAdmin()}>
+              <ShieldCheck size={14}/> {isPrimaryOwner ? 'Owner' : (adminProfile?.roleName || 'Admin')}
             </button>
           )}
         </div>
@@ -4465,10 +4949,7 @@ function App() {
     {mobileMenuOpen && <div className="mobile-drawer-overlay" onClick={() => setMobileMenuOpen(false)}>
       <aside className="mobile-drawer" onClick={e => e.stopPropagation()} aria-label="Mobile navigation drawer">
         <div className="mobile-drawer-head">
-          <div className="brand">
-            <span className="brand-symbol">Y<span>.</span></span>
-            <span className="brand-wordmark"><b>Yakaji</b><small>Digital Hub</small></span>
-          </div>
+          <MarketplaceLogo size="sm" />
           <button type="button" className="icon-btn" onClick={() => setMobileMenuOpen(false)} aria-label="Close navigation menu"><X size={18}/></button>
         </div>
 
@@ -4519,164 +5000,236 @@ function App() {
 
     {page !== 'admin' && page !== 'admin-history' && page !== 'admin-invite' && page !== 'login' && page !== 'signup' && page !== 'reset-password' && visibleMarketAnnouncements.length > 0 && (
       <div className="ydh-container announcement-board-wrap">
-        <AnnouncementBoard
-          announcements={visibleMarketAnnouncements}
-          onDismiss={(id) => void dismissBoardAnnouncement(id)}
-          dismissBusyId={dismissAnnouncementBusyId}
-          surface={page === 'vendor' ? 'vendor' : page === 'affiliate' ? 'affiliate' : 'market'}
-        />
+        <Suspense fallback={null}>
+          <AnnouncementBoard
+            announcements={visibleMarketAnnouncements}
+            onDismiss={(id) => void dismissBoardAnnouncement(id)}
+            dismissBusyId={dismissAnnouncementBusyId}
+            surface={page === 'vendor' ? 'vendor' : page === 'affiliate' ? 'affiliate' : 'market'}
+          />
+        </Suspense>
       </div>
     )}
 
     {page === 'admin-invite' && (
-      <AdminInviteAcceptView
-        token={inviteToken}
-        onAccepted={completeAuthenticatedUser}
-        onBackHome={navigateHome}
-      />
+      <Suspense fallback={null}>
+        <AdminInviteAcceptView
+          token={inviteToken}
+          onAccepted={completeAuthenticatedUser}
+          onBackHome={navigateHome}
+        />
+      </Suspense>
     )}
 
     {(page === 'login' || page === 'signup' || page === 'reset-password') && (
-      <AuthPage
-        initialMode={
-          page === 'signup'
-            ? 'signup'
-            : page === 'reset-password'
-              ? 'update-password'
-              : 'login'
-        }
-        recoveryTokens={recoveryTokens}
-        recoveryResolving={recoveryResolving}
-        initialError={authRouteError}
-        initialNotice={authRouteNotice}
-        onAuthenticated={completeAuthenticatedUser}
-        onNavigateMode={(nextMode) => {
-          if (nextMode === 'signup') navigateSignup();
-          else navigateLogin();
-        }}
-        onBackHome={navigateHome}
-        onOpenPrivacy={navigatePrivacy}
-        onOpenTerms={navigateTerms}
-      />
+      <Suspense fallback={null}>
+        <AuthPage
+          initialMode={
+            page === 'signup'
+              ? 'signup'
+              : page === 'reset-password'
+                ? 'update-password'
+                : 'login'
+          }
+          recoveryTokens={recoveryTokens}
+          recoveryResolving={recoveryResolving}
+          initialError={authRouteError}
+          initialNotice={authRouteNotice}
+          onAuthenticated={completeAuthenticatedUser}
+          onNavigateMode={(nextMode) => {
+            if (nextMode === 'signup') navigateSignup();
+            else navigateLogin();
+          }}
+          onBackHome={navigateHome}
+          onOpenPrivacy={navigatePrivacy}
+          onOpenTerms={navigateTerms}
+        />
+      </Suspense>
     )}
 
     {page === 'home' && <main className="ydh-container">
-      <section
-        className="hero-section"
-        aria-roledescription="carousel"
-        aria-label="Yakaji Digital Hub featured collections"
-        onTouchStart={event => setHeroTouchStart(event.touches[0]?.clientX ?? null)}
-        onTouchEnd={event => {
-          if (heroTouchStart === null) return;
-          const delta = event.changedTouches[0]?.clientX - heroTouchStart;
-          if (delta < -45) setHeroSlide(current => (current + 1) % heroSlides.length);
-          if (delta > 45) setHeroSlide(current => (current - 1 + heroSlides.length) % heroSlides.length);
-          setHeroTouchStart(null);
-        }}
-      >
-        <div className="hero-card">
-          <button className="hero-arrow hero-arrow-left" type="button" aria-label="Previous slide" onClick={() => setHeroSlide(current => (current - 1 + heroSlides.length) % heroSlides.length)}><ChevronLeft size={20}/></button>
-          <div className="hero-copy" key={heroSlide}>
-            <span className="hero-eyebrow">{heroSlides[heroSlide].eyebrow}</span>
-            <h1>{heroSlides[heroSlide].title} <em>{heroSlides[heroSlide].highlight}</em> {heroSlides[heroSlide].ending}</h1>
-            <p>{heroSlides[heroSlide].description}</p>
-            <div className="hero-buttons">
-              <button className="primary-btn" type="button" onClick={() => {
-                if (heroSlides[heroSlide].action === 'vendor') void openVendor();
-                else if (heroSlides[heroSlide].category === 'All') navigateCatalog(heroSlide === 3 ? { sort: 'price-low' } : undefined);
-                else navigateCategory(heroSlides[heroSlide].category);
-              }}>{heroSlides[heroSlide].button} <ArrowRight size={16}/></button>
-              {heroSlide === 0 && <button className="secondary-btn" type="button" onClick={openVendor}>Become a Seller <Store size={16}/></button>}
-            </div>
-            <div className="hero-trust-meta">
-              <span><CheckCircle2 size={14}/> {heroSlides[heroSlide].trust[0]}</span>
-              <span><CheckCircle2 size={14}/> {heroSlides[heroSlide].trust[1]}</span>
-              <span><CheckCircle2 size={14}/> {heroSlides[heroSlide].trust[2]}</span>
-            </div>
-          </div>
+      <div className="hero-marketplace-grid">
+        <aside className="hero-sidebar-cats" aria-label="Marketplace departments">
+          {shopShowcaseCategories.map(item => (
+            <button
+              type="button"
+              key={item.slug}
+              className="hero-sidebar-cat-btn"
+              onClick={() => navigateCategory(item.slug)}
+            >
+              <span className="hero-sidebar-cat-left">
+                <span className="hero-sidebar-cat-icon">{renderCategoryIcon(item.slug, 15)}</span>
+                <span>{item.title}</span>
+              </span>
+              <ChevronRight size={14} />
+            </button>
+          ))}
+          <button type="button" className="hero-sidebar-cat-btn" onClick={navigateProperties}>
+            <span className="hero-sidebar-cat-left">
+              <span className="hero-sidebar-cat-icon"><Building2 size={15}/></span>
+              <span>Properties</span>
+            </span>
+            <ChevronRight size={14} />
+          </button>
+        </aside>
 
-          <div className="hero-media">
-            <img src={heroSlides[heroSlide].image} alt={heroSlides[heroSlide].visualTitle} />
-            <div className="hero-media-scrim"></div>
-            <div className="hero-media-caption">
-              <div>
-                <b>{heroSlides[heroSlide].visualTitle}</b>
-                <small>{heroSlides[heroSlide].visualSubtitle}</small>
+        <section
+          className="hero-section"
+          aria-roledescription="carousel"
+          aria-label="Yakaji Digital Hub featured collections"
+          onTouchStart={event => setHeroTouchStart(event.touches[0]?.clientX ?? null)}
+          onTouchEnd={event => {
+            if (heroTouchStart === null) return;
+            const delta = event.changedTouches[0]?.clientX - heroTouchStart;
+            if (delta < -45) setHeroSlide(current => (current + 1) % heroSlides.length);
+            if (delta > 45) setHeroSlide(current => (current - 1 + heroSlides.length) % heroSlides.length);
+            setHeroTouchStart(null);
+          }}
+        >
+          <div className={heroSlides[heroSlide].fullBleedScene ? 'hero-card is-full-scene' : 'hero-card'}>
+            <button className="hero-arrow hero-arrow-left" type="button" aria-label="Previous slide" onClick={() => setHeroSlide(current => (current - 1 + heroSlides.length) % heroSlides.length)}><ChevronLeft size={20}/></button>
+            <div className="hero-copy" key={heroSlide}>
+              {heroSlides[heroSlide].eyebrow && <span className="hero-eyebrow">{heroSlides[heroSlide].eyebrow}</span>}
+              <h1>
+                {heroSlides[heroSlide].title ? <>{heroSlides[heroSlide].title} </> : null}
+                <em>{heroSlides[heroSlide].highlight}</em>{' '}
+                {heroSlides[heroSlide].ending}
+              </h1>
+              <p>{heroSlides[heroSlide].description}</p>
+              <div className="hero-buttons">
+                <button className="primary-btn" type="button" onClick={() => {
+                  if (heroSlides[heroSlide].action === 'vendor') void openVendor();
+                  else if (heroSlides[heroSlide].category === 'All') navigateCatalog(heroSlide === 3 ? { sort: 'price-low' } : undefined);
+                  else navigateCategory(heroSlides[heroSlide].category);
+                }}>{heroSlides[heroSlide].button} <ArrowRight size={16}/></button>
+                {heroSlide === 0 && <button className="secondary-btn" type="button" onClick={openVendor}>Become a Seller <Store size={16}/></button>}
               </div>
-              <small>{heroSlides[heroSlide].footnote}</small>
+              <div className="hero-trust-meta">
+                <span><ShieldCheck size={14}/> {heroSlides[heroSlide].trust[0]}</span>
+                <span><Truck size={14}/> {heroSlides[heroSlide].trust[1]}</span>
+                <span><CheckCircle2 size={14}/> {heroSlides[heroSlide].trust[2]}</span>
+              </div>
+            </div>
+
+            <div className="hero-media">
+              <img
+                src={heroSlides[heroSlide].image}
+                alt={heroSlides[heroSlide].visualTitle}
+                decoding="async"
+                fetchPriority={heroSlide === 0 ? 'high' : undefined}
+              />
+              <div className="hero-media-scrim"></div>
+              {!heroSlides[heroSlide].fullBleedScene && (
+                <div className="hero-media-caption">
+                  <div>
+                    <b>{heroSlides[heroSlide].visualTitle}</b>
+                    <small>{heroSlides[heroSlide].visualSubtitle}</small>
+                  </div>
+                  <small>{heroSlides[heroSlide].footnote}</small>
+                </div>
+              )}
+            </div>
+
+            <button className="hero-arrow hero-arrow-right" type="button" aria-label="Next slide" onClick={() => setHeroSlide(current => (current + 1) % heroSlides.length)}><ChevronRight size={20}/></button>
+            <div className="hero-pagination" aria-label="Select slide">
+              {heroSlides.map((slide, index) => <button key={slide.highlight + index} type="button" aria-label={`Show slide ${index + 1}`} aria-current={heroSlide === index ? 'true' : undefined} className={heroSlide === index ? 'active' : ''} onClick={() => setHeroSlide(index)} />)}
             </div>
           </div>
+        </section>
 
-          <button className="hero-arrow hero-arrow-right" type="button" aria-label="Next slide" onClick={() => setHeroSlide(current => (current + 1) % heroSlides.length)}><ChevronRight size={20}/></button>
-          <div className="hero-pagination" aria-label="Select slide">
-            {heroSlides.map((slide, index) => <button key={slide.eyebrow} type="button" aria-label={`Show slide ${index + 1}`} aria-current={heroSlide === index ? 'true' : undefined} className={heroSlide === index ? 'active' : ''} onClick={() => setHeroSlide(index)} />)}
-          </div>
-        </div>
-      </section>
-
-      <section className="benefit-strip" aria-label="Marketplace assurances">
-        <div className="benefit-item"><span className="benefit-icon"><ShieldCheck size={18}/></span><div><b>Protected Checkout</b><small>Wallet, Paystack &amp; Bank Transfer</small></div></div>
-        <div className="benefit-item"><span className="benefit-icon"><Zap size={18}/></span><div><b>Fast Order Processing</b><small>Instant access for digital items</small></div></div>
-        <div className="benefit-item"><span className="benefit-icon"><Headphones size={18}/></span><div><b>Dedicated Live Care</b><small>Direct vendor chat &amp; 24/7 support</small></div></div>
-        <div className="benefit-item"><span className="benefit-icon"><Award size={18}/></span><div><b>Verified Independent Sellers</b><small>Reviewed storefronts &amp; buyer ratings</small></div></div>
-      </section>
-
-      <section className="category-showcase market-section" aria-label="Shop by categories">
-        <div className="section-head">
-          <div>
-            <span className="eyebrow">EXPLORE OUR MARKETPLACE</span>
-            <h2>Shop by Categories</h2>
-            <p>Visual storefronts for digital goods, online courses, social media channels, services, and physical products.</p>
-          </div>
-          <button className="view-all-link" onClick={() => navigateCatalog()}>All Products <ArrowRight size={15}/></button>
-        </div>
-        <div className="category-card-grid">
-          {shopShowcaseCategories.map(item => <button
-            key={item.slug}
-            className="category-showcase-card"
-            onClick={() => navigateCategory(item.slug)}
-          >
-            <div className="category-card-visual">
-              <img src={item.image} alt={item.title} loading="lazy" referrerPolicy="no-referrer" />
-              <div className="category-card-scrim" />
-              <span className="category-card-icon-badge" aria-hidden="true">{renderCategoryIcon(item.slug, 16)}</span>
-              <span className="category-card-go" aria-hidden="true"><ArrowRight size={14}/></span>
+        <div className="hero-promo-stack" aria-label="Featured offers">
+          <article className="hero-side-card is-emerald is-banner-art" onClick={() => navigateCategory('special-offers')} role="button" tabIndex={0} onKeyDown={e => { if (e.key === 'Enter') navigateCategory('special-offers'); }}>
+            <img src={promoBestDealsImg} alt="Wireless headphones best deals banner" className="hero-side-bg" decoding="async" fetchPriority="high" referrerPolicy="no-referrer" />
+            <div className="hero-side-scrim" aria-hidden="true"></div>
+            <div className="hero-side-card-copy">
+              <span className="hero-side-badge">Best Deals</span>
+              <h3>Up to<br/>70% OFF</h3>
+              <span className="hero-side-cta">Shop Now <ArrowRight size={13}/></span>
             </div>
-            <div className="category-card-body">
-              <CategoryLogoCluster slug={item.slug} size="sm" />
-              <b>{item.title}</b>
-              <small>{item.hint}</small>
+          </article>
+
+          <article className="hero-side-card is-cobalt is-banner-art" onClick={() => navigateCategory('electronics')} role="button" tabIndex={0} onKeyDown={e => { if (e.key === 'Enter') navigateCategory('electronics'); }}>
+            <img src={promoElectronicsPurpleImg} alt="Electronics special offer laptop banner" className="hero-side-bg" decoding="async" fetchPriority="high" referrerPolicy="no-referrer" />
+            <div className="hero-side-scrim" aria-hidden="true"></div>
+            <div className="hero-side-card-copy">
+              <span className="hero-side-kicker">Special Offer</span>
+              <h3>Electronics</h3>
+              <span className="hero-side-cta">Shop Now <ArrowRight size={13}/></span>
             </div>
-          </button>)}
+          </article>
         </div>
+      </div>
+
+      <section className="benefit-strip is-compact" aria-label="Marketplace assurances">
+        <div className="benefit-item"><span className="benefit-icon"><Award size={18}/></span><div><b>Verified Sellers</b></div></div>
+        <div className="benefit-item"><span className="benefit-icon"><Tag size={18}/></span><div><b>Amazing Discounts</b></div></div>
+        <div className="benefit-item"><span className="benefit-icon"><Star size={18}/></span><div><b>Top Rated Products</b></div></div>
+        <div className="benefit-item"><span className="benefit-icon"><ShieldCheck size={18}/></span><div><b>Trusted Marketplace</b></div></div>
+        <div className="benefit-item"><span className="benefit-icon"><Globe size={18}/></span><div><b>Global Shipping</b></div></div>
       </section>
 
       <section className="promo-grid" aria-label="Featured marketplace pillars">
-        <article className="promo-card promo-course">
-          <div>
-            <span className="promo-kicker">ACADEMY · SKILL UP</span>
-            <h3>Master High-Demand Digital Skills</h3>
-            <p>Creator courses, AI guides, and step-by-step training resources.</p>
+        <article className="promo-card promo-electronics is-banner-photo" onClick={() => navigateCategory('Electronics')}>
+          <img src={bannerSmartTvImg} alt="Smart Electronics" className="promo-banner-bg" decoding="async" referrerPolicy="no-referrer" />
+          <div className="promo-banner-scrim" aria-hidden="true"></div>
+          <div className="promo-card-body">
+            <h3>Smart Electronics</h3>
+            <p>For a Smarter Life</p>
+            <button type="button" onClick={e => { e.stopPropagation(); navigateCategory('Electronics'); }}>Shop Now <ArrowRight size={15}/></button>
           </div>
-          <button type="button" onClick={() => navigateCategory('Digital Courses')}>Explore Courses <ArrowRight size={15}/></button>
         </article>
-        <article className="promo-card promo-services">
-          <div>
-            <span className="promo-kicker">SOLUTIONS · FOR BUSINESS</span>
-            <h3>Launch &amp; Scale with Vetted Services</h3>
-            <p>CAC registration, branding, technical setups, and growth tools.</p>
+        <article className="promo-card promo-fashion is-banner-photo" onClick={() => navigateCategory('Fashion')}>
+          <img src={bannerFashionGoldImg} alt="Fashion and Lifestyle" className="promo-banner-bg" decoding="async" referrerPolicy="no-referrer" />
+          <div className="promo-banner-scrim is-gold" aria-hidden="true"></div>
+          <div className="promo-card-body">
+            <h3>Fashion &amp; Lifestyle</h3>
+            <p>Trendy Styles</p>
+            <button type="button" onClick={e => { e.stopPropagation(); navigateCategory('Fashion'); }}>Shop Now <ArrowRight size={15}/></button>
           </div>
-          <button type="button" onClick={() => navigateCategory('Digital Services')}>Browse Services <ArrowRight size={15}/></button>
         </article>
-        <article className="promo-card promo-deals">
-          <div>
-            <span className="promo-kicker">CURATED VALUE</span>
-            <h3>Explore Top Marketplace Offers</h3>
-            <p>Compare live vendor pricing and apply checkout coupons easily.</p>
+        <article className="promo-card promo-digital is-banner-photo" onClick={() => navigateCategory('Digital Products')}>
+          <img src={bannerDigitalGreenImg} alt="Digital Products" className="promo-banner-bg" decoding="async" referrerPolicy="no-referrer" />
+          <div className="promo-banner-scrim is-green" aria-hidden="true"></div>
+          <div className="promo-card-body">
+            <h3>Digital Products</h3>
+            <p>Learn &amp; Grow</p>
+            <button type="button" onClick={e => { e.stopPropagation(); navigateCategory('Digital Products'); }}>Shop Now <ArrowRight size={15}/></button>
           </div>
-          <button type="button" onClick={() => navigateCategory('Special Offers')}>View Offers <ArrowRight size={15}/></button>
         </article>
       </section>
+
+      {curatedHomeSections.promoted.length >= 3 ? (
+        <PromotedShowcaseCarousel
+          products={curatedHomeSections.promoted}
+          eyebrow="SPONSORED MARKETPLACE ADS"
+          title="Sponsored Products"
+          subtitle="Vendor-sponsored adverts continuously cycling across Yakaji Digital Hub."
+          ctaLabel="Explore Marketplace"
+          onCtaClick={() => navigateCatalog({ sort: 'featured' })}
+          renderCard={(product, index) => renderProductCard(product, index)}
+          onVisibleProductsChange={recordBoostImpressions}
+          ariaLabel="Sponsored Picks from Yakaji Vendors"
+        />
+      ) : curatedHomeSections.promoted.length > 0 && (
+        <SponsoredAdBanner
+          products={curatedHomeSections.promoted}
+          variant="spotlight"
+          eyebrow="SPONSORED MARKETPLACE ADVERT"
+          title="Sponsored Products"
+          subtitle="Featured boosted products circulating live across Yakaji Digital Hub."
+          cycleTick={marketAdCycleTick}
+          money={money}
+          usdtText={usdtText}
+          isAddedMap={recentlyAddedIds}
+          resolveShopVerification={resolveShopVerificationForAd}
+          onOpenProduct={openProduct}
+          onAddToCart={addToCart}
+          onOpenShop={openPublicShop}
+          onPromoteClick={openVendor}
+          onExploreMarketplace={() => navigateCatalog({ sort: 'featured' })}
+          onVisibleProductChange={(prod) => recordBoostImpressions([prod])}
+        />
+      )}
 
       <section className="market-section" id="market">
         <div className="section-head">
@@ -4685,7 +5238,7 @@ function App() {
             <h2>Trending Products</h2>
             <p>Popular listings currently available from verified Yakaji Digital Hub vendors.</p>
           </div>
-          <button className="view-all-link" onClick={() => navigateCatalog()}>View All <ArrowRight size={15}/></button>
+          <button className="view-all-link" onClick={() => navigateCatalog()}>View All Products <ArrowRight size={15}/></button>
         </div>
 
         <div className="market-search-inline">
@@ -4717,6 +5270,122 @@ function App() {
           </div>
         ) : <div className="empty-box"><Package size={36}/><h3>No products match your search</h3><p>Clear your search query or explore our complete catalog page.</p><button className="secondary-btn" onClick={() => { setSearch(''); navigateCatalog(); }}>Browse Complete Catalog</button></div>}
       </section>
+
+      {homeSpecialOffers.length > 0 && (
+        <section className="market-section" aria-label="Special offers and active discounts">
+          <div className="section-head">
+            <div>
+              <span className="eyebrow">LIMITED-TIME PRICE DROPS</span>
+              <h2>Special Offers &amp; Deals</h2>
+              <p>Active vendor markdowns and discounted products ready for checkout.</p>
+            </div>
+            <button className="view-all-link" onClick={() => navigateCatalog({ discountedOnly: true, sort: 'price-low' })}>View All Deals <ArrowRight size={15}/></button>
+          </div>
+          <div className="product-grid">
+            {homeSpecialOffers.map((product, index) => renderProductCard(product, index))}
+          </div>
+        </section>
+      )}
+
+      {approvedProducts.length > 0 && (
+        <section className="market-section" aria-label="Curated product collections">
+          <div className="section-head section-head-with-tabs">
+            <div>
+              <span className="eyebrow">DISCOVER MORE ACROSS YAKAJI</span>
+              <h2>
+                {homeCuratedTab === 'bestSellers'
+                  ? 'Best-Selling Products'
+                  : homeCuratedTab === 'recentlyAdded'
+                    ? 'Recently Added Arrivals'
+                    : 'Recommended For You'}
+              </h2>
+              <p>Switch between top-rated sellers, newest arrivals, and personalized picks from your saved departments.</p>
+            </div>
+            <div className="home-curated-tabs" role="tablist" aria-label="Curated marketplace sections">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={homeCuratedTab === 'bestSellers'}
+                className={homeCuratedTab === 'bestSellers' ? 'active' : ''}
+                onClick={() => setHomeCuratedTab('bestSellers')}
+              >
+                Best Sellers
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={homeCuratedTab === 'recentlyAdded'}
+                className={homeCuratedTab === 'recentlyAdded' ? 'active' : ''}
+                onClick={() => setHomeCuratedTab('recentlyAdded')}
+              >
+                Recently Added
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={homeCuratedTab === 'recommended'}
+                className={homeCuratedTab === 'recommended' ? 'active' : ''}
+                onClick={() => setHomeCuratedTab('recommended')}
+              >
+                Recommended
+              </button>
+            </div>
+          </div>
+          <div className="product-grid">
+            {(homeCuratedTab === 'bestSellers'
+              ? curatedHomeSections.bestSellers
+              : homeCuratedTab === 'recentlyAdded'
+                ? curatedHomeSections.recentlyAdded
+                : curatedHomeSections.recommended
+            ).map((product, index) => renderProductCard(product, index))}
+          </div>
+        </section>
+      )}
+
+      <section className="category-showcase market-section" aria-label="Popular marketplace categories">
+        <div className="section-head">
+          <div>
+            <span className="eyebrow">EXPLORE OUR MARKETPLACE</span>
+            <h2>Popular Categories</h2>
+            <p>Dedicated visual departments for digital goods, online courses, social media channels, services, and physical products.</p>
+          </div>
+          <button className="view-all-link" onClick={() => navigateCatalog()}>All Products <ArrowRight size={15}/></button>
+        </div>
+        <div className="category-card-grid">
+          {shopShowcaseCategories.map(item => <button
+            key={item.slug}
+            className="category-showcase-card"
+            onClick={() => navigateCategory(item.slug)}
+          >
+            <div className="category-card-visual">
+              <img src={item.image} alt={item.title} loading="lazy" referrerPolicy="no-referrer" />
+              <div className="category-card-scrim" />
+              <span className="category-card-icon-badge" aria-hidden="true">{renderCategoryIcon(item.slug, 16)}</span>
+              <span className="category-card-go" aria-hidden="true"><ArrowRight size={14}/></span>
+            </div>
+            <div className="category-card-body">
+              <CategoryLogoCluster slug={item.slug} size="sm" />
+              <b>{item.title}</b>
+              <small>{item.hint}</small>
+            </div>
+          </button>)}
+        </div>
+      </section>
+
+      {activeMarketplaceAds.length > 0 && (
+        <SponsoredAdBanner
+          products={activeMarketplaceAds}
+          variant="inline"
+          cycleTick={marketAdCycleTick + 1}
+          money={money}
+          usdtText={usdtText}
+          isAddedMap={recentlyAddedIds}
+          resolveShopVerification={resolveShopVerificationForAd}
+          onOpenProduct={openProduct}
+          onAddToCart={addToCart}
+          onVisibleProductChange={(prod) => recordBoostImpressions([prod])}
+        />
+      )}
 
       {shops.length > 0 && (
         <section className="market-section" aria-label="Featured vendor shops">
@@ -4948,6 +5617,9 @@ function App() {
       <div className="catalog-toolbar">
         <span>Showing {visibleProducts.length} of {approvedProducts.length} approved products</span>
         <div className="catalog-toolbar-controls">
+          <button className={showDiscountedOnly ? 'filter-chip active' : 'filter-chip'} onClick={() => setShowDiscountedOnly(value => !value)}>
+            <Tag size={14}/> On Sale
+          </button>
           <button className={showFavoritesOnly ? 'filter-chip active' : 'filter-chip'} onClick={() => setShowFavoritesOnly(value => !value)}>
             <Heart size={14} fill={showFavoritesOnly ? 'currentColor' : 'none'}/> Saved ({favorites.length})
           </button>
@@ -4963,7 +5635,33 @@ function App() {
         </div>
       </div>
 
-      {visibleProducts.length ? <div className="product-grid">{visibleProducts.map((product, index) => renderProductCard(product, index))}</div> : !catalogReady && !search.trim() && category === 'All' ? (
+      {visiblePromotedProducts.length >= 3 ? (
+        <PromotedShowcaseCarousel
+          products={visiblePromotedProducts}
+          eyebrow="SPONSORED ADVERTS IN THIS VIEW"
+          title={category === 'All' ? 'Sponsored Products' : `Sponsored in ${category}`}
+          subtitle="Vendor-promoted adverts circulating automatically across catalog views."
+          renderCard={(product, index) => renderProductCard(product, index)}
+          onVisibleProductsChange={recordBoostImpressions}
+          compact
+          ariaLabel="Sponsored catalog listings"
+        />
+      ) : (visiblePromotedProducts.length > 0 || activeMarketplaceAds.length > 0) && (
+        <SponsoredAdBanner
+          products={visiblePromotedProducts.length > 0 ? visiblePromotedProducts : activeMarketplaceAds}
+          variant="inline"
+          cycleTick={marketAdCycleTick}
+          money={money}
+          usdtText={usdtText}
+          isAddedMap={recentlyAddedIds}
+          resolveShopVerification={resolveShopVerificationForAd}
+          onOpenProduct={openProduct}
+          onAddToCart={addToCart}
+          onVisibleProductChange={(prod) => recordBoostImpressions([prod])}
+        />
+      )}
+
+      {circulatingVisibleProducts.length ? <div className="product-grid">{circulatingVisibleProducts.map((product, index) => renderProductCard(product, index))}</div> : !catalogReady && !search.trim() && category === 'All' ? (
         <div className="product-grid" aria-busy="true" aria-label="Preparing catalog listings">
           {[0, 1, 2, 3].map(slot => (
             <div className="product-card product-card-skeleton" key={slot}>
@@ -4976,7 +5674,7 @@ function App() {
             </div>
           ))}
         </div>
-      ) : <div className="empty-box"><Package size={36}/><h3>No products match these filters</h3><p>Try clearing your search or category filter to view the complete catalog.</p><button className="secondary-btn" onClick={() => { setCategory('All'); setSearch(''); setShowFavoritesOnly(false); }}>Show all products</button></div>}
+      ) : <div className="empty-box"><Package size={36}/><h3>No products match these filters</h3><p>Try clearing your search or category filter to view the complete catalog.</p><button className="secondary-btn" onClick={() => { setCategory('All'); setSearch(''); setShowFavoritesOnly(false); setShowDiscountedOnly(false); }}>Show all products</button></div>}
     </main>}
 
     {page === 'category' && <main className="ydh-container">
@@ -5068,6 +5766,9 @@ function App() {
       <div className="catalog-toolbar">
         <span>{visibleProducts.length} {visibleProducts.length === 1 ? 'product' : 'products'} in {activeCategoryMeta.title}</span>
         <div className="catalog-toolbar-controls">
+          <button className={showDiscountedOnly ? 'filter-chip active' : 'filter-chip'} onClick={() => setShowDiscountedOnly(value => !value)}>
+            <Tag size={14}/> On Sale
+          </button>
           <button className={showFavoritesOnly ? 'filter-chip active' : 'filter-chip'} onClick={() => setShowFavoritesOnly(value => !value)}>
             <Heart size={14} fill={showFavoritesOnly ? 'currentColor' : 'none'}/> Saved ({favorites.length})
           </button>
@@ -5083,9 +5784,36 @@ function App() {
         </div>
       </div>
 
-      {visibleProducts.length ? <div className="product-grid">{visibleProducts.map((product, index) => renderProductCard(product, index))}</div> : <div className="empty-box"><Package size={36}/><h3>No listings in {activeCategoryMeta.title} yet</h3><p>Explore the complete marketplace catalog or choose another category above.</p><button className="primary-btn" onClick={() => navigateCatalog()}>Browse Complete Catalog <ArrowRight size={15}/></button></div>}
+      {visiblePromotedProducts.length >= 3 ? (
+        <PromotedShowcaseCarousel
+          products={visiblePromotedProducts}
+          eyebrow={`SPONSORED IN ${activeCategoryMeta.title.toUpperCase()}`}
+          title={`Sponsored in ${activeCategoryMeta.title}`}
+          subtitle="Boosted vendor adverts circulating live across this category."
+          renderCard={(product, index) => renderProductCard(product, index)}
+          onVisibleProductsChange={recordBoostImpressions}
+          compact
+          ariaLabel={`Sponsored products in ${activeCategoryMeta.title}`}
+        />
+      ) : (visiblePromotedProducts.length > 0 || activeMarketplaceAds.length > 0) && (
+        <SponsoredAdBanner
+          products={visiblePromotedProducts.length > 0 ? visiblePromotedProducts : activeMarketplaceAds}
+          variant="inline"
+          cycleTick={marketAdCycleTick}
+          money={money}
+          usdtText={usdtText}
+          isAddedMap={recentlyAddedIds}
+          resolveShopVerification={resolveShopVerificationForAd}
+          onOpenProduct={openProduct}
+          onAddToCart={addToCart}
+          onVisibleProductChange={(prod) => recordBoostImpressions([prod])}
+        />
+      )}
+
+      {circulatingVisibleProducts.length ? <div className="product-grid">{circulatingVisibleProducts.map((product, index) => renderProductCard(product, index))}</div> : <div className="empty-box"><Package size={36}/><h3>No listings in {activeCategoryMeta.title} yet</h3><p>Explore the complete marketplace catalog or choose another category above.</p><button className="primary-btn" onClick={() => navigateCatalog()}>Browse Complete Catalog <ArrowRight size={15}/></button></div>}
     </main>}
 
+    <Suspense fallback={null}>
     {page === 'affiliate' && (
       <AffiliateDashboard
         user={user}
@@ -5168,7 +5896,7 @@ function App() {
     )}
     {page === 'orders' && <main className="workspace">
       <button className="back-link" onClick={navigateHome}><ArrowLeft size={16}/> Back to marketplace</button>
-      <div className="workspace-heading"><div><span className="eyebrow">YOUR PURCHASES &amp; DIGITAL LIBRARY</span><h1>My Orders &amp; Downloads</h1><p>Track deliveries, open instant eBook and course downloads, or email an extra copy anytime.</p></div><button className="secondary-btn" onClick={loadCustomerOrders} disabled={customerOrdersLoading}>{customerOrdersLoading ? 'Refreshing...' : 'Refresh history'}</button></div>
+      <div className="workspace-heading"><div><span className="eyebrow">YOUR PURCHASES &amp; DIGITAL LIBRARY</span><h1>My Orders &amp; Downloads</h1><p>Track deliveries and open instant eBook and course downloads, automatically delivered to your order email on payment confirmation.</p></div><button className="secondary-btn" onClick={loadCustomerOrders} disabled={customerOrdersLoading}>{customerOrdersLoading ? 'Refreshing...' : 'Refresh history'}</button></div>
       {!user ? <div className="panel centered"><h2>Sign in to view your order history</h2><button className="primary-btn" onClick={signIn}>Sign in</button></div> :
       customerOrdersLoading && !customerOrders.length ? <div className="panel centered"><p>Loading your order history...</p></div> :
       customerOrders.length ? customerOrders.map(order => {
@@ -5179,13 +5907,33 @@ function App() {
         return <section className={'panel order-history-card' + (highlightedOrderId === order.id ? ' is-highlighted' : '')} id={'customer-order-' + order.id} key={order.id}>
           <div className="panel-title"><div><span className="eyebrow">ORDER DETAILS</span><h2>{order.orderNumber}</h2><p>Placed {new Date(order.createdAt).toLocaleString()}</p></div><div><span className="status">{order.status}</span><p><span className={'status '+(order.paymentStatus === 'completed' ? 'approved' : order.paymentStatus === 'rejected' ? 'rejected' : 'pending')}>{paymentStatusLabel(order.paymentStatus)}</span></p></div></div>
           <div className="order-history-items"><h3>Items ordered</h3>{order.items.map((item, index) => <div className="manage-row" key={item.productId + '-' + index}><div className="manage-main"><b>{item.name}</b><small>Quantity: {item.quantity}{item.option ? ' · Option: ' + item.option : ''} · Unit price: {money(item.price)}</small></div><b>{money(item.price * item.quantity)}</b></div>)}</div>
-          {order.paymentStatus === 'completed' && Array.isArray(order.digitalDownloads) && order.digitalDownloads.length > 0 && (
+          {order.paymentStatus === 'completed' && !['Cancelled', 'Refunded'].includes(order.status) && !order.refundedAt && Array.isArray(order.digitalDownloads) && order.digitalDownloads.length > 0 && (
             <CustomerDigitalDownloadsBlock
               orderId={order.id}
               orderNumber={order.orderNumber}
               defaultEmail={order.email || user.email}
               digitalDownloads={order.digitalDownloads}
               digitalAccessToken={order.digitalAccessToken}
+              autoEmailSent={Boolean(order.digitalDeliveryEmailSentAt)}
+              autoEmailedTo={order.digitalDeliveryAutoRecipient || order.email || user.email}
+              autoAttachedCount={order.digitalDeliveryAutoAttachedCount}
+              autoEmailError={order.digitalDeliveryEmailLastError}
+              emailServiceConfigured={emailDeliveryConfigured}
+              onEmailSent={({ recipient, attachedCount, sentAt }) => {
+                setCustomerOrders((prev) =>
+                  prev.map((item) =>
+                    item.id === order.id
+                      ? {
+                          ...item,
+                          digitalDeliveryEmailSentAt: sentAt,
+                          digitalDeliveryAutoRecipient: recipient,
+                          digitalDeliveryAutoAttachedCount: attachedCount,
+                          digitalDeliveryEmailLastError: undefined,
+                        }
+                      : item
+                  )
+                );
+              }}
               onToast={flash}
             />
           )}
@@ -5199,16 +5947,25 @@ function App() {
             />
           )}
           <div className="total-line"><span>Products subtotal</span><b>{money(subtotal)}</b></div>
+          {Number(order.couponDiscount || 0) > 0 && <div className="total-line"><span>Coupon discount{order.couponCode ? ` (${order.couponCode})` : ''}</span><b>-{money(Number(order.couponDiscount || 0))}</b></div>}
           {transferFee > 0 && <div className="total-line"><span>{order.paymentMethod === 'Crypto' ? `Crypto transfer fee (${formatUsdt(Number(order.cryptoTransferFeeUsdt ?? 1))})` : 'Bank transfer fee'}</span><b>{money(transferFee)}</b></div>}
           <div className="total-line"><span>Order total</span><b>{money(order.total)}{order.paymentMethod === 'Crypto' && order.cryptoTotalUsdt ? ` · ${formatUsdt(Number(order.cryptoTotalUsdt))}` : ''}</b></div>
           <div className="order-info-grid">
             <div><small>Payment method</small><b>{order.paymentMethod || 'Not recorded'}</b></div>
             <div><small>Payment status</small><b>{paymentStatusLabel(order.paymentStatus)}</b></div>
-            <div><small>Payment reference</small><b>{order.paystackReference || order.paymentReference || order.orderNumber}</b></div>
+            <div><small>{order.paymentMethod === 'Crypto' ? 'TX hash / reference' : order.paymentMethod === 'Paystack' ? 'Paystack reference' : 'Payment reference'}</small><b className={order.paymentMethod === 'Crypto' && order.cryptoTxHash ? 'word-break-all' : undefined}>{resolveOrderPaymentReference(order)}</b></div>
+            {order.paymentMethod === 'Paystack' && order.paystackChannel && (
+              <div><small>Paystack channel</small><b>{formatPaystackChannelLabel(order.paystackChannel)}</b></div>
+            )}
+            {order.paymentConfirmationMethod && (
+              <div><small>Verified via</small><b>{order.paymentConfirmationMethod}</b></div>
+            )}
             {order.paymentMethod === 'Crypto' && (order.cryptoCoin || order.cryptoSymbol || order.cryptoAddress || order.cryptoTotalUsdt) && (
               <>
                 <div><small>Crypto currency &amp; network</small><b>{[order.cryptoCoin || order.cryptoSymbol, order.cryptoNetwork].filter(Boolean).join(' · ')}</b></div>
-                {order.cryptoTotalUsdt && <div><small>USDT amount (incl. fee)</small><b className="tabular-nums">{formatUsdt(Number(order.cryptoTotalUsdt))} @ ₦{Number(order.cryptoUsdtRate || activeUsdtRate).toLocaleString('en-NG')}/USDT</b></div>}
+                {Number(order.cryptoItemsUsdt || 0) > 0 && <div><small>Products subtotal (USDT)</small><b className="tabular-nums">{formatUsdt(Number(order.cryptoItemsUsdt))}</b></div>}
+                {Number(order.cryptoTransferFeeUsdt || 0) > 0 && <div><small>Crypto transfer fee</small><b className="tabular-nums">+{formatUsdt(Number(order.cryptoTransferFeeUsdt))}</b></div>}
+                {order.cryptoTotalUsdt && <div><small>Total USDT (incl. fee)</small><b className="tabular-nums">{formatUsdt(Number(order.cryptoTotalUsdt))} @ ₦{Number(order.cryptoUsdtRate || activeUsdtRate).toLocaleString('en-NG')}/USDT</b></div>}
                 {order.cryptoAddress && <div><small>Receiving wallet</small><b className="word-break-all">{order.cryptoAddress}</b></div>}
                 {order.cryptoTxHash && <div><small>Submitted TX hash</small><b className="word-break-all">{order.cryptoTxHash}</b></div>}
               </>
@@ -5282,7 +6039,7 @@ function App() {
         onOpenShop={openPublicShop}
         onToggleFollow={toggleFollowShop}
         followBusyId={followBusyId}
-        renderProductCard={renderProductCard}
+        renderProductCard={(product, index) => renderProductCard(product as Product, index)}
         initialMode={shopsInitialMode}
       />
     )}
@@ -5302,7 +6059,7 @@ function App() {
         onNavigateHome={navigateHome}
         onToggleFollow={toggleFollowShop}
         onCopyShopLink={copyShopLink}
-        renderProductCard={renderProductCard}
+        renderProductCard={(product, index) => renderProductCard(product as Product, index)}
       />
     )}
 
@@ -5376,6 +6133,16 @@ function App() {
         onOpenMessages={() => void openChatInbox()}
         activeUsdtRate={activeUsdtRate}
         enabledWithdrawalNetworks={enabledWithdrawalUsdtNetworks}
+        vendorBoosts={vendorBoosts}
+        vendorBoostWalletBalance={vendorBoostWalletBalance}
+        vendorBoostBusy={vendorBoostBusy}
+        publicCrypto={publicCrypto}
+        onCreateProductBoost={createVendorProductBoost}
+        onVerifyBoostPaystack={verifyVendorBoostPaystack}
+        onSubmitBoostCryptoTx={submitVendorBoostCryptoTx}
+        onUpdateBoostStatus={updateVendorBoostStatus}
+        onRefreshBoosts={refreshVendorBoosts}
+        onNotify={flash}
       />
     )}
 
@@ -5426,6 +6193,7 @@ function App() {
         pendingProducts: products.filter((p) => p.status === 'pending').length,
         pendingVendors: vendors.filter((v) => v.status === 'pending').length,
         pendingVerifications: adminVerifications.filter((v: any) => v.status === 'pending').length,
+        pendingBoosts: adminBoosts.filter((b) => b.paymentStatus === 'pending_confirmation').length,
         pendingWithdrawals: withdrawals.filter((w: any) => w.status === 'pending').length,
         pendingTopups: walletTopups.filter((t: any) => t.status === 'pending').length,
         pendingAffiliates: (affiliateData.affiliates || []).filter((a: any) => a.status === 'pending').length,
@@ -5482,6 +6250,14 @@ function App() {
           hint: 'Approve or publish vendor items',
           targetId: 'admin-products',
           icon: <ShoppingBag size={17} />,
+        },
+        {
+          show: canAdmin('marketing', 'view') || canAdmin('vendors', 'view') || canAdmin('financial', 'view'),
+          title: 'Product Boosts',
+          count: attentionCounts.pendingBoosts,
+          hint: 'Confirm boost transfers & promos',
+          targetId: 'admin-boosts',
+          icon: <Rocket size={17} />,
         },
         {
           show: canAdmin('withdrawals', 'view') || canAdmin('financial', 'view'),
@@ -6231,6 +7007,17 @@ function App() {
       </section>
       )}
 
+      {activeAdminWorkspace === 'catalog' && (canAdmin('marketing', 'view') || canAdmin('vendors', 'view') || canAdmin('financial', 'view')) && (
+        <AdminBoostQueue
+          boosts={adminBoosts}
+          money={money}
+          busy={adminBoostBusy}
+          onConfirmPayment={confirmAdminBoostPayment}
+          onUpdateStatus={updateAdminBoostStatus}
+          onRefresh={async () => { await loadAdmin(); }}
+        />
+      )}
+
       {activeAdminWorkspace === 'catalog' && canAdmin('marketing', 'view') && (
       <section className="panel" id="admin-coupons"><div className="panel-title"><div><h2>Marketplace coupon management</h2><p>Create coupons that apply to all marketplace products or selected products. Choose an exact expiry date and time.</p></div></div>
         <form className="product-form" onSubmit={saveAdminCoupon}>
@@ -6864,8 +7651,9 @@ function App() {
         </>
       )}
     </main>}
+    </Suspense>
 
-    {selectedProduct && <div className="overlay product-detail-overlay" onClick={closeProduct}><section className="product-detail-panel temu-detail" onClick={e=>e.stopPropagation()}><div className="checkout-head"><div><span className="eyebrow">YAKAJI MARKETPLACE · PRODUCT</span><h2>{selectedProduct.name}</h2></div><button className="icon-btn" aria-label="Close product details" onClick={closeProduct}><X/></button></div><div className="detail-gallery"><button className="detail-main-image" onClick={()=>photoCount && !failedImages['detail:' + selectedProduct.id + ':' + selectedImageIndex] && setPhotoViewerOpen(true)} aria-label="Open full size product photos">{detailGalleryImages.length && !failedImages['detail:' + selectedProduct.id + ':' + selectedImageIndex] ? <img src={detailGalleryImages[Math.min(selectedImageIndex,detailGalleryImages.length-1)]} alt={selectedProduct.name} referrerPolicy="no-referrer" onError={() => markImageFailed('detail:' + selectedProduct.id + ':' + selectedImageIndex)}/> : <div className="media-placeholder"><Package size={54}/><span>{selectedProduct.category}</span></div>}<span className="photo-open-hint">{photoCount ? 'Tap photo to view full size' : 'No product photos'}</span></button>{detailGalleryImages.length>1 && <div className="detail-thumbnails">{detailGalleryImages.map((url,index)=><button className={selectedImageIndex===index?'active':''} key={url+index} onClick={()=>setSelectedImageIndex(index)}><img src={url} alt={'Product view '+(index+1)} referrerPolicy="no-referrer"/></button>)}</div>}{selectedProduct.videos?.length>0 && <div className="detail-video-list">{selectedProduct.videos.map((url,index)=><video key={index} src={url} controls playsInline/> )}</div>}</div><div className="detail-product-info"><span className="product-meta-cat">{selectedProduct.category}</span><h2 className="detail-title">{selectedProduct.name}</h2><div className="detail-price-row"><div className="detail-price-stack tabular-nums"><b>{selectedProduct.discountActive ? <span className="sale-prices"><del>{money(selectedProduct.standardPrice || selectedProduct.price)}</del><strong>{money(selectedProduct.price)}</strong><small>-{selectedProduct.discountPercent}%</small></span> : money(selectedProduct.price)}</b><span className="detail-usdt-price">≈ {usdtText(selectedProduct.price)} <small>(1 USDT = ₦{activeUsdtRate.toLocaleString('en-NG')})</small></span></div><span className={selectedProduct.stock>0?'stock-live':'stock-out'}>{selectedProduct.stock>0?'In stock · '+selectedProduct.stock+' available':'Out of stock'}</span></div><p className="detail-description">{selectedProduct.description}</p>
+    {selectedProduct && <div className="overlay product-detail-overlay" onClick={closeProduct}><section className="product-detail-panel temu-detail" onClick={e=>e.stopPropagation()}><div className="checkout-head"><div><span className="eyebrow">YAKAJI MARKETPLACE · PRODUCT</span><h2>{selectedProduct.name}</h2></div><button className="icon-btn" aria-label="Close product details" onClick={closeProduct}><X/></button></div><div className="detail-gallery"><button className="detail-main-image" onClick={()=>photoCount && !failedImages['detail:' + selectedProduct.id + ':' + selectedImageIndex] && setPhotoViewerOpen(true)} aria-label="Open full size product photos">{detailGalleryImages.length && !failedImages['detail:' + selectedProduct.id + ':' + selectedImageIndex] ? <img src={detailGalleryImages[Math.min(selectedImageIndex,detailGalleryImages.length-1)]} alt={selectedProduct.name} referrerPolicy="no-referrer" onError={() => markImageFailed('detail:' + selectedProduct.id + ':' + selectedImageIndex)}/> : <div className="media-placeholder"><Package size={54}/><span>{selectedProduct.category}</span></div>}<span className="photo-open-hint">{photoCount ? 'Tap photo to view full size' : 'No product photos'}</span></button>{detailGalleryImages.length>1 && <div className="detail-thumbnails">{detailGalleryImages.map((url,index)=><button className={selectedImageIndex===index?'active':''} key={url+index} onClick={()=>setSelectedImageIndex(index)}><img src={url} alt={'Product view '+(index+1)} referrerPolicy="no-referrer"/></button>)}</div>}{selectedProduct.videos?.length>0 && <div className="detail-video-list">{selectedProduct.videos.map((url,index)=><video key={index} src={url} controls playsInline/> )}</div>}</div><div className="detail-product-info"><div className="detail-meta-strip"><span className="product-meta-cat">{selectedProduct.category}</span>{isProductBoostActive(selectedProduct) && <span className="product-promoted-text"><Megaphone size={11} /> Sponsored Ad</span>}</div><h2 className="detail-title">{selectedProduct.name}</h2><div className="detail-price-row"><div className="detail-price-stack tabular-nums"><b>{selectedProduct.discountActive ? <span className="sale-prices"><del>{money(selectedProduct.standardPrice || selectedProduct.price)}</del><strong>{money(selectedProduct.price)}</strong><small>-{selectedProduct.discountPercent}%</small></span> : money(selectedProduct.price)}</b>{getProductSavingsAmount(selectedProduct) > 0 && <span className="detail-savings-pill">You save {money(getProductSavingsAmount(selectedProduct))}</span>}<span className="detail-usdt-price">≈ {usdtText(selectedProduct.price)} <small>(1 USDT = ₦{activeUsdtRate.toLocaleString('en-NG')})</small></span></div><span className={selectedProduct.stock>0?'stock-live':'stock-out'}>{selectedProduct.stock>0?'In stock · '+selectedProduct.stock+' available':'Out of stock'}</span></div><p className="detail-description">{selectedProduct.description}</p>
       {selectedProduct.category === 'Social Media' && selectedProduct.socialMediaDetails && (() => {
         const sm = selectedProduct.socialMediaDetails!;
         const meta = getSocialPlatformMeta(sm.platform, sm.customPlatformName);
@@ -7049,7 +7837,7 @@ function App() {
             </div>
           ) : (
             <p className="detail-digital-note">
-              Delivered digitally right after payment is confirmed — download anytime from your Orders &amp; Library or send a copy to your email.
+              Delivered digitally right after payment is confirmed — access anytime in My Orders &amp; Downloads, with an automatic copy sent to your order email.
             </p>
           )}
           {selectedProduct.digitalDeliveryNote && (
@@ -7195,14 +7983,96 @@ function App() {
           </div>
         )}
       </section>
-      <button className="primary-btn full-btn detail-add-btn" disabled={selectedProduct.stock<1} onClick={()=>{addToCart(selectedProduct,selectedProductOption,detailQuantity);setSelectedProduct(null);}}><ShoppingBag size={17}/> Add {detailQuantity} to cart · {money(selectedProduct.price*detailQuantity)} · {usdtText(selectedProduct.price*detailQuantity)}</button></div></section></div>}
+      <div className="detail-buy-actions">
+        <button
+          type="button"
+          className="primary-btn detail-add-btn"
+          disabled={selectedProduct.stock < 1}
+          onClick={() => {
+            addToCart(selectedProduct, selectedProductOption, detailQuantity);
+            setSelectedProduct(null);
+          }}
+        >
+          <ShoppingBag size={17}/> Add {detailQuantity} to Cart · {money(selectedProduct.price * detailQuantity)}
+        </button>
+        <button
+          type="button"
+          className="detail-buy-now-btn"
+          disabled={selectedProduct.stock < 1}
+          onClick={() => {
+            addToCart(selectedProduct, selectedProductOption, detailQuantity);
+            setSelectedProduct(null);
+            setCheckoutOpen(true);
+          }}
+        >
+          <Zap size={17}/> Buy Now · {usdtText(selectedProduct.price * detailQuantity)}
+        </button>
+      </div>
+      {activeMarketplaceAds.some((ad) => ad.id !== selectedProduct.id) && (
+        <SponsoredAdBanner
+          products={activeMarketplaceAds}
+          variant="inline"
+          excludeProductId={selectedProduct.id}
+          cycleTick={marketAdCycleTick}
+          money={money}
+          usdtText={usdtText}
+          isAddedMap={recentlyAddedIds}
+          resolveShopVerification={resolveShopVerificationForAd}
+          onOpenProduct={openProduct}
+          onAddToCart={addToCart}
+          onVisibleProductChange={(prod) => recordBoostImpressions([prod])}
+        />
+      )}
+
+      {(() => {
+        const related = getRelatedProducts(selectedProduct, approvedProducts, 4);
+        if (!related.length) return null;
+        return (
+          <section className="detail-related-section" aria-label="Related products">
+            <div className="detail-related-head">
+              <h3>Related Products</h3>
+              <button type="button" className="view-all-link" onClick={() => { const cat = selectedProduct.category; closeProduct(); navigateCategory(cat); }}>
+                More in {selectedProduct.category} <ArrowRight size={14}/>
+              </button>
+            </div>
+            <div className="detail-related-grid">
+              {related.map((rel) => {
+                const relImg = rel.images?.[0] || rel.socialMediaDetails?.screenshots?.[0] || '';
+                const relDisc = getProductDiscountBadgeText(rel);
+                return (
+                  <button
+                    type="button"
+                    className="detail-related-card"
+                    key={rel.id}
+                    onClick={() => openProduct(rel)}
+                  >
+                    <div className="detail-related-media">
+                      {relImg ? (
+                        <img src={relImg} alt={rel.name} loading="lazy" referrerPolicy="no-referrer" />
+                      ) : (
+                        <div className="media-placeholder"><Package size={22}/></div>
+                      )}
+                      {relDisc && <span className="detail-related-badge">{relDisc}</span>}
+                    </div>
+                    <div className="detail-related-body">
+                      <b>{rel.name}</b>
+                      <small className="tabular-nums">{money(rel.price)}</small>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        );
+      })()}
+      </div></section></div>}
     {photoViewerOpen && selectedProduct && photoCount>0 && <div className="photo-viewer-overlay" onClick={()=>setPhotoViewerOpen(false)}><div className="photo-viewer" onClick={e=>e.stopPropagation()} onTouchStart={e=>setTouchStartX(e.touches[0].clientX)} onTouchEnd={e=>{if(touchStartX!==null){const delta=e.changedTouches[0].clientX-touchStartX;if(Math.abs(delta)>45)changePhoto(delta<0?1:-1);}setTouchStartX(null);}}><div className="photo-viewer-toolbar"><span>{selectedProduct.name} · {selectedImageIndex+1} / {photoCount}</span><button className="photo-viewer-close" aria-label="Close photo viewer" onClick={()=>setPhotoViewerOpen(false)}><X/></button></div><button className="photo-viewer-arrow previous" aria-label="Previous photo" onClick={()=>changePhoto(-1)} disabled={photoCount<2}><ChevronLeft/></button><img className="photo-viewer-image" src={activePhoto} alt={selectedProduct.name+' full size photo '+(selectedImageIndex+1)} referrerPolicy="no-referrer"/><button className="photo-viewer-arrow next" aria-label="Next photo" onClick={()=>changePhoto(1)} disabled={photoCount<2}><ChevronRight/></button><div className="photo-viewer-thumbnails">{detailGalleryImages.map((url,index)=><button key={url+index} className={selectedImageIndex===index?'active':''} onClick={()=>setSelectedImageIndex(index)}><img src={url} alt={'Select photo '+(index+1)} referrerPolicy="no-referrer"/></button>)}</div><small>Swipe left or right to browse photos · Use arrow keys on desktop</small></div></div>}
     {checkoutOpen && <div className="overlay" onClick={()=>setCheckoutOpen(false)}><section className="checkout" onClick={e=>e.stopPropagation()}><div className="checkout-head"><div><span className="eyebrow">YOUR SHOPPING CART</span><h2>Checkout</h2></div><button className="icon-btn" onClick={()=>setCheckoutOpen(false)}><X/></button></div>{cart.length ? <><div className="cart-lines">{cart.map(line=><div className="cart-line" key={line.product.id}><div><b>{line.product.name}</b><small className="tabular-nums">{line.product.discountActive ? <><del>{money(line.product.standardPrice || line.product.price)}</del> {money(line.product.price)} sale price</> : money(line.product.price)} · ≈ {usdtText(line.product.price)} each</small>{line.product.options.length>0&&<select value={line.option} onChange={e=>setCart(items=>items.map(x=>x.product.id===line.product.id?{...x,option:e.target.value}:x))}>{line.product.options.map(o=><option key={o}>{o}</option>)}</select>}</div><div className="qty"><button onClick={()=>setCart(items=>items.map(x=>x.product.id===line.product.id?{...x,quantity:Math.max(1,x.quantity-1)}:x))}>−</button><b>{line.quantity}</b><button onClick={()=>setCart(items=>items.map(x=>x.product.id===line.product.id?{...x,quantity:Math.min(x.product.stock,x.quantity+1)}:x))}>+</button><button className="remove" onClick={()=>setCart(items=>items.filter(x=>x.product.id!==line.product.id))}><Trash2 size={15}/></button></div></div>)}</div><div className="total-line tabular-nums"><span>Products subtotal</span><b>{money(cartSubtotal)} · ≈ {usdtText(cartSubtotal)}</b></div>
       <div className="coupon-entry"><label>Have a coupon code?</label><div><input value={couponCode} onChange={e=>{setCouponCode(e.target.value.toUpperCase());setAppliedCoupon(null);}} placeholder="Enter coupon code"/><button type="button" className="secondary-btn" onClick={applyCoupon} disabled={couponBusy || !couponCode.trim()}>{couponBusy?'Checking...':'Apply'}</button></div>{appliedCoupon && <small className="coupon-success">✓ {appliedCoupon.code} applied — you save {money(couponSavings)} ({usdtText(couponSavings)})</small>}</div>
       {couponSavings>0 && <div className="total-line coupon-saving tabular-nums"><span>Coupon discount</span><b>−{money(couponSavings)} · −{usdtText(couponSavings)}</b></div>}
       {customer.paymentMethod === 'Bank transfer' && <div className="total-line tabular-nums"><span>Bank transfer fee</span><b>{money(transferFee)}</b></div>}
       {customer.paymentMethod === 'Crypto' && <div className="total-line tabular-nums"><span>Crypto transfer fee ({formatUsdt(cryptoBreakdown.transferFeeUsdt)})</span><b>+{formatUsdt(cryptoBreakdown.transferFeeUsdt)} ({money(cryptoBreakdown.transferFeeNgn)})</b></div>}
-      <div className="total-line tabular-nums"><span>Total to pay</span><b>{customer.paymentMethod === 'Crypto' ? `${formatUsdt(cryptoBreakdown.totalUsdt)} · ${money(cartTotal)}` : `${money(cartTotal)} · ≈ ${usdtText(cartTotal)}`}</b></div><form className="checkout-form" action={ORDER_FORMSPREE_ENDPOINT} method="POST" onSubmit={placeOrder}><input type="hidden" name="subtotalNgn" value={String(cartSubtotal)} /><input type="hidden" name="couponCode" value={appliedCoupon?.code || ''} /><input type="hidden" name="couponDiscountNgn" value={String(couponSavings)} /><input type="hidden" name="totalNgn" value={String(cartTotal)} /><label>Full name<input required name="customerName" value={customer.name} onChange={e=>setCustomer({...customer,name:e.target.value})}/></label><label>Phone / WhatsApp<input required name="phone" type="tel" minLength={7} value={customer.phone} onChange={e=>setCustomer({...customer,phone:e.target.value})}/></label><label>Email {customer.paymentMethod === 'Paystack' ? '(required for payment receipt)' : '(optional for guest checkout)'}<input required={customer.paymentMethod === 'Paystack'} name="email" type="email" value={customer.email} onChange={e=>setCustomer({...customer,email:e.target.value})} placeholder="name@example.com"/></label><label>Delivery address / instructions<textarea name="address" rows={2} value={customer.address} onChange={e=>setCustomer({...customer,address:e.target.value})}/></label><label>Payment method<select name="paymentMethod" value={customer.paymentMethod} onChange={e=>setCustomer({...customer,paymentMethod:e.target.value})}><option value="Wallet" disabled={!user}>1. Pay with wallet ({money(walletSummary?.balance || 0)} available)</option><option value="Paystack" disabled={!paystackReady}>2. Pay online with Paystack (Card / Bank / USSD){paystackReady ? '' : ' — awaiting setup'}</option><option value="Bank transfer">3. Manual bank transfer (Naira)</option>{publicCrypto.enabled && activeCryptoWallets.length > 0 ? <option value="Crypto">4. Pay with USDT Dollar / Crypto ({[...new Set(activeCryptoWallets.map((w) => w.symbol))].join(' / ')}) · +{formatUsdt(activeCryptoFeeUsdt)} fee</option> : <option value="Crypto" disabled>4. Pay with USDT Dollar / Crypto — awaiting wallet setup</option>}</select></label>
+      <div className="total-line tabular-nums"><span>Total to pay</span><b>{customer.paymentMethod === 'Crypto' ? `${formatUsdt(cryptoBreakdown.totalUsdt)} · ${money(cartTotal)}` : `${money(cartTotal)} · ≈ ${usdtText(cartTotal)}`}</b></div><form className="checkout-form" action={ORDER_FORMSPREE_ENDPOINT} method="POST" onSubmit={placeOrder}><input type="hidden" name="subtotalNgn" value={String(cartSubtotal)} /><input type="hidden" name="couponCode" value={appliedCoupon?.code || ''} /><input type="hidden" name="couponDiscountNgn" value={String(couponSavings)} /><input type="hidden" name="totalNgn" value={String(cartTotal)} /><label>Full name<input required name="customerName" value={customer.name} onChange={e=>setCustomer({...customer,name:e.target.value})}/></label><label>Phone / WhatsApp<input required name="phone" type="tel" minLength={7} value={customer.phone} onChange={e=>setCustomer({...customer,phone:e.target.value})}/></label><label>Email {cartHasDigitalProducts ? '(required — exact digital product is auto-sent here)' : customer.paymentMethod === 'Paystack' ? '(required for payment receipt)' : '(optional for guest checkout)'}<input required={customer.paymentMethod === 'Paystack' || cartHasDigitalProducts} name="email" type="email" value={customer.email} onChange={e=>setCustomer({...customer,email:e.target.value})} placeholder="name@example.com"/></label><label>Delivery address / instructions<textarea name="address" rows={2} value={customer.address} onChange={e=>setCustomer({...customer,address:e.target.value})}/></label><label>Payment method<select name="paymentMethod" value={customer.paymentMethod} onChange={e=>setCustomer({...customer,paymentMethod:e.target.value})}><option value="Wallet" disabled={!user}>1. Pay with wallet ({money(walletSummary?.balance || 0)} available)</option><option value="Paystack" disabled={!paystackReady}>2. Pay online with Paystack (Card / Bank / USSD){paystackReady ? '' : ' — awaiting setup'}</option><option value="Bank transfer">3. Manual bank transfer (Naira)</option>{publicCrypto.enabled && activeCryptoWallets.length > 0 ? <option value="Crypto">4. Pay with USDT Dollar / Crypto ({[...new Set(activeCryptoWallets.map((w) => w.symbol))].join(' / ')}) · +{formatUsdt(activeCryptoFeeUsdt)} fee</option> : <option value="Crypto" disabled>4. Pay with USDT Dollar / Crypto — awaiting wallet setup</option>}</select></label>
       {customer.paymentMethod === 'Crypto' && activeCryptoWallets.length > 0 && (
         <div className="full-field checkout-crypto-box">
           <div className="checkout-crypto-rate-summary tabular-nums">
@@ -7242,17 +8112,19 @@ function App() {
             })}
           </div>
           {selectedCheckoutCryptoWallet && (
-            <CryptoWalletQrPanel
-              address={selectedCheckoutCryptoWallet.address}
-              coin={selectedCheckoutCryptoWallet.coin}
-              symbol={selectedCheckoutCryptoWallet.symbol}
-              network={selectedCheckoutCryptoWallet.network}
-              amountUsdt={cryptoBreakdown.totalUsdt}
-              instructions={selectedCheckoutCryptoWallet.instructions}
-              defaultMode="qr"
-              compact
-              onCopied={flash}
-            />
+            <Suspense fallback={null}>
+              <CryptoWalletQrPanel
+                address={selectedCheckoutCryptoWallet.address}
+                coin={selectedCheckoutCryptoWallet.coin}
+                symbol={selectedCheckoutCryptoWallet.symbol}
+                network={selectedCheckoutCryptoWallet.network}
+                amountUsdt={cryptoBreakdown.totalUsdt}
+                instructions={selectedCheckoutCryptoWallet.instructions}
+                defaultMode="qr"
+                compact
+                onCopied={flash}
+              />
+            </Suspense>
           )}
           <label className="checkout-crypto-hash-field">
             Transaction hash / sender reference (optional)
@@ -7266,7 +8138,12 @@ function App() {
           </label>
         </div>
       )}
-      <p className="checkout-note">You can order as a guest without creating an account. Email is optional for manual bank transfer or crypto checkout, but required for Paystack receipts. Create an account or sign in if you want to use your wallet, save your profile and manage your account when you return. Manual bank &amp; cryptocurrency transfers are verified by Yakaji Digital Hub. {paystackMode === 'test' ? 'Paystack is currently in TEST MODE: test payments are simulations and cannot collect real customer money.' : paystackMode === 'live' ? 'Paystack is connected in LIVE MODE.' : ''}</p><button className="primary-btn full-btn" disabled={busy}>{busy?'Placing order...':'Place order'} <ArrowRight size={17}/></button></form></> : <div className="empty-box"><ShoppingBag size={40}/><h3>Your cart is empty</h3><p>Add products from the marketplace to begin.</p><button className="primary-btn" onClick={()=>setCheckoutOpen(false)}>Continue shopping</button></div>}</section></div>}
+      {cartHasDigitalProducts && (
+        <div className="digital-inline-notice success" role="status">
+          Automatic digital delivery: As soon as payment is confirmed, your exact digital product files and backup download links will be sent automatically to your email.
+        </div>
+      )}
+      <p className="checkout-note">You can order as a guest without creating an account. {cartHasDigitalProducts ? 'Email is required for digital orders so your exact digital files are delivered automatically upon payment.' : 'Email is optional for manual bank transfer or crypto checkout, but required for Paystack receipts.'} Create an account or sign in if you want to use your wallet, save your profile and manage your account when you return. Manual bank &amp; cryptocurrency transfers are verified by Yakaji Digital Hub. {paystackMode === 'test' ? 'Paystack is currently in TEST MODE: test payments are simulations and cannot collect real customer money.' : paystackMode === 'live' ? 'Paystack is connected in LIVE MODE.' : ''}</p><button className="primary-btn full-btn" disabled={busy}>{busy?'Placing order...':'Place order'} <ArrowRight size={17}/></button></form></> : <div className="empty-box"><ShoppingBag size={40}/><h3>Your cart is empty</h3><p>Add products from the marketplace to begin.</p><button className="primary-btn" onClick={()=>setCheckoutOpen(false)}>Continue shopping</button></div>}</section></div>}
     {walletTransferDetails && <div className="overlay" onClick={()=>setWalletTransferDetails(null)}><section className="checkout transfer-instructions" onClick={e=>e.stopPropagation()}><div className="checkout-head"><div><span className="eyebrow">WALLET FUNDING · MANUAL BANK TRANSFER</span><h2>Continue funding your wallet</h2></div><button className="icon-btn" onClick={()=>setWalletTransferDetails(null)}><X/></button></div><div className="transfer-card"><p>Wallet funding reference: <b>{walletTransferDetails.reference}</b></p><p>Wallet amount to credit: <b>{money(walletTransferDetails.amount)}</b> · Fee: {money(walletTransferDetails.fee)}</p><p>Amount to transfer: <strong>{money(walletTransferDetails.total)}</strong></p><hr/><p>Account name</p><h3>Yakaji Digital Hub</h3><p>Account number</p><h2>3005758913</h2><p>Bank</p><h3>Moniepoint MFB</h3><p className="checkout-note">Use the wallet funding reference above as your transfer narration so Yakaji Digital Hub can identify your payment.</p><button className="secondary-btn full-btn" onClick={()=>navigator.clipboard?.writeText('3005758913').then(()=>flash('Account number copied.'))}>Copy account number</button></div><p className="checkout-note">Your wallet will be credited only after Yakaji Digital Hub confirms the transfer. This is a wallet funding action only; it does not submit or change any withdrawal request.</p><button className="primary-btn full-btn" onClick={()=>setWalletTransferDetails(null)}>I understand</button></section></div>}
     {walletCryptoDetails && (
       <div className="overlay" onClick={() => setWalletCryptoDetails(null)}>
@@ -7289,16 +8166,18 @@ function App() {
             <hr />
             <p>Selected coin &amp; network</p>
             <h3>{walletCryptoDetails.coin} ({walletCryptoDetails.symbol}) · {walletCryptoDetails.network}</h3>
-            <CryptoWalletQrPanel
-              address={walletCryptoDetails.address}
-              coin={walletCryptoDetails.coin}
-              symbol={walletCryptoDetails.symbol}
-              network={walletCryptoDetails.network}
-              amountUsdt={walletCryptoDetails.totalUsdt}
-              instructions={walletCryptoDetails.instructions}
-              defaultMode="qr"
-              onCopied={flash}
-            />
+            <Suspense fallback={null}>
+              <CryptoWalletQrPanel
+                address={walletCryptoDetails.address}
+                coin={walletCryptoDetails.coin}
+                symbol={walletCryptoDetails.symbol}
+                network={walletCryptoDetails.network}
+                amountUsdt={walletCryptoDetails.totalUsdt}
+                instructions={walletCryptoDetails.instructions}
+                defaultMode="qr"
+                onCopied={flash}
+              />
+            </Suspense>
             {walletCryptoDetails.txHash && (
               <p className="crypto-modal-tx">
                 Submitted TX hash: <b>{walletCryptoDetails.txHash}</b>
@@ -7343,15 +8222,17 @@ function App() {
             <hr />
             <p>Selected coin &amp; network</p>
             <h3>{cryptoPaymentOrder.coin} ({cryptoPaymentOrder.symbol}) · {cryptoPaymentOrder.network}</h3>
-            <CryptoWalletQrPanel
-              address={cryptoPaymentOrder.address}
-              coin={cryptoPaymentOrder.coin}
-              symbol={cryptoPaymentOrder.symbol}
-              network={cryptoPaymentOrder.network}
-              amountUsdt={cryptoPaymentOrder.totalUsdt}
-              defaultMode="qr"
-              onCopied={flash}
-            />
+            <Suspense fallback={null}>
+              <CryptoWalletQrPanel
+                address={cryptoPaymentOrder.address}
+                coin={cryptoPaymentOrder.coin}
+                symbol={cryptoPaymentOrder.symbol}
+                network={cryptoPaymentOrder.network}
+                amountUsdt={cryptoPaymentOrder.totalUsdt}
+                defaultMode="qr"
+                onCopied={flash}
+              />
+            </Suspense>
             {cryptoPaymentOrder.txHash && (
               <p className="crypto-modal-tx">
                 Submitted TX hash: <b>{cryptoPaymentOrder.txHash}</b>
@@ -7375,48 +8256,84 @@ function App() {
       const icon = kind === 'order' ? <Package size={16}/> : kind === 'chat' ? <MessageSquare size={16}/> : kind === 'support' ? <Headphones size={16}/> : kind === 'announcement' ? <Megaphone size={16}/> : kind === 'wallet' || kind === 'topup' || kind === 'withdrawal' ? <Wallet size={16}/> : kind === 'vendor_verification' ? <ShieldCheck size={16}/> : kind === 'vendor' || kind === 'shop' ? <Store size={16}/> : kind === 'affiliate' ? <TrendingUp size={16}/> : kind === 'product' ? <ShoppingBag size={16}/> : kind === 'profile' || kind === 'security' ? <UserRound size={16}/> : <Bell size={16}/>;
       return <article className={'notification-item '+(n.read?'read':'unread')} key={n.id} onClick={()=>void openNotificationTarget(n)} role="button" tabIndex={0} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void openNotificationTarget(n); } }}><span className="notification-dot">{icon}</span><div className="notification-copy"><b>{n.title}</b><p>{n.message}</p><div className="notification-footer-row"><small>{new Date(n.createdAt).toLocaleString()}</small><span className="notification-item-cta">View details <ArrowRight size={12}/></span></div>{!n.read && <button type="button" className="notification-mark-read" onClick={e => { e.stopPropagation(); void markNotificationRead(String(n.id)); }}>Mark as read</button>}</div></article>;
     }) : <div className="empty-box"><Bell size={34}/><h3>You're all caught up</h3><p>Order updates, wallet activity, approvals, messages, and announcements will appear here.</p></div>}</div></section></div>}
-    <DigitalPurchaseSuccessModal
-      payload={digitalSuccessOrder}
-      onClose={() => setDigitalSuccessOrder(null)}
-      onOpenLibrary={user ? () => {
-        setDigitalSuccessOrder(null);
-        setHighlightedOrderId(digitalSuccessOrder?.orderId || '');
-        setPage('orders');
-        void loadCustomerOrders();
-      } : undefined}
-      onToast={flash}
-    />
-    <DirectChatModal
-      open={chatOpen}
-      currentUserId={user?.userId}
-      conversations={chatConversations}
-      activeChatId={activeChatId}
-      messages={chatMessages}
-      draft={chatDraft}
-      busy={chatBusy}
-      onClose={() => setChatOpen(false)}
-      onSelectChat={(id) => setActiveChatId(id)}
-      onChangeDraft={(next) => setChatDraft(next)}
-      onUploadMedia={uploadChatMedia}
-      onSendMessage={sendChatMessage}
-      onError={(msg) => setError(msg)}
-    />
+    {digitalSuccessOrder && (
+      <Suspense fallback={null}>
+        <DigitalPurchaseSuccessModal
+          payload={digitalSuccessOrder}
+          onClose={() => setDigitalSuccessOrder(null)}
+          onOpenLibrary={user ? () => {
+            setDigitalSuccessOrder(null);
+            setHighlightedOrderId(digitalSuccessOrder?.orderId || '');
+            setPage('orders');
+            void loadCustomerOrders();
+          } : undefined}
+          onEmailSent={({ recipient, attachedCount, sentAt }) => {
+            setDigitalSuccessOrder((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    autoEmailSent: true,
+                    autoEmailedTo: recipient,
+                    autoAttachedCount: attachedCount,
+                    autoEmailError: '',
+                  }
+                : null
+            );
+            setCustomerOrders((prev) =>
+              prev.map((item) =>
+                item.id === digitalSuccessOrder?.orderId
+                  ? {
+                      ...item,
+                      digitalDeliveryEmailSentAt: sentAt,
+                      digitalDeliveryAutoRecipient: recipient,
+                      digitalDeliveryAutoAttachedCount: attachedCount,
+                      digitalDeliveryEmailLastError: undefined,
+                    }
+                  : item
+              )
+            );
+          }}
+          onToast={flash}
+        />
+      </Suspense>
+    )}
+    {chatOpen && (
+      <Suspense fallback={null}>
+        <DirectChatModal
+          open={chatOpen}
+          currentUserId={user?.userId}
+          conversations={chatConversations}
+          activeChatId={activeChatId}
+          messages={chatMessages}
+          draft={chatDraft}
+          busy={chatBusy}
+          onClose={() => setChatOpen(false)}
+          onSelectChat={(id) => setActiveChatId(id)}
+          onChangeDraft={(next) => setChatDraft(next)}
+          onUploadMedia={uploadChatMedia}
+          onSendMessage={sendChatMessage}
+          onError={(msg) => setError(msg)}
+        />
+      </Suspense>
+    )}
     {isAdmin && activeDetailOrder && (
-      <AdminOrderDetailsModal
-        order={activeDetailOrder}
-        onClose={() => {
-          setDetailOrderId('');
-          setDetailOrderFallback(null);
-        }}
-        money={money}
-        paymentStatusLabel={paymentStatusLabel}
-        onChangeStatus={(id, status) => void changeOrderStatus(id, status)}
-        onUpdateOrder={(id, patch) => updateAdminOrder(id, patch)}
-        onConfirmPayment={(id, manual) => void confirmPayment(id, manual)}
-        onReviewPayment={(id, decision) => void reviewPayment(id, decision)}
-        onResendEmails={(id) => void resendOrderEmails(id)}
-        resendingEmail={resendingOrderId === activeDetailOrder.id}
-      />
+      <Suspense fallback={null}>
+        <AdminOrderDetailsModal
+          order={activeDetailOrder}
+          onClose={() => {
+            setDetailOrderId('');
+            setDetailOrderFallback(null);
+          }}
+          money={money}
+          paymentStatusLabel={paymentStatusLabel}
+          onChangeStatus={(id, status) => void changeOrderStatus(id, status)}
+          onUpdateOrder={(id, patch) => updateAdminOrder(id, patch)}
+          onConfirmPayment={(id, manual) => void confirmPayment(id, manual)}
+          onReviewPayment={(id, decision) => void reviewPayment(id, decision)}
+          onResendEmails={(id) => void resendOrderEmails(id)}
+          resendingEmail={resendingOrderId === activeDetailOrder.id}
+        />
+      </Suspense>
     )}
     {error && <div className="alert-error"><span>{error}</span><button onClick={()=>setError('')}><X size={16}/></button></div>}
     {notice && <div className="toast"><CheckCircle2 size={18}/>{notice}</div>}
@@ -7425,7 +8342,7 @@ function App() {
       <div className="footer-box">
         <div className="footer-inner">
           <div className="footer-brand">
-            <b>Yakaji Digital Hub</b>
+            <MarketplaceLogo size="sm" dark />
             <span>Shop · Learn · Grow</span>
             <small>Curated international marketplace for digital goods, courses, business services, and verified physical storefronts.</small>
           </div>
@@ -7448,6 +8365,54 @@ function App() {
         </div>
       </div>
     </footer>
+
+    {page !== 'login' && page !== 'signup' && page !== 'reset-password' && page !== 'admin-invite' && (
+      <nav className="mobile-bottom-nav" aria-label="Mobile quick navigation">
+        <button
+          type="button"
+          className={page === 'home' ? 'active' : ''}
+          onClick={navigateHome}
+        >
+          <Home size={19}/>
+          <span>Home</span>
+        </button>
+        <button
+          type="button"
+          className={page === 'catalog' || page === 'category' ? 'active' : ''}
+          onClick={() => navigateCatalog()}
+        >
+          <LayoutDashboard size={19}/>
+          <span>Categories</span>
+        </button>
+        <button
+          type="button"
+          className={page === 'shops' || page === 'shop' ? 'active' : ''}
+          onClick={() => navigateShops('all')}
+        >
+          <Store size={19}/>
+          <span>Shops</span>
+        </button>
+        <button
+          type="button"
+          className={checkoutOpen ? 'active' : ''}
+          onClick={() => setCheckoutOpen(true)}
+        >
+          <span className="mobile-nav-icon-wrap">
+            <ShoppingBag size={19}/>
+            {cartCount > 0 && <b className="mobile-nav-badge">{cartCount > 99 ? '99+' : cartCount}</b>}
+          </span>
+          <span>Cart</span>
+        </button>
+        <button
+          type="button"
+          className={page === 'profile' || page === 'wallet' || page === 'orders' ? 'active' : ''}
+          onClick={user ? openProfile : navigateLogin}
+        >
+          <UserRound size={19}/>
+          <span>{user ? 'Account' : 'Sign in'}</span>
+        </button>
+      </nav>
+    )}
   </div>;
 }
 export default App;

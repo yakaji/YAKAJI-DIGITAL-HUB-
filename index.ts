@@ -61,6 +61,15 @@ import {
   type VendorVerificationRecord,
 } from './src/utils/vendorVerification';
 import {
+  BOOST_PACKAGES,
+  buildActiveBoostSummaryMap,
+  computeBoostExpiry,
+  computeBoostFeeBreakdown,
+  resolveEffectiveBoostStatus,
+  type ActiveProductBoostMeta,
+  type ProductBoostRecord,
+} from './src/utils/productBoost';
+import {
   buildAnnouncementViewerContext,
   computeAnnouncementRecipients,
   computeVendorFollowerRecipients,
@@ -108,6 +117,10 @@ import {
   normalizeEmailActivitySettings,
   type EmailActivitySettings,
 } from './src/utils/cryptoQrAndEmail';
+import {
+  buildPaymentReceiptRows,
+  resolveOrderPaymentReference,
+} from './src/utils/paymentReceipts';
 import {
   buildChatConversationPreview,
   normalizeChatAttachments,
@@ -184,9 +197,17 @@ import {
   type DigitalAssetRecord,
 } from './src/utils/digitalDelivery';
 import {
+  buildDedicatedDigitalProductEmailContent,
   buildDigitalEmailSectionHtml,
   buildOrderDigitalDeliveryBundle,
+  findDigitalProductsWithoutAssets,
+  canCustomerManuallySendDigitalCopy,
+  isOrderEligibleForDigitalDelivery,
+  isProductDigitalRecord,
+  parseByteRangeHeader,
+  prepareDigitalEmailAttachments,
   verifyDigitalDownloadToken,
+  type EmailAttachmentPayload,
 } from './server/digital-delivery';
 import {
   buildPaystackCallbackUrl,
@@ -466,6 +487,7 @@ type EmailContext = {
   orderNumber?: string;
   recipientName?: string;
   trigger?: string;
+  attachments?: EmailAttachmentPayload[];
 };
 type EmailSendResult = {
   sent: boolean;
@@ -474,6 +496,7 @@ type EmailSendResult = {
   recipient: string;
   reason?: string;
   messageId?: string;
+  attachedCount?: number;
 };
 
 function parseFromAddress(raw: string): { email: string; name?: string } {
@@ -631,21 +654,32 @@ async function sendEmail(to: string, subject: string, html: string, context: Ema
       });
       return { sent: false, status: 'skipped', role, recipient, reason };
     }
-    const response = await fetch('https://api.sendgrid.com/v3/mail/send', {
-      method: 'POST',
-      headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        personalizations: [{
-          to: [{
-            email: recipient,
-            ...(context.recipientName ? { name: context.recipientName.slice(0, 80) } : {})
-          }]
-        }],
-        from: parsedFrom,
-        subject,
-        content: [{ type: 'text/html', value: html }]
-      })
-    });
+    const attachments = Array.isArray(context.attachments) ? context.attachments.filter((a) => Boolean(a && a.content && a.filename)) : [];
+    const sendGridPost = async (withAttachments: EmailAttachmentPayload[]) => {
+      return fetch('https://api.sendgrid.com/v3/mail/send', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          personalizations: [{
+            to: [{
+              email: recipient,
+              ...(context.recipientName ? { name: context.recipientName.slice(0, 80) } : {})
+            }]
+          }],
+          from: parsedFrom,
+          subject,
+          content: [{ type: 'text/html', value: html }],
+          ...(withAttachments.length ? { attachments: withAttachments } : {})
+        })
+      });
+    };
+    let usedAttachmentsCount = attachments.length;
+    let response = await sendGridPost(attachments);
+    if (!response.ok && attachments.length > 0 && (response.status === 413 || response.status === 400)) {
+      console.warn('SendGrid rejected email with attachments; retrying with direct download links only:', response.status);
+      usedAttachmentsCount = 0;
+      response = await sendGridPost([]);
+    }
     if (!response.ok) {
       const rawError = await response.text();
       console.error('SendGrid email provider rejected a message:', response.status, rawError);
@@ -679,10 +713,11 @@ async function sendEmail(to: string, subject: string, html: string, context: Ema
       orderId: context.orderId,
       orderNumber: context.orderNumber,
       status: 'sent',
+      ...(usedAttachmentsCount > 0 ? { reason: `Included ${usedAttachmentsCount} attached digital file${usedAttachmentsCount === 1 ? '' : 's'}.` } : {}),
       messageId,
       trigger: context.trigger
     });
-    return { sent: true, status: 'sent', role, recipient, messageId };
+    return { sent: true, status: 'sent', role, recipient, messageId, attachedCount: usedAttachmentsCount };
   } catch (e) {
     console.error('Email delivery failed:', e);
     const reason = e instanceof Error ? `Email delivery error: ${e.message}` : 'Email delivery failed.';
@@ -1014,12 +1049,14 @@ function buildReviewStatsMap(reviews: Array<Record<string, unknown>>): Map<strin
   return stats;
 }
 async function listProducts(filter?: Record<string, unknown>, options?: { includeDigitalAssets?: boolean }) {
-  const [rows, reviews, vendors] = await Promise.all([
+  const [rows, reviews, vendors, boosts] = await Promise.all([
     listAll<Record<string, unknown>>('products'),
     listAll<Record<string, unknown>>('product_reviews'),
     listAll<Record<string, unknown>>('vendors'),
+    listAll<ProductBoostRecord>('product_boosts'),
   ]);
   const reviewStats = buildReviewStatsMap(reviews);
+  const boostMap = buildActiveBoostSummaryMap(boosts);
   const verifiedMap = new Map<string, { isVerified: boolean; tier: string; badgeScope: string }>();
   for (const v of vendors) {
     const active = isVendorVerificationActive({
@@ -1044,19 +1081,112 @@ async function listProducts(filter?: Record<string, unknown>, options?: { includ
   const filtered = filter ? rows.filter(p => Object.entries(filter).every(([k, v]) => p[k] === v)) : rows;
   return Promise.all(
     filtered.map(p => {
+      const pid = String(p.id || '');
       const vMeta = verifiedMap.get(String(p.vendorId || ''));
-      return publicProduct(p, reviewStats.get(String(p.id || '')), vMeta, options);
+      const boostMeta = boostMap.get(pid);
+      return publicProduct(p, reviewStats.get(pid), vMeta, { ...(options || {}), boostMeta });
     })
   );
 }
 
 let catalogBootstrapCache: {
   expiresAt: number;
-  data: { products: unknown[]; shops: unknown[]; updatedAt: number };
+  data: {
+    products: unknown[];
+    shops: unknown[];
+    publicSettings?: Record<string, unknown> | null;
+    publicCrypto?: Record<string, unknown> | null;
+    announcements?: unknown[];
+    paystackStatus?: Record<string, unknown> | null;
+    updatedAt: number;
+  };
 } | null = null;
+
+type PaystackVerificationResult = {
+  paystackConfigured: boolean;
+  paystackValid: boolean;
+  mode: string;
+  message: string;
+  checkedAt: string;
+  webhookPath: string;
+  channels: string[];
+};
+
+let paystackStatusCache: {
+  expiresAt: number;
+  keyFingerprint: string;
+  data: PaystackVerificationResult;
+} | null = null;
+
+async function getPaystackStatusSummary(forceRefresh = false): Promise<PaystackVerificationResult> {
+  const checkedAt = new Date().toISOString();
+  const webhookPath = '/api/payments/paystack/webhook';
+  const channels = ['Orders checkout', 'Wallet funding', 'Affiliate registration', 'Shop verification'];
+  const keyCheck = await readValidatedPaystackKey();
+  if (!keyCheck.ok) {
+    paystackStatusCache = null;
+    return {
+      paystackConfigured: keyCheck.configured,
+      paystackValid: false,
+      mode: keyCheck.mode,
+      message: keyCheck.reason,
+      checkedAt,
+      webhookPath,
+      channels,
+    };
+  }
+  const keyFingerprint = keyCheck.key.slice(0, 12) + ':' + keyCheck.key.slice(-6);
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    paystackStatusCache &&
+    paystackStatusCache.expiresAt > now &&
+    paystackStatusCache.keyFingerprint === keyFingerprint
+  ) {
+    return paystackStatusCache.data;
+  }
+  try {
+    const response = await fetch('https://api.paystack.co/bank?country=nigeria', {
+      headers: { Authorization: 'Bearer ' + keyCheck.key },
+      signal: AbortSignal.timeout(5000),
+    });
+    const result = await response.json() as { status?: boolean; message?: string };
+    const valid = response.ok && result.status === true;
+    if (!valid) console.error('Paystack credential check failed:', response.status, result.message || 'Unknown Paystack response');
+    const summary: PaystackVerificationResult = {
+      paystackConfigured: true,
+      paystackValid: valid,
+      mode: keyCheck.mode,
+      message: valid
+        ? `Paystack ${keyCheck.mode === 'test' ? 'Test' : 'Live'} connection verified.`
+        : (result.message || 'Paystack rejected the Secret Key. Check that it is correct and active.'),
+      checkedAt,
+      webhookPath,
+      channels,
+    };
+    paystackStatusCache = {
+      expiresAt: now + (valid ? 5 * 60 * 1000 : 30 * 1000),
+      keyFingerprint,
+      data: summary,
+    };
+    return summary;
+  } catch (e) {
+    console.error('Paystack credential check failed:', e);
+    return {
+      paystackConfigured: true,
+      paystackValid: false,
+      mode: keyCheck.mode,
+      message: 'Could not reach Paystack to verify the connection. Please try again.',
+      checkedAt,
+      webhookPath,
+      channels,
+    };
+  }
+}
 
 export function invalidateCatalogBootstrapCache() {
   catalogBootstrapCache = null;
+  paystackStatusCache = null;
 }
 
 export async function getInitialCatalogHtmlBootstrap() {
@@ -1064,20 +1194,80 @@ export async function getInitialCatalogHtmlBootstrap() {
   if (catalogBootstrapCache && catalogBootstrapCache.expiresAt > now) {
     return catalogBootstrapCache.data;
   }
-  const [products, approvedVendors] = await Promise.all([
-    listProducts({ status: 'approved' }),
-    listAll<Record<string, unknown>>('vendors').then((rows) =>
-      rows.filter((v) => v.status === 'approved')
-    ),
+  const [rawProducts, reviews, vendors, follows, settings, cryptoSettings, rawAnnouncements, paystackStatus, boosts] = await Promise.all([
+    listAll<Record<string, unknown>>('products'),
+    listAll<Record<string, unknown>>('product_reviews'),
+    listAll<Record<string, unknown>>('vendors'),
+    listAll<Record<string, unknown>>('shop_follows'),
+    marketSettings(),
+    getCryptoSettings({ skipAutoRefresh: true }),
+    listAll<MarketplaceAnnouncement>('market_announcements'),
+    getPaystackStatusSummary(false).catch(() => null),
+    listAll<ProductBoostRecord>('product_boosts'),
   ]);
-  const shops = await hydrateVendorShops(approvedVendors);
+
+  const reviewStats = buildReviewStatsMap(reviews);
+  const boostMap = buildActiveBoostSummaryMap(boosts, now);
+  const verifiedMap = new Map<string, { isVerified: boolean; tier: string; badgeScope: string }>();
+  for (const v of vendors) {
+    const active = isVendorVerificationActive({
+      status: String(v.status || ''),
+      isVerified: Boolean(v.isVerified),
+      verifiedUntil: v.verifiedUntil ? String(v.verifiedUntil) : undefined,
+    });
+    if (active) {
+      const ent = getVendorEntitlements({
+        status: String(v.status || ''),
+        isVerified: Boolean(v.isVerified),
+        verificationTier: String(v.verificationTier || 'starter'),
+        verifiedUntil: v.verifiedUntil ? String(v.verifiedUntil) : undefined,
+      });
+      verifiedMap.set(String(v.id), {
+        isVerified: true,
+        tier: String(v.verificationTier || 'starter'),
+        badgeScope: ent.badgeScope,
+      });
+    }
+  }
+
+  const approvedRows = rawProducts.filter((p) => p.status === 'approved');
+  const approvedVendors = vendors.filter((v) => v.status === 'approved');
+  const [products, shops] = await Promise.all([
+    Promise.all(
+      approvedRows.map((p) => {
+        const pid = String(p.id || '');
+        return publicProduct(p, reviewStats.get(pid), verifiedMap.get(String(p.vendorId || '')), {
+          boostMeta: boostMap.get(pid),
+        });
+      })
+    ),
+    hydrateVendorShops(approvedVendors, {
+      follows,
+      products: rawProducts,
+      reviewStats,
+    }),
+  ]);
+
+  const { commissionPercent: _hiddenCommission, ...publicSettings } = settings;
+  const publicViewer = buildAnnouncementViewerContext({
+    userId: null,
+    vendorRecord: null,
+    affiliateRecord: null,
+    followedVendorIds: [],
+  });
+  const announcements = filterVisibleAnnouncements(rawAnnouncements, publicViewer, [], now);
+
   const data = {
     products,
     shops,
+    publicSettings,
+    publicCrypto: sanitizeCryptoSettingsForPublic(cryptoSettings) as unknown as Record<string, unknown>,
+    announcements,
+    ...(paystackStatus ? { paystackStatus: paystackStatus as unknown as Record<string, unknown> } : {}),
     updatedAt: now,
   };
   catalogBootstrapCache = {
-    expiresAt: now + 15000,
+    expiresAt: now + 30000,
     data,
   };
   return data;
@@ -1097,6 +1287,56 @@ function filterAuthorizedDigitalAssets(
   return sanitized.filter(
     asset => asset.storagePath.startsWith(prefix) || existingPaths.has(asset.storagePath)
   );
+}
+
+function buildDigitalAssetStreamResponse(
+  req: { headers?: Record<string, string | string[] | undefined> } | undefined,
+  buffer: Buffer,
+  contentType: string,
+  safeName: string,
+  wantsInline: boolean
+) {
+  const totalBytes = buffer.byteLength;
+  const baseHeaders: Record<string, string> = {
+    'Content-Type': contentType || 'application/octet-stream',
+    'Content-Disposition': `${wantsInline ? 'inline' : 'attachment'}; filename="${safeName}"`,
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'private, no-store',
+    'Accept-Ranges': 'bytes',
+  };
+  const rawRange = req?.headers?.range;
+  const rangeHeader = Array.isArray(rawRange) ? rawRange[0] : rawRange;
+  const parsedRange = parseByteRangeHeader(rangeHeader, totalBytes);
+  if (parsedRange.kind === 'unsatisfiable') {
+    return {
+      statusCode: 416,
+      headers: {
+        ...baseHeaders,
+        'Content-Range': `bytes */${totalBytes}`,
+      },
+      body: Buffer.alloc(0),
+    };
+  }
+  if (parsedRange.kind === 'partial') {
+    const chunk = buffer.subarray(parsedRange.start, parsedRange.end + 1);
+    return {
+      statusCode: 206,
+      headers: {
+        ...baseHeaders,
+        'Content-Range': `bytes ${parsedRange.start}-${parsedRange.end}/${totalBytes}`,
+        'Content-Length': String(chunk.byteLength),
+      },
+      body: chunk,
+    };
+  }
+  return {
+    statusCode: 200,
+    headers: {
+      ...baseHeaders,
+      'Content-Length': String(totalBytes),
+    },
+    body: buffer,
+  };
 }
 
 async function loadProductsMapForOrders(orders: OrderRecord[]): Promise<Map<string, Record<string, unknown>>> {
@@ -1120,7 +1360,7 @@ const publicProduct = async (
   p: Record<string, unknown>,
   stats?: ReviewStats,
   vendorBadge?: { isVerified: boolean; tier: string; badgeScope?: string },
-  options?: { includeDigitalAssets?: boolean }
+  options?: { includeDigitalAssets?: boolean; boostMeta?: ActiveProductBoostMeta }
 ) => {
   const { digitalAssets: rawDigitalAssets, socialMediaDetails: rawSocialDetails, categorySpecs: rawCategorySpecs, ...rest } = p;
   const rawSocial = String(p.category || '').trim().toLowerCase() === 'social media'
@@ -1167,6 +1407,12 @@ const publicProduct = async (
     vendorVerified: Boolean(vendorBadge?.isVerified),
     vendorVerificationTier: vendorBadge?.tier || '',
     vendorBadgeScope: vendorBadge?.badgeScope || 'none',
+    isBoosted: Boolean(options?.boostMeta),
+    boostId: options?.boostMeta?.boostId || '',
+    boostTier: options?.boostMeta?.tierId || '',
+    boostTierName: options?.boostMeta?.tierName || '',
+    boostPriorityRank: options?.boostMeta?.priorityRank || 0,
+    boostExpiresAt: options?.boostMeta?.expiresAt || '',
     imagePaths: (p.images as string[]) || [], videoPaths: (p.videos as string[]) || [],
     images: ((p.images as string[]) || []).map(x => byPath.get(x) || ''),
     videos: ((p.videos as string[]) || []).map(x => byPath.get(x) || '') };
@@ -1470,6 +1716,177 @@ async function profileResponse(profile: Record<string, unknown> | null, user: { 
   };
 }
 
+type AutoDigitalDeliveryOutcome = {
+  hasDigitalProducts: boolean;
+  sent: boolean;
+  alreadySent: boolean;
+  recipient: string;
+  attachedCount: number;
+  emailResult: EmailSendResult | null;
+};
+
+async function ensureAutomaticDigitalDeliveryEmail(
+  order: OrderRecord,
+  options?: {
+    originUrl?: string;
+    trigger?: string;
+    forceResend?: boolean;
+    existingProductsMap?: Map<string, Record<string, unknown>>;
+  }
+): Promise<AutoDigitalDeliveryOutcome> {
+  if (!isOrderEligibleForDigitalDelivery(order)) {
+    return {
+      hasDigitalProducts: false,
+      sent: false,
+      alreadySent: false,
+      recipient: '',
+      attachedCount: 0,
+      emailResult: null,
+    };
+  }
+
+  const orderNumber = String(order.orderNumber || '');
+  const customerEmail = await resolveOrderCustomerEmail(order);
+  const productsMap = options?.existingProductsMap || (await loadProductsMapForOrders([order]));
+  const effectiveOrigin = options?.originUrl || resolveCallbackOrigin();
+  const paidOrderSnapshot = { ...order, paymentStatus: 'completed' } as OrderRecord;
+  const digitalBundle = buildOrderDigitalDeliveryBundle(paidOrderSnapshot, productsMap, effectiveOrigin);
+  const noAssetDigitalProducts = findDigitalProductsWithoutAssets(paidOrderSnapshot, productsMap);
+  const hasDigitalProducts = digitalBundle.digitalDownloads.length > 0 || noAssetDigitalProducts.length > 0;
+
+  if (!hasDigitalProducts) {
+    return {
+      hasDigitalProducts: false,
+      sent: false,
+      alreadySent: false,
+      recipient: customerEmail || '',
+      attachedCount: 0,
+      emailResult: null,
+    };
+  }
+
+  const alreadySentAutoDigital = Boolean((order as Record<string, unknown>).digitalDeliveryEmailSentAt);
+  if (alreadySentAutoDigital && !options?.forceResend) {
+    return {
+      hasDigitalProducts: true,
+      sent: true,
+      alreadySent: true,
+      recipient: String((order as Record<string, unknown>).digitalDeliveryAutoRecipient || customerEmail || ''),
+      attachedCount: Number((order as Record<string, unknown>).digitalDeliveryAutoAttachedCount || 0),
+      emailResult: null,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const triggerName = options?.trigger || 'digital_delivery_auto';
+  if (!customerEmail || !isValidEmail(customerEmail)) {
+    const missingReason = 'Customer did not provide an email address on the order for automatic digital product delivery.';
+    await recordEmailLog({
+      role: 'customer',
+      recipient: '',
+      recipientName: String(order.customerName || ''),
+      subject: `Automatic Digital Product Delivery — Order ${orderNumber}`,
+      orderId: order.id,
+      orderNumber,
+      status: 'skipped',
+      reason: missingReason,
+      trigger: triggerName,
+    });
+    try {
+      await db.tx.update(
+        'orders',
+        [
+          {
+            id: order.id,
+            record: {
+              digitalDeliveryEmailLastAttemptAt: nowIso,
+              digitalDeliveryEmailLastError: missingReason,
+            },
+          },
+        ],
+        { patch: true }
+      );
+    } catch {
+      // ignore non-fatal stamp update failure
+    }
+    return {
+      hasDigitalProducts: true,
+      sent: false,
+      alreadySent: false,
+      recipient: '',
+      attachedCount: 0,
+      emailResult: { sent: false, status: 'skipped', role: 'customer', recipient: '', reason: missingReason },
+    };
+  }
+
+  const attachmentBundle = await prepareDigitalEmailAttachments(
+    paidOrderSnapshot,
+    productsMap,
+    getStoredMedia
+  );
+  const dedicatedEmail = buildDedicatedDigitalProductEmailContent({
+    order: paidOrderSnapshot,
+    recipientEmail: customerEmail,
+    bundles: digitalBundle.digitalDownloads,
+    productsWithoutFiles: noAssetDigitalProducts,
+    attachedFiles: attachmentBundle.attachedFiles,
+    unattachedFiles: attachmentBundle.unattachedFiles,
+    mode: 'auto',
+  });
+  const emailResult = await sendEmail(
+    customerEmail,
+    dedicatedEmail.subject,
+    emailShell(
+      dedicatedEmail.badge,
+      dedicatedEmail.title,
+      dedicatedEmail.subtitle,
+      dedicatedEmail.bodyHtml
+    ),
+    {
+      role: 'customer',
+      orderId: order.id,
+      orderNumber,
+      recipientName: String(order.customerName || ''),
+      trigger: triggerName,
+      attachments: attachmentBundle.attachments,
+    }
+  );
+  const attachedCount = Number(emailResult.attachedCount || 0);
+  try {
+    await db.tx.update(
+      'orders',
+      [
+        {
+          id: order.id,
+          record: emailResult.sent
+            ? {
+                digitalDeliveryEmailSentAt: nowIso,
+                digitalDeliveryAutoRecipient: customerEmail,
+                digitalDeliveryAutoAttachedCount: attachedCount,
+                digitalDeliveryEmailLastAttemptAt: nowIso,
+                digitalDeliveryEmailLastError: null,
+              }
+            : {
+                digitalDeliveryEmailLastAttemptAt: nowIso,
+                digitalDeliveryEmailLastError: emailResult.reason || 'Automatic email delivery did not complete.',
+              },
+        },
+      ],
+      { patch: true }
+    );
+  } catch {
+    // ignore non-fatal stamp update failure
+  }
+  return {
+    hasDigitalProducts: true,
+    sent: Boolean(emailResult.sent),
+    alreadySent: false,
+    recipient: customerEmail,
+    attachedCount,
+    emailResult,
+  };
+}
+
 async function notifyPaymentCompleted(order: OrderRecord, options?: { trigger?: string; originUrl?: string }) {
   const trigger = options?.trigger || 'payment_completed';
   const orderNumber = String(order.orderNumber || '');
@@ -1525,7 +1942,13 @@ async function notifyPaymentCompleted(order: OrderRecord, options?: { trigger?: 
   const totalAdminEarnings = totalMarketplaceProfit + transferFee;
   const paidDateText = new Date(String((order as Record<string, unknown>).paymentCompletedAt || order.createdAt || Date.now())).toLocaleString('en-NG');
   const paymentMethod = String((order as Record<string, unknown>).paymentMethod || 'Payment');
-  const paymentReference = String((order as Record<string, unknown>).paystackReference || orderNumber);
+  const paymentReference = resolveOrderPaymentReference(order as Record<string, unknown>);
+  const receiptRowsHtml = buildPaymentReceiptRows(order as Record<string, unknown>)
+    .map(
+      (row) =>
+        `<tr><td style="padding:4px 0;color:#64748b;vertical-align:top;">${htmlSafe(row.label)}</td><td align="right" style="padding:4px 0;vertical-align:top;${row.mono ? 'font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;word-break:break-all;' : ''}"><b${row.highlight ? ' style="color:#15803d;"' : ''}>${htmlSafe(row.value)}</b></td></tr>`
+    )
+    .join('');
 
   const tasks: Array<Promise<EmailSendResult>> = [];
 
@@ -1540,18 +1963,20 @@ async function notifyPaymentCompleted(order: OrderRecord, options?: { trigger?: 
     </tr>`;
   }).join('');
 
-    const productsMap = await loadProductsMapForOrders([order]);
-    const digitalBundle = buildOrderDigitalDeliveryBundle(
-      { ...order, paymentStatus: 'completed' },
-      productsMap,
-      options?.originUrl || resolveCallbackOrigin()
-    );
-    const digitalSectionHtml = buildDigitalEmailSectionHtml(
-      order,
-      digitalBundle.digitalDownloads
-    );
+  const productsMap = await loadProductsMapForOrders([order]);
+  const effectiveOrigin = options?.originUrl || resolveCallbackOrigin();
+  const paidOrderSnapshot = { ...order, paymentStatus: 'completed' } as OrderRecord;
+  const digitalBundle = buildOrderDigitalDeliveryBundle(
+    paidOrderSnapshot,
+    productsMap,
+    effectiveOrigin
+  );
+  const digitalSectionHtml = buildDigitalEmailSectionHtml(
+    order,
+    digitalBundle.digitalDownloads
+  );
 
-    const customerHtml = emailShell(
+  const customerHtml = emailShell(
     'YAKAJI DIGITAL HUB · PAYMENT RECEIPT',
     `Payment confirmed for order ${orderNumber}`,
     `${paidDateText} · ${paymentMethod}`,
@@ -1559,10 +1984,7 @@ async function notifyPaymentCompleted(order: OrderRecord, options?: { trigger?: 
     <p>Thank you for shopping with <b>Yakaji Digital Hub</b>. Your payment of <b>${money(totalPaid)}</b> has been confirmed and your order is now active.</p>
     <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:12px 16px;margin:16px 0;">
       <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="font-size:13px;">
-        <tr><td style="padding:3px 0;color:#64748b;">Order number</td><td align="right"><b>${htmlSafe(orderNumber)}</b></td></tr>
-        <tr><td style="padding:3px 0;color:#64748b;">Payment status</td><td align="right"><b style="color:#15803d;">Completed</b></td></tr>
-        <tr><td style="padding:3px 0;color:#64748b;">Payment method</td><td align="right">${htmlSafe(paymentMethod)}</td></tr>
-        <tr><td style="padding:3px 0;color:#64748b;">Reference</td><td align="right">${htmlSafe(paymentReference)}</td></tr>
+        ${receiptRowsHtml}
       </table>
     </div>
     ${digitalSectionHtml}
@@ -1592,6 +2014,13 @@ async function notifyPaymentCompleted(order: OrderRecord, options?: { trigger?: 
       Address / instructions: ${htmlSafe(order.address || 'Digital / standard delivery')}
     </div>`
   );
+
+  const autoDigitalPromise = ensureAutomaticDigitalDeliveryEmail(paidOrderSnapshot, {
+    originUrl: effectiveOrigin,
+    trigger: trigger === 'admin_manual_resend' ? 'admin_manual_resend' : 'digital_delivery_auto',
+    forceResend: trigger === 'admin_manual_resend',
+    existingProductsMap: productsMap,
+  });
 
   if (customerEmail) {
     tasks.push(sendEmail(
@@ -1751,15 +2180,24 @@ async function notifyPaymentCompleted(order: OrderRecord, options?: { trigger?: 
     { role: 'admin', orderId: order.id, orderNumber, recipientName: 'Marketplace Admin', trigger }
   ));
 
-  const results = await Promise.all(tasks);
-  const customerResult = results.find(r => r.role === 'customer');
+  const [taskResults, autoOutcome] = await Promise.all([Promise.all(tasks), autoDigitalPromise]);
+  const results = autoOutcome.emailResult ? [...taskResults, autoOutcome.emailResult] : taskResults;
+  const customerResults = results.filter(r => r.role === 'customer');
   const adminResult = results.find(r => r.role === 'admin');
   const vendorResults = results.filter(r => r.role === 'vendor');
   return {
     sent: results.length > 0 && results.every(result => result.sent),
     attempted: results.length,
-    customerSent: customerResult ? customerResult.sent : false,
+    customerSent: customerResults.some(r => r.sent),
     customerEmailProvided: Boolean(customerEmail),
+    digitalProductEmailSent: Boolean(autoOutcome.sent || autoOutcome.alreadySent),
+    digitalProductEmailRecipient: autoOutcome.recipient || customerEmail || '',
+    digitalProductAttachedCount: Number(autoOutcome.attachedCount || 0),
+    digitalProductEmailError:
+      autoOutcome.emailResult && !autoOutcome.sent ? String(autoOutcome.emailResult.reason || '') : '',
+    digitalProductEmailConfigured: autoOutcome.emailResult
+      ? !String(autoOutcome.emailResult.reason || '').toLowerCase().includes('not configured')
+      : true,
     adminSent: adminResult ? adminResult.sent : false,
     vendorsSentCount: vendorResults.filter(r => r.sent).length,
     vendorsAttemptedCount: vendorResults.length,
@@ -1979,8 +2417,9 @@ const ALLOWED_ORDER_STATUSES = [
 async function applyOrderStatusEffects(
   existing: OrderRecord,
   latestOrder: OrderRecord,
-  nextStatus: string
-) {
+  nextStatus: string,
+  originUrl?: string
+): Promise<AutoDigitalDeliveryOutcome | null> {
   if (nextStatus !== existing.status) {
     const orderMessage = 'Your order ' + String(existing.orderNumber) + ' is now ' + nextStatus + '.';
     if (existing.customerUserId) {
@@ -2055,7 +2494,7 @@ async function applyOrderStatusEffects(
     const statusHtml = emailShell(
       'YAKAJI DIGITAL HUB · ORDER STATUS UPDATE',
       `Order ${String(existing.orderNumber || '')} is now ${nextStatus}`,
-      `Payment status: ${existing.paymentStatus === 'completed' ? 'Successfully Paid' : 'Pending Payment'}`,
+      `Payment status: ${String(latestOrder.paymentStatus || '').toLowerCase() === 'completed' ? 'Successfully Paid' : 'Pending Payment'}`,
       `<p>Hello <b>${htmlSafe(existing.customerName || 'Customer')}</b>,</p>
        <p>Your order <b>${htmlSafe(existing.orderNumber)}</b> has moved to <b>${htmlSafe(nextStatus)}</b>.</p>
        ${trackingParts.length ? `<p><b>Tracking:</b> ${htmlSafe(trackingParts.join(' · '))}</p>` : ''}
@@ -2074,6 +2513,24 @@ async function applyOrderStatusEffects(
       }
     );
   }
+  let autoOutcome: AutoDigitalDeliveryOutcome | null = null;
+  if (
+    String(latestOrder.paymentStatus || '').toLowerCase() === 'completed' &&
+    nextStatus !== 'Cancelled' &&
+    nextStatus !== 'Refunded' &&
+    !(latestOrder as Record<string, unknown>).refundedAt &&
+    !(latestOrder as Record<string, unknown>).digitalDeliveryEmailSentAt
+  ) {
+    try {
+      autoOutcome = await ensureAutomaticDigitalDeliveryEmail(latestOrder, {
+        originUrl,
+        trigger: 'digital_delivery_auto',
+      });
+    } catch (autoErr) {
+      console.error('Automatic digital product delivery on status update warning:', latestOrder.id, autoErr);
+    }
+  }
+  return autoOutcome;
 }
 
 type SupabaseRequestState = {
@@ -4307,57 +4764,14 @@ export const handler = router({
     const { commissionPercent, ...publicSettings } = settings;
     return json({ settings: publicSettings, crypto: sanitizeCryptoSettingsForPublic(cryptoSettings) });
   }],
-  'GET /api/payments/status': [async ({ req }) => {
+  'GET /api/payments/status': [async ({ req, query }) => {
     const callbackOrigin = resolveCallbackOrigin(req);
-    const checkedAt = new Date().toISOString();
-    const webhookPath = '/api/payments/paystack/webhook';
-    const channels = ['Orders checkout', 'Wallet funding', 'Affiliate registration', 'Shop verification'];
-    const keyCheck = await readValidatedPaystackKey();
-    if (!keyCheck.ok) {
-      return json({
-        paystackConfigured: keyCheck.configured,
-        paystackValid: false,
-        mode: keyCheck.mode,
-        message: keyCheck.reason,
-        checkedAt,
-        callbackOrigin,
-        webhookPath,
-        channels,
-      });
-    }
-    try {
-      const response = await fetch('https://api.paystack.co/bank?country=nigeria', {
-        headers: { Authorization: 'Bearer ' + keyCheck.key },
-        signal: AbortSignal.timeout(8000),
-      });
-      const result = await response.json() as { status?: boolean; message?: string };
-      const valid = response.ok && result.status === true;
-      if (!valid) console.error('Paystack credential check failed:', response.status, result.message || 'Unknown Paystack response');
-      return json({
-        paystackConfigured: true,
-        paystackValid: valid,
-        mode: keyCheck.mode,
-        message: valid
-          ? `Paystack ${keyCheck.mode === 'test' ? 'Test' : 'Live'} connection verified.`
-          : (result.message || 'Paystack rejected the Secret Key. Check that it is correct and active.'),
-        checkedAt,
-        callbackOrigin,
-        webhookPath,
-        channels,
-      });
-    } catch (e) {
-      console.error('Paystack credential check failed:', e);
-      return json({
-        paystackConfigured: true,
-        paystackValid: false,
-        mode: keyCheck.mode,
-        message: 'Could not reach Paystack to verify the connection. Please try again.',
-        checkedAt,
-        callbackOrigin,
-        webhookPath,
-        channels,
-      });
-    }
+    const forceFresh = query.fresh === '1' || query.fresh === 'true';
+    const summary = await getPaystackStatusSummary(forceFresh);
+    return json({
+      ...summary,
+      callbackOrigin,
+    });
   }],
   'GET /api/wallet': [requireAuth(), async ({ user }) => {
     const account = await ensureWalletAccount(user!.userId);
@@ -4628,6 +5042,7 @@ export const handler = router({
     };
     const [ok] = await db.tx.update('settings', [{ id: 'marketplace', record: settings }], { patch: true });
     if (!ok) await db.tx.add('settings', [{ id: 'marketplace', ...settings }]);
+    invalidateCatalogBootstrapCache();
     if (adminContext) {
       await recordAdminActivity({
         actor: adminContext,
@@ -4774,9 +5189,44 @@ export const handler = router({
   'GET /api/products/:id': [async ({ params }) => {
     const [product] = await db.get<Record<string, unknown>>('products', [params.id]);
     if (!product || product.status !== 'approved') return fail('This product is no longer available.', 404);
-    const allReviews = (await listAll<Record<string, unknown>>('product_reviews')).filter(r => r.productId === params.id);
-    const stats = buildReviewStatsMap(allReviews).get(params.id);
-    return json({ product: await publicProduct(product, stats) });
+    const [allReviews, boosts] = await Promise.all([
+      listAll<Record<string, unknown>>('product_reviews'),
+      listAll<ProductBoostRecord>('product_boosts'),
+    ]);
+    const stats = buildReviewStatsMap(allReviews.filter(r => r.productId === params.id)).get(params.id);
+    const boostMeta = buildActiveBoostSummaryMap(boosts).get(params.id);
+    return json({ product: await publicProduct(product, stats, undefined, { boostMeta }) });
+  }],
+  'POST /api/products/:id/boost-click': [async ({ params }) => {
+    const productId = String(params.id || '').trim();
+    if (!productId) return json({ recorded: false });
+    const boosts = await listAll<ProductBoostRecord>('product_boosts');
+    const active = buildActiveBoostSummaryMap(boosts).get(productId);
+    if (!active?.boostId) return json({ recorded: false });
+    await db.tx.update('product_boosts', [{
+      id: active.boostId,
+      record: { clicks: increment(1) },
+    }], { patch: true }).catch(() => null);
+    return json({ recorded: true, boostId: active.boostId });
+  }],
+  'POST /api/boosts/impressions': [async ({ body }) => {
+    const rawIds = Array.isArray((body as { productIds?: unknown })?.productIds)
+      ? (body as { productIds: unknown[] }).productIds.map((id) => String(id || '').trim()).filter(Boolean).slice(0, 12)
+      : [];
+    if (!rawIds.length) return json({ recorded: 0 });
+    const boosts = await listAll<ProductBoostRecord>('product_boosts');
+    const activeMap = buildActiveBoostSummaryMap(boosts);
+    const boostIds = [...new Set(rawIds.map((pid) => activeMap.get(pid)?.boostId).filter((id): id is string => Boolean(id)))];
+    if (!boostIds.length) return json({ recorded: 0 });
+    await Promise.all(
+      boostIds.map((boostId) =>
+        db.tx.update('product_boosts', [{
+          id: boostId,
+          record: { impressions: increment(1) },
+        }], { patch: true }).catch(() => null)
+      )
+    );
+    return json({ recorded: boostIds.length });
   }],
   'GET /share/product/:id': [async ({ params, query }) => {
     const [product] = await db.get<Record<string, unknown>>('products', [params.id]);
@@ -4852,7 +5302,10 @@ export const handler = router({
         } : {}),
       };
     });
-    return json({ orders, count: orders.length });
+    const secretNames = await secrets.listSecretNames().catch(() => [] as string[]);
+    const emailDeliveryConfigured =
+      secretNames.includes('SENDGRID_API_KEY') && secretNames.includes('EMAIL_FROM');
+    return json({ orders, count: orders.length, emailDeliveryConfigured });
   }],
   'POST /api/digital-assets/upload': [requireAuth(), async ({ user, body }) => {
     const vendor = await requireApprovedVendor({ user });
@@ -4908,7 +5361,7 @@ export const handler = router({
       },
     }, 201);
   }],
-  'GET /api/vendor/digital-assets/:productId/:assetId': [requireAuth(), async ({ user, params, query }) => {
+  'GET /api/vendor/digital-assets/:productId/:assetId': [requireAuth(), async ({ user, params, query, req }) => {
     const [product] = await db.get<Record<string, unknown>>('products', [params.productId]);
     if (!product) return fail('Product not found.', 404);
     const adminCtx = await resolveAdminContext(user);
@@ -4929,22 +5382,13 @@ export const handler = router({
     if (!media) return fail('Digital file data could not be found in storage.', 404);
     const wantsInline = query.preview === '1' && canPreviewDigitalAssetInline(asset.kind, asset.fileName, asset.contentType);
     const safeName = sanitizeDownloadFilename(asset.fileName);
-    return {
-      statusCode: 200,
-      headers: {
-        'Content-Type': asset.contentType || media.contentType || 'application/octet-stream',
-        'Content-Disposition': `${wantsInline ? 'inline' : 'attachment'}; filename="${safeName}"`,
-        'X-Content-Type-Options': 'nosniff',
-        'Cache-Control': 'private, no-store',
-      },
-      body: media.buffer,
-    };
+    return buildDigitalAssetStreamResponse(req, media.buffer, asset.contentType || media.contentType || 'application/octet-stream', safeName, wantsInline);
   }],
-  'GET /api/digital-downloads/:orderId/:productId/:assetId': [async ({ user, params, query }) => {
+  'GET /api/digital-downloads/:orderId/:productId/:assetId': [async ({ user, params, query, req }) => {
     const [order] = await db.get<OrderRecord>('orders', [params.orderId]);
     if (!order) return fail('Order not found.', 404);
-    if (String(order.paymentStatus || '').toLowerCase() !== 'completed' || order.status === 'Refunded' || (order as Record<string, unknown>).refundedAt) {
-      return fail('Digital downloads unlock only after payment is confirmed.', 403);
+    if (!isOrderEligibleForDigitalDelivery(order)) {
+      return fail('Digital downloads unlock only for confirmed, active paid orders.', 403);
     }
     const tokenPayload = query.token ? verifyDigitalDownloadToken(String(query.token)) : null;
     const tokenValid = Boolean(
@@ -4982,70 +5426,77 @@ export const handler = router({
     if (!media) return fail('Digital file storage object is unavailable.', 404);
     const wantsInline = query.preview === '1' && canPreviewDigitalAssetInline(asset.kind, asset.fileName, asset.contentType);
     const safeName = sanitizeDownloadFilename(asset.fileName);
-    return {
-      statusCode: 200,
-      headers: {
-        'Content-Type': asset.contentType || media.contentType || 'application/octet-stream',
-        'Content-Disposition': `${wantsInline ? 'inline' : 'attachment'}; filename="${safeName}"`,
-        'X-Content-Type-Options': 'nosniff',
-        'Cache-Control': 'private, no-store',
-      },
-      body: media.buffer,
-    };
+    return buildDigitalAssetStreamResponse(req, media.buffer, asset.contentType || media.contentType || 'application/octet-stream', safeName, wantsInline);
   }],
   'POST /api/customer/orders/:id/send-digital-copy': [async ({ user, params, body, req }) => {
     const [order] = await db.get<OrderRecord>('orders', [params.id]);
     if (!order) return fail('Order not found.', 404);
-    if (String(order.paymentStatus || '').toLowerCase() !== 'completed' || order.status === 'Refunded' || (order as Record<string, unknown>).refundedAt) {
-      return fail('Digital delivery copies can only be emailed after payment is confirmed.', 403);
-    }
-    const b = (body && typeof body === 'object' ? body : {}) as {
-      recipientEmail?: string;
-      token?: string;
-    };
-    const tokenPayload = b.token ? verifyDigitalDownloadToken(String(b.token)) : null;
-    const tokenValid = Boolean(tokenPayload && tokenPayload.scope === 'order' && tokenPayload.orderId === order.id);
-    const userEmail = String(user?.email || '').trim().toLowerCase();
-    const ownsOrder = Boolean(
-      user?.userId && (
-        String((order as Record<string, unknown>).customerUserId || '') === user.userId ||
-        (userEmail && String(order.email || '').trim().toLowerCase() === userEmail)
-      )
-    );
     const adminCtx = user ? await resolveAdminContext(user) : null;
     const isOrderAdmin = Boolean(
       adminCtx?.isAdmin &&
       (adminCtx.isPrimaryOwner || hasPermission(adminCtx, 'orders', 'manage') || hasPermission(adminCtx, 'orders', 'edit'))
     );
-    if (!ownsOrder && !tokenValid && !isOrderAdmin) {
-      return fail('Sign in with the customer account or complete checkout in this session before sending an email copy.', 403);
+    const userEmail = String(user?.email || '').trim().toLowerCase();
+    const orderEmail = String(order.email || '').trim().toLowerCase();
+    const ownsOrder = Boolean(
+      user && (
+        String((order as Record<string, unknown>).customerUserId || '') === user.userId ||
+        (userEmail && orderEmail && userEmail === orderEmail)
+      )
+    );
+    const b = (body && typeof body === 'object' ? body : {}) as { token?: string };
+    const providedToken = String(b.token || '').trim();
+    const tokenPayload = providedToken ? verifyDigitalDownloadToken(providedToken) : null;
+    const hasValidGuestToken = Boolean(
+      tokenPayload && tokenPayload.scope === 'order' && tokenPayload.orderId === order.id
+    );
+    if (!isOrderAdmin && !ownsOrder && !hasValidGuestToken) {
+      return fail('Sign in with the order account to send your digital copy.', 403);
     }
-    const recipientEmail = String(b.recipientEmail || order.email || user?.email || '').trim().toLowerCase();
+    const eligibility = canCustomerManuallySendDigitalCopy({
+      order,
+      isAdmin: isOrderAdmin,
+    });
+    if (!eligibility.allowed) {
+      return fail(
+        eligibility.reason || 'Digital delivery copies cannot be sent for this order right now.',
+        eligibility.retryAfterSeconds ? 429 : 403
+      );
+    }
+    const recipientEmail = await resolveOrderCustomerEmail(order);
     if (!isValidRecipientEmail(recipientEmail)) {
-      return fail('Enter a valid destination email address.');
+      return fail('This order does not have a valid customer email address on file.');
     }
     const productsMap = await loadProductsMapForOrders([order]);
     const originUrl = resolveCallbackOrigin(req);
     const digitalBundle = buildOrderDigitalDeliveryBundle(order, productsMap, originUrl);
-    if (!digitalBundle.digitalDownloads.length) {
-      return fail('This order does not contain any attached digital files.', 400);
+    const noAssetDigitalProducts = findDigitalProductsWithoutAssets(order, productsMap);
+    if (!digitalBundle.digitalDownloads.length && !noAssetDigitalProducts.length) {
+      return fail('This order does not contain any digital products.', 400);
     }
-    const digitalSectionHtml = buildDigitalEmailSectionHtml(order, digitalBundle.digitalDownloads, {
-      heading: 'Your Requested Digital Files Copy',
-      intro: `Here is your requested download copy for order ${String(order.orderNumber || '')}. Save or stream your files anytime using the buttons below.`,
+    const attachmentBundle = await prepareDigitalEmailAttachments(
+      order,
+      productsMap,
+      getStoredMedia
+    );
+    const dedicated = buildDedicatedDigitalProductEmailContent({
+      order,
+      recipientEmail,
+      bundles: digitalBundle.digitalDownloads,
+      productsWithoutFiles: noAssetDigitalProducts,
+      attachedFiles: attachmentBundle.attachedFiles,
+      unattachedFiles: attachmentBundle.unattachedFiles,
+      mode: 'extra_copy',
     });
     const copyHtml = emailShell(
-      'YAKAJI DIGITAL HUB · DIGITAL FILES COPY',
-      `Your digital downloads for order ${String(order.orderNumber || '')}`,
-      `Customer: ${String(order.customerName || 'Customer')}`,
-      `<p style="margin-top:0;">Hello <b>${htmlSafe(order.customerName || 'Customer')}</b>,</p>
-      <p>As requested, we have sent an extra copy of the digital deliverables for order <b>${htmlSafe(order.orderNumber || '')}</b> to <b>${htmlSafe(recipientEmail)}</b>.</p>
-      ${digitalSectionHtml}
-      <p style="font-size:12px;color:#64748b;">Need help? Visit your Orders &amp; Digital Library on Yakaji Digital Hub anytime.</p>`
+      dedicated.badge,
+      dedicated.title,
+      dedicated.subtitle,
+      dedicated.bodyHtml
     );
     const result = await sendEmail(
       recipientEmail,
-      `Your digital downloads — Order ${String(order.orderNumber || '')} (Yakaji Digital Hub)`,
+      dedicated.subject,
       copyHtml,
       {
         role: 'customer',
@@ -5053,15 +5504,57 @@ export const handler = router({
         orderNumber: String(order.orderNumber || ''),
         recipientName: String(order.customerName || ''),
         trigger: 'digital_delivery_copy',
+        attachments: attachmentBundle.attachments,
       }
     );
+    const nowIso = new Date().toISOString();
+    const attachedCount = Number(result.attachedCount || 0);
+    const reasonText = String(result.reason || '');
+    const configured = !reasonText.toLowerCase().includes('not configured');
+    try {
+      await db.tx.update(
+        'orders',
+        [
+          {
+            id: order.id,
+            record: result.sent
+              ? {
+                  digitalDeliveryEmailSentAt: (order as Record<string, unknown>).digitalDeliveryEmailSentAt || nowIso,
+                  digitalDeliveryAutoRecipient: recipientEmail,
+                  digitalDeliveryAutoAttachedCount: attachedCount,
+                  digitalDeliveryEmailLastAttemptAt: nowIso,
+                  digitalDeliveryManualLastAttemptAt: nowIso,
+                  digitalDeliveryEmailLastError: null,
+                }
+              : {
+                  digitalDeliveryEmailLastAttemptAt: nowIso,
+                  digitalDeliveryManualLastAttemptAt: nowIso,
+                  digitalDeliveryEmailLastError: reasonText || 'Email delivery failed.',
+                },
+          },
+        ],
+        { patch: true }
+      );
+    } catch {
+      // ignore non-fatal stamp update failure
+    }
     return json({
       sent: result.sent,
       status: result.status,
       recipient: recipientEmail,
+      attachedCount,
+      configured,
+      reason: reasonText,
+      sentAt: result.sent ? nowIso : undefined,
       message: result.sent
-        ? `Digital download links sent to ${recipientEmail}.`
-        : 'Email delivery is temporarily unavailable right now — your direct downloads above stay active.',
+        ? attachedCount > 0
+          ? `Exact digital product (${attachedCount} file${attachedCount === 1 ? '' : 's'} attached + download links) sent to ${recipientEmail}.`
+          : `Digital download links sent to ${recipientEmail}.`
+        : !configured
+          ? 'Email delivery is not configured on the server yet (SENDGRID_API_KEY or EMAIL_FROM missing). Your direct downloads above stay active.'
+          : reasonText
+            ? `Could not send email right now: ${reasonText} Your direct downloads above stay active.`
+            : 'Email delivery is temporarily unavailable right now — your direct downloads above stay active.',
     });
   }],
   'PUT /api/customer/orders/:id/cancel': [requireAuth(), async ({ user, params }) => {
@@ -5507,6 +6000,7 @@ export const handler = router({
     const lineItems: OrderItem[] = [];
     const stockUpdates = [];
     let subtotal = 0;
+    let orderHasDigital = false;
     for (const item of b.items) {
       const p = byId.get(item.productId);
       const quantity = Math.floor(Number(item.quantity));
@@ -5514,10 +6008,14 @@ export const handler = router({
       if (!Number.isFinite(quantity) || quantity < 1 || quantity > 50) return fail('Please check the quantity for ' + String(p.name) + '.');
       const stock = Number(p.stock ?? 0);
       if (stock < quantity) return fail('Not enough stock for ' + String(p.name) + '.');
+      if (isProductDigitalRecord(p)) orderHasDigital = true;
       const price = currentProductPrice(p);
       subtotal += price * quantity;
       lineItems.push({ productId: item.productId, name: String(p.name), quantity, price, vendorId: String(p.vendorId || ''), option: String(item.option || ''), ...(p.marketplaceCommissionPercent !== undefined ? { marketplaceCommissionPercent: Number(p.marketplaceCommissionPercent) } : {}), affiliateCommissionPercent: Number(p.affiliateCommissionPercent ?? 0) });
       stockUpdates.push(db.tx.update('products', [{ id: item.productId, record: { stock: stock - quantity } }], { patch: true }));
+    }
+    if (orderHasDigital && !isValidEmail(customerEmail)) {
+      return fail('Enter a valid email address so we can automatically send your digital product when payment is confirmed.');
     }
     let couponResult: { coupon: Record<string, unknown> | null; discount: number; eligibleSubtotal: number };
     try { couponResult = await evaluateCoupon(String(b.couponCode || ''), lineItems); }
@@ -5601,8 +6099,9 @@ export const handler = router({
     let paymentEmailResult: Awaited<ReturnType<typeof notifyPaymentCompleted>> | null = null;
     let digitalDelivery = { digitalDownloads: [] as ReturnType<typeof buildOrderDigitalDeliveryBundle>['digitalDownloads'], digitalAccessToken: '' };
     if (paymentMethod === 'Wallet') {
-      digitalDelivery = buildOrderDigitalDeliveryBundle(order, byId as Map<string, Record<string, unknown>>);
-      paymentEmailResult = await notifyPaymentCompleted(order, { trigger: 'wallet_checkout', originUrl: resolveCallbackOrigin(req) });
+      const originUrl = resolveCallbackOrigin(req);
+      digitalDelivery = buildOrderDigitalDeliveryBundle(order, byId as Map<string, Record<string, unknown>>, originUrl);
+      paymentEmailResult = await notifyPaymentCompleted(order, { trigger: 'wallet_checkout', originUrl });
       if (paymentEmailResult.sent) await db.tx.update('orders', [{ id: orderId, record: { paymentNotificationSentAt: new Date().toISOString() } }], { patch: true });
     } else {
       await notifyNewOrder(order);
@@ -5610,6 +6109,7 @@ export const handler = router({
     return json({
       orderId,
       orderNumber,
+      email: customerEmail,
       total,
       transferFee,
       couponDiscount,
@@ -5659,6 +6159,7 @@ export const handler = router({
     const lineItems: OrderItem[] = [];
     const stockUpdates: any[] = [];
     let subtotal = 0;
+    let orderHasDigital = false;
     for (const item of b.items) {
       const product = byId.get(item.productId);
       const quantity = Math.floor(Number(item.quantity));
@@ -5666,10 +6167,14 @@ export const handler = router({
       if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > 50) return fail('Please check the quantity for ' + String(product.name) + '.');
       const stock = Number(product.stock ?? 0);
       if (stock < quantity) return fail('Not enough stock for ' + String(product.name) + '.');
+      if (isProductDigitalRecord(product)) orderHasDigital = true;
       const price = currentProductPrice(product);
       subtotal += price * quantity;
       lineItems.push({ productId: item.productId, name: String(product.name), quantity, price, vendorId: String(product.vendorId || ''), option: String(item.option || ''), ...(product.marketplaceCommissionPercent !== undefined ? { marketplaceCommissionPercent: Number(product.marketplaceCommissionPercent) } : {}), affiliateCommissionPercent: Number(product.affiliateCommissionPercent ?? 0) });
       stockUpdates.push(db.tx.update('products', [{ id: item.productId, record: { stock: stock - quantity } }], { patch: true }));
+    }
+    if (orderHasDigital && !isValidEmail(customerEmail)) {
+      return fail('Enter a valid email address so we can automatically send your digital product upon payment.');
     }
     let couponResult: { coupon: Record<string, unknown> | null; discount: number; eligibleSubtotal: number };
     try { couponResult = await evaluateCoupon(String(b.couponCode || ''), lineItems); }
@@ -5706,8 +6211,9 @@ export const handler = router({
     await notifyUser(user!.userId, 'Payment confirmed', `Your wallet payment for order ${orderNumber} (${money(total)}) has been confirmed.`, 'order', '/?view=orders&orderId=' + encodeURIComponent(orderId), { orderId });
     await notifyAdmin('New paid wallet order ' + orderNumber, `${b.customerName.trim()} paid ${money(total)} via Wallet for order ${orderNumber}.`, 'order', '/?view=admin&section=admin-orders&orderId=' + encodeURIComponent(orderId), { orderId, section: 'admin-orders' });
     for (const vendorId of [...new Set(lineItems.map(item => item.vendorId).filter(Boolean))]) await notifyUser(vendorId, 'New paid order', 'A customer paid for items from your shop in order ' + orderNumber + '.', 'vendor', '/?view=vendor&tab=orders', { orderId, tab: 'orders' });
-    const digitalDelivery = buildOrderDigitalDeliveryBundle(order, byId as Map<string, Record<string, unknown>>);
-    const notification = await notifyPaymentCompleted(order, { trigger: 'wallet_checkout', originUrl: resolveCallbackOrigin(req) });
+    const originUrl = resolveCallbackOrigin(req);
+    const digitalDelivery = buildOrderDigitalDeliveryBundle(order, byId as Map<string, Record<string, unknown>>, originUrl);
+    const notification = await notifyPaymentCompleted(order, { trigger: 'wallet_checkout', originUrl });
     if (notification.sent) await db.tx.update('orders', [{ id: orderId, record: { paymentNotificationSentAt: new Date().toISOString() } }], { patch: true });
     return json({
       orderId,
@@ -5730,16 +6236,38 @@ export const handler = router({
     const reference = String(b.reference || '').trim();
     if (!reference) return fail('Missing Paystack transaction reference.');
     const orders = await listAll<OrderRecord>('orders');
-    const order = orders.find(item => String((item as Record<string, unknown>).paystackReference || item.orderNumber) === reference);
+    const order = orders.find(item => String((item as Record<string, unknown>).paystackReference || item.orderNumber || '').trim() === reference);
     if (!order) return fail('We could not find the order for this Paystack reference.', 404);
+    const originUrl = resolveCallbackOrigin(req);
     if (order.paymentStatus === 'completed') {
       const productsMap = await loadProductsMapForOrders([order]);
-      const digitalDelivery = buildOrderDigitalDeliveryBundle(order, productsMap);
+      const digitalDelivery = buildOrderDigitalDeliveryBundle(order, productsMap, originUrl);
+      const hasDigitalItems =
+        digitalDelivery.digitalDownloads.length > 0 ||
+        findDigitalProductsWithoutAssets(order, productsMap).length > 0;
+      let alreadyDigitalSent = Boolean((order as Record<string, unknown>).digitalDeliveryEmailSentAt);
+      let emailDeliverySummary: Record<string, unknown> | undefined;
+      if (hasDigitalItems && !alreadyDigitalSent) {
+        const res = await notifyPaymentCompleted(order, { trigger: 'paystack_verify', originUrl });
+        alreadyDigitalSent = Boolean(res.digitalProductEmailSent);
+        emailDeliverySummary = res;
+      }
       return json({
         verified: true,
         orderId: order.id,
         orderNumber: order.orderNumber,
         email: order.email,
+        ...(emailDeliverySummary
+          ? { emailDelivery: emailDeliverySummary }
+          : {
+              emailDelivery: {
+                digitalProductEmailSent: alreadyDigitalSent,
+                digitalProductEmailRecipient: String((order as Record<string, unknown>).digitalDeliveryAutoRecipient || order.email || ''),
+                digitalProductAttachedCount: Number((order as Record<string, unknown>).digitalDeliveryAutoAttachedCount || 0),
+                digitalProductEmailError: String((order as Record<string, unknown>).digitalDeliveryEmailLastError || ''),
+                digitalProductEmailConfigured: !String((order as Record<string, unknown>).digitalDeliveryEmailLastError || '').toLowerCase().includes('not configured'),
+              },
+            }),
         ...(digitalDelivery.digitalDownloads.length ? {
           digitalDownloads: digitalDelivery.digitalDownloads,
           digitalAccessToken: digitalDelivery.digitalAccessToken,
@@ -5760,12 +6288,23 @@ export const handler = router({
       return fail('Paystack has not confirmed this payment. If money was deducted, please contact support with your order number.');
     }
     const paymentGatewayFee = verified.gatewayFeeNgn;
-    const paymentCompletedAt = new Date().toISOString();
-    await db.tx.update('orders', [{ id: order.id, record: { paymentStatus: 'completed', paymentGatewayFee, paymentGatewayFeeSource: 'Paystack verified transaction', paymentCompletedAt } }], { patch: true });
-    const paidOrder = { ...order, paymentStatus: 'completed', paymentGatewayFee, paymentCompletedAt } as OrderRecord;
+    const paidAtIso = verified.paidAt && Number.isFinite(Date.parse(verified.paidAt)) ? new Date(verified.paidAt).toISOString() : new Date().toISOString();
+    const paystackPatch = {
+      paymentStatus: 'completed',
+      paymentReference: verified.reference,
+      paystackReference: verified.reference,
+      paystackChannel: verified.channel || '',
+      paymentConfirmationMethod: 'Paystack server verification',
+      paymentGatewayFee,
+      paymentGatewayFeeSource: 'Paystack verified transaction',
+      paymentCompletedAt: paidAtIso,
+      updatedAt: new Date().toISOString(),
+    };
+    await db.tx.update('orders', [{ id: order.id, record: paystackPatch }], { patch: true });
+    const paidOrder = { ...order, ...paystackPatch } as OrderRecord;
     const productsMap = await loadProductsMapForOrders([paidOrder]);
-    const digitalDelivery = buildOrderDigitalDeliveryBundle(paidOrder, productsMap);
-    const notification = await notifyPaymentCompleted(paidOrder, { trigger: 'paystack_verify', originUrl: resolveCallbackOrigin(req) });
+    const digitalDelivery = buildOrderDigitalDeliveryBundle(paidOrder, productsMap, originUrl);
+    const notification = await notifyPaymentCompleted(paidOrder, { trigger: 'paystack_verify', originUrl });
     if (order.status === 'Completed') await recordAffiliateCommissions(paidOrder);
     if (notification.sent) await db.tx.update('orders', [{ id: order.id, record: { paymentNotificationSentAt: new Date().toISOString() } }], { patch: true });
     if (order.customerUserId && !(order as Record<string, unknown>).paymentInAppNotificationSentAt) {
@@ -5803,7 +6342,7 @@ export const handler = router({
     }
     const eventPayload = (body && typeof body === 'object' ? body : {}) as {
       event?: string;
-      data?: { status?: string; amount?: number; fees?: number; currency?: string; reference?: string };
+      data?: { status?: string; amount?: number; fees?: number; currency?: string; reference?: string; channel?: string; paid_at?: string };
     };
     if (eventPayload.event !== 'charge.success' || eventPayload.data?.status !== 'success') {
       return json({ received: true, ignored: true });
@@ -5819,20 +6358,37 @@ export const handler = router({
 
     // 1. Order checkout
     const orders = await listAll<OrderRecord>('orders');
-    const matchedOrder = orders.find(item => String((item as Record<string, unknown>).paystackReference || item.orderNumber) === reference);
+    const matchedOrder = orders.find(item => String((item as Record<string, unknown>).paystackReference || item.orderNumber || '').trim() === reference);
     if (matchedOrder) {
-      if (matchedOrder.paymentStatus !== 'completed' && Math.round(Number(matchedOrder.total || 0) * 100) === amountKobo) {
+      const matchedStatus = String(matchedOrder.status || '').trim().toLowerCase();
+      if (
+        matchedOrder.paymentStatus !== 'completed' &&
+        matchedStatus !== 'cancelled' &&
+        matchedStatus !== 'refunded' &&
+        !(matchedOrder as Record<string, unknown>).refundedAt &&
+        Math.round(Number(matchedOrder.total || 0) * 100) === amountKobo
+      ) {
         const paymentGatewayFee = Math.max(0, Number(eventPayload.data.fees || 0) / 100);
+        const webhookPaidAt =
+          eventPayload.data.paid_at && Number.isFinite(Date.parse(eventPayload.data.paid_at))
+            ? new Date(eventPayload.data.paid_at).toISOString()
+            : now;
+        const webhookPatch = {
+          paymentStatus: 'completed',
+          paymentReference: reference,
+          paystackReference: reference,
+          paystackChannel: String(eventPayload.data.channel || ''),
+          paymentConfirmationMethod: 'Paystack webhook verification',
+          paymentGatewayFee,
+          paymentGatewayFeeSource: 'Paystack webhook verification',
+          paymentCompletedAt: webhookPaidAt,
+          updatedAt: now,
+        };
         await db.tx.update('orders', [{
           id: matchedOrder.id,
-          record: {
-            paymentStatus: 'completed',
-            paymentGatewayFee,
-            paymentGatewayFeeSource: 'Paystack webhook verification',
-            paymentCompletedAt: now,
-          },
+          record: webhookPatch,
         }], { patch: true });
-        const paidOrder = { ...matchedOrder, paymentStatus: 'completed', paymentGatewayFee, paymentCompletedAt: now } as OrderRecord;
+        const paidOrder = { ...matchedOrder, ...webhookPatch } as OrderRecord;
         const notification = await notifyPaymentCompleted(paidOrder, { trigger: 'paystack_webhook', originUrl });
         if (matchedOrder.status === 'Completed') await recordAffiliateCommissions(paidOrder);
         if (notification.sent) await db.tx.update('orders', [{ id: matchedOrder.id, record: { paymentNotificationSentAt: now } }], { patch: true });
@@ -5844,6 +6400,11 @@ export const handler = router({
         for (const vendorId of vendorIds) {
           await notifyUser(vendorId, 'Order payment confirmed', `Customer payment for order ${String(matchedOrder.orderNumber)} was confirmed via Paystack.`, 'vendor', '/?view=vendor&tab=orders', { orderId: matchedOrder.id, tab: 'orders' });
         }
+      } else if (
+        matchedOrder.paymentStatus === 'completed' &&
+        !(matchedOrder as Record<string, unknown>).digitalDeliveryEmailSentAt
+      ) {
+        await ensureAutomaticDigitalDeliveryEmail(matchedOrder, { originUrl, trigger: 'paystack_webhook' });
       }
       return json({ received: true, matched: 'order' });
     }
@@ -5882,6 +6443,37 @@ export const handler = router({
         await notifyUser(String(matchedVerification.vendorId), 'Verification payment confirmed', `Your ${String(matchedVerification.tierName || 'Starter')} verification payment is confirmed. Attach your CAC certificate & National ID to complete verification.`, 'vendor_verification', '/?view=vendor&tab=verification', { tab: 'verification' });
       }
       return json({ received: true, matched: 'vendor_verification' });
+    }
+
+    // 5. Vendor product boost campaigns
+    const boosts = await listAll<ProductBoostRecord>('product_boosts');
+    const matchedBoost = boosts.find(item => item.paymentMethod === 'Paystack' && String(item.paymentReference || '') === reference);
+    if (matchedBoost) {
+      if (matchedBoost.paymentStatus !== 'paid' && Math.round(Number(matchedBoost.feeAmount || 0) * 100) === amountKobo) {
+        const expiresAt = computeBoostExpiry(now, Number(matchedBoost.durationDays || 7));
+        await db.tx.update('product_boosts', [{
+          id: String(matchedBoost.id),
+          record: {
+            paymentStatus: 'paid',
+            paidAt: now,
+            paystackVerifiedAt: now,
+            status: 'active',
+            startsAt: now,
+            expiresAt,
+            updatedAt: now,
+          },
+        }], { patch: true });
+        invalidateCatalogBootstrapCache();
+        await notifyUser(
+          String(matchedBoost.vendorId),
+          'Product boost is now live',
+          `Your ${String(matchedBoost.tierName || 'Product Boost')} campaign for "${String(matchedBoost.productName || 'your product')}" is active across Yakaji Digital Hub until ${new Date(expiresAt).toLocaleDateString()}.`,
+          'vendor',
+          '/?view=vendor&tab=boosts',
+          { tab: 'boosts', boostId: matchedBoost.id }
+        );
+      }
+      return json({ received: true, matched: 'product_boost' });
     }
 
     return json({ received: true, ignored: true });
@@ -6179,12 +6771,14 @@ export const handler = router({
   'GET /api/shops/:id': [async ({ params, user }) => {
     const vendor = await getVendor(params.id);
     if (!vendor || vendor.status !== 'approved') return fail('Vendor shop not found.', 404);
-    const [follows, allProducts, allReviews] = await Promise.all([
+    const [follows, allProducts, allReviews, boosts] = await Promise.all([
       listAll<Record<string, unknown>>('shop_follows'),
       listAll<Record<string, unknown>>('products'),
       listAll<Record<string, unknown>>('product_reviews'),
+      listAll<ProductBoostRecord>('product_boosts'),
     ]);
     const reviewStats = buildReviewStatsMap(allReviews);
+    const boostMap = buildActiveBoostSummaryMap(boosts);
     const [shop] = await hydrateVendorShops([vendor], {
       viewerUserId: user?.userId,
       follows,
@@ -6192,7 +6786,10 @@ export const handler = router({
       reviewStats,
     });
     const shopProductRows = allProducts.filter(p => String(p.vendorId || '') === params.id && p.status === 'approved');
-    const products = await Promise.all(shopProductRows.map(p => publicProduct(p, reviewStats.get(String(p.id || '')))));
+    const products = await Promise.all(shopProductRows.map(p => {
+      const pid = String(p.id || '');
+      return publicProduct(p, reviewStats.get(pid), undefined, { boostMeta: boostMap.get(pid) });
+    }));
     return json({ shop, products });
   }],
   'GET /api/customer/followed-shops': [requireAuth(), async ({ user }) => {
@@ -6763,6 +7360,377 @@ export const handler = router({
       },
       body: asset.buffer,
     };
+  }],
+  'GET /api/vendor/boosts': [requireAuth(), async ({ user }) => {
+    const vendor = await requireApprovedVendor({ user });
+    if (!vendor) return fail('Your vendor shop must be approved before promoting products.', 403);
+    const [allBoosts, account, keyCheck, cryptoSettings] = await Promise.all([
+      listAll<ProductBoostRecord>('product_boosts'),
+      ensureWalletAccount(user!.userId),
+      readValidatedPaystackKey(),
+      getCryptoSettings({ skipAutoRefresh: true }),
+    ]);
+    const nowMs = Date.now();
+    const boosts = allBoosts
+      .filter((b) => String(b.vendorId || '') === user!.userId)
+      .map((b) => ({
+        ...b,
+        status: resolveEffectiveBoostStatus(b, nowMs),
+      }))
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    return json({
+      boosts,
+      packages: BOOST_PACKAGES,
+      spendableWalletBalance: Number(account.balance || 0),
+      paystackConfigured: keyCheck.ok,
+      paystackMode: keyCheck.mode,
+      publicCrypto: sanitizeCryptoSettingsForPublic(cryptoSettings),
+    });
+  }],
+  'POST /api/vendor/boosts': [requireAuth(), async ({ user, body, req }) => {
+    const vendor = await requireApprovedVendor({ user });
+    if (!vendor) return fail('Your vendor shop must be approved before boosting products.', 403);
+    const b = (body && typeof body === 'object' ? body : {}) as {
+      productId?: string;
+      tierId?: string;
+      cycles?: number | string;
+      paymentMethod?: string;
+      cryptoWalletId?: string;
+      cryptoTxHash?: string;
+    };
+    const productId = String(b.productId || '').trim();
+    if (!productId) return fail('Select an approved product to boost.');
+    const [product] = await db.get<Record<string, unknown>>('products', [productId], { consistent: true });
+    if (!product || String(product.vendorId || '') !== user!.userId) {
+      return fail('Only products belonging to your vendor shop can be boosted.', 403);
+    }
+    if (String(product.status || '') !== 'approved') {
+      return fail('Only approved live products can be boosted in the marketplace.');
+    }
+
+    const paymentMethod = String(b.paymentMethod || 'Paystack');
+    if (!['Paystack', 'Wallet', 'Bank transfer', 'Crypto'].includes(paymentMethod)) {
+      return fail('Choose Wallet, Paystack, Bank transfer, or Cryptocurrency.');
+    }
+
+    const breakdown = computeBoostFeeBreakdown(b.tierId, b.cycles ?? 1);
+    const existingBoosts = (await listAll<ProductBoostRecord>('product_boosts'))
+      .filter((item) => String(item.vendorId || '') === user!.userId && String(item.productId || '') === productId);
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.parse(nowIso);
+    const activeExisting = existingBoosts.find((item) => resolveEffectiveBoostStatus(item, nowMs) === 'active');
+
+    let cryptoFields: Record<string, unknown> = {};
+    let cryptoPayment: Record<string, unknown> | null = null;
+    const reference = 'BST-' + user!.userId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6).toUpperCase() + '-' + Date.now();
+
+    if (paymentMethod === 'Crypto') {
+      const cryptoSettings = await getCryptoSettings();
+      const selection = validateCheckoutCryptoSelection(cryptoSettings, b.cryptoWalletId, b.cryptoTxHash);
+      if (!selection.ok) return fail(selection.error);
+      const cryptoBreakdown = calculateCryptoCheckoutBreakdown({
+        ngnSubtotal: breakdown.totalAmount,
+        couponDiscount: 0,
+        usdtNgnRate: cryptoSettings.usdtNgnRate,
+        transferFeeUsdt: cryptoSettings.transferFeeUsdt,
+      });
+      cryptoFields = {
+        cryptoWalletId: selection.wallet.id,
+        cryptoCoin: selection.wallet.coin,
+        cryptoSymbol: selection.wallet.symbol,
+        cryptoNetwork: selection.wallet.network,
+        cryptoAddress: selection.wallet.address,
+        cryptoUsdtRate: cryptoBreakdown.usdtNgnRate,
+        cryptoSubtotalUsdt: cryptoBreakdown.itemsUsdt,
+        cryptoTransferFeeUsdt: cryptoBreakdown.transferFeeUsdt,
+        cryptoTotalUsdt: cryptoBreakdown.totalUsdt,
+        ...(selection.txHash ? { cryptoTxHash: selection.txHash, cryptoTxSubmittedAt: nowIso } : {}),
+      };
+      cryptoPayment = {
+        reference,
+        ngnFee: breakdown.totalAmount,
+        coin: selection.wallet.coin,
+        symbol: selection.wallet.symbol,
+        network: selection.wallet.network,
+        address: selection.wallet.address,
+        instructions: selection.wallet.instructions || '',
+        txHash: selection.txHash || '',
+        usdtNgnRate: cryptoBreakdown.usdtNgnRate,
+        subtotalUsdt: cryptoBreakdown.itemsUsdt,
+        transferFeeUsdt: cryptoBreakdown.transferFeeUsdt,
+        totalUsdt: cryptoBreakdown.totalUsdt,
+      };
+    }
+
+    const boostId = safeId();
+    const imagePaths = Array.isArray(product.images) ? product.images.map(String).filter(Boolean) : [];
+    const imageAssets = imagePaths.length ? await storage.url([imagePaths[0]]) : [];
+    const productImage = String(imageAssets[0]?.url || '');
+
+    const record: ProductBoostRecord = {
+      id: boostId,
+      vendorId: user!.userId,
+      shopName: String(vendor.shopName || 'Vendor Shop'),
+      productId,
+      productName: String(product.name || 'Product'),
+      productCategory: String(product.category || ''),
+      productImage,
+      tierId: breakdown.pkg.id,
+      tierName: breakdown.pkg.name,
+      priorityRank: breakdown.pkg.priorityRank,
+      cycles: breakdown.cycles,
+      durationDays: breakdown.durationDays,
+      baseAmount: breakdown.baseAmount,
+      discountPercent: breakdown.discountPercent,
+      discountAmount: breakdown.discountAmount,
+      feeAmount: breakdown.totalAmount,
+      paymentMethod: paymentMethod as ProductBoostRecord['paymentMethod'],
+      paymentStatus: ['Bank transfer', 'Crypto'].includes(paymentMethod) ? 'pending_confirmation' : 'pending',
+      paymentReference: reference,
+      status: 'awaiting_payment',
+      impressions: 0,
+      clicks: 0,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      ...cryptoFields,
+    };
+
+    let authorizationUrl = '';
+    if (paymentMethod === 'Paystack') {
+      const keyCheck = await readValidatedPaystackKey();
+      if (!keyCheck.ok) {
+        return fail(keyCheck.configured ? keyCheck.reason : 'Paystack is not configured. Choose Wallet, Bank transfer, or Crypto.');
+      }
+      const payerEmail = String(vendor.email || user!.email || '').trim();
+      if (!payerEmail || !isValidEmail(payerEmail)) {
+        return fail('A valid vendor email address is required for Paystack checkout.');
+      }
+      const callbackOrigin = resolveCallbackOrigin(req);
+      const response = await fetch('https://api.paystack.co/transaction/initialize', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + keyCheck.key, 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(10000),
+        body: JSON.stringify({
+          email: payerEmail,
+          amount: breakdown.amountKobo,
+          currency: 'NGN',
+          reference,
+          callback_url: buildPaystackCallbackUrl(callbackOrigin, 'vendor_boost'),
+          metadata: {
+            kind: 'product_boost',
+            boost_id: boostId,
+            vendor_id: user!.userId,
+            product_id: productId,
+            tier_id: breakdown.pkg.id,
+            duration_days: breakdown.durationDays,
+          },
+        }),
+      });
+      const result = await response.json() as {
+        status?: boolean;
+        message?: string;
+        data?: { authorization_url?: string; reference?: string };
+      };
+      if (!response.ok || !result.status || !result.data?.authorization_url) {
+        return fail(result.message || 'Paystack could not initialize the boost payment.');
+      }
+      authorizationUrl = result.data.authorization_url;
+    }
+
+    if (paymentMethod === 'Wallet') {
+      const account = await ensureWalletAccount(user!.userId);
+      const balance = Number(account.balance || 0);
+      if (balance < breakdown.totalAmount) {
+        return fail('Your spendable wallet balance is insufficient for this boost package. Fund your wallet or choose Paystack.');
+      }
+      const baseStartIso =
+        activeExisting?.expiresAt && Date.parse(activeExisting.expiresAt) > nowMs
+          ? activeExisting.expiresAt
+          : nowIso;
+      const expiresAt = computeBoostExpiry(baseStartIso, breakdown.durationDays);
+      record.paymentStatus = 'paid';
+      record.paidAt = nowIso;
+      record.status = 'active';
+      record.startsAt = nowIso;
+      record.expiresAt = expiresAt;
+      const txId = 'vendor-boost-' + reference;
+      await db.transact([
+        db.tx.update('wallet_accounts', [{ id: user!.userId, record: { balance: increment(-breakdown.totalAmount), updatedAt: nowIso }, if: { balance } }], { patch: true }),
+        db.tx.add('wallet_transactions', [{
+          id: txId,
+          userId: user!.userId,
+          amount: -breakdown.totalAmount,
+          type: 'debit',
+          description: `Product boost: ${record.productName} (${record.tierName} · ${record.durationDays}d)`,
+          reference,
+          actorId: user!.userId,
+          createdAt: nowIso,
+        }]),
+        db.tx.add('product_boosts', [record as unknown as Record<string, unknown>]),
+      ]);
+      invalidateCatalogBootstrapCache();
+      await notifyUser(
+        user!.userId,
+        'Product boost activated',
+        `"${record.productName}" is now promoted on ${record.tierName} for ${record.durationDays} days across Yakaji Digital Hub.`,
+        'vendor',
+        '/?view=vendor&tab=boosts',
+        { tab: 'boosts', boostId }
+      );
+      return json({ boost: record, authorizationUrl: '', bankTransfer: null, cryptoPayment: null }, 201);
+    }
+
+    const [saved] = await db.tx.add('product_boosts', [record as unknown as Record<string, unknown>]);
+    if (!saved) return fail('Could not create boost campaign.', 500);
+
+    if (paymentMethod === 'Bank transfer') {
+      await notifyUser(
+        user!.userId,
+        'Product boost transfer pending',
+        `Complete your ${money(breakdown.totalAmount)} transfer (${reference}) to boost "${record.productName}".`,
+        'vendor',
+        '/?view=vendor&tab=boosts',
+        { tab: 'boosts', boostId }
+      );
+      await notifyAdmin(
+        'Product boost transfer pending',
+        `${String(vendor.shopName || 'Vendor')} submitted a ${money(breakdown.totalAmount)} bank transfer to boost "${record.productName}".`,
+        'vendor',
+        '/?view=admin&section=admin-boosts',
+        { section: 'admin-boosts', boostId }
+      );
+    } else if (paymentMethod === 'Crypto') {
+      await notifyUser(
+        user!.userId,
+        'Product boost crypto payment pending',
+        `Send ${formatUsdt(Number(record.cryptoTotalUsdt || 0))} to boost "${record.productName}" (${reference}).`,
+        'vendor',
+        '/?view=vendor&tab=boosts',
+        { tab: 'boosts', boostId }
+      );
+      await notifyAdmin(
+        'Product boost crypto payment submitted',
+        `${String(vendor.shopName || 'Vendor')} initiated ${formatUsdt(Number(record.cryptoTotalUsdt || 0))} boost for "${record.productName}".`,
+        'vendor',
+        '/?view=admin&section=admin-boosts',
+        { section: 'admin-boosts', boostId }
+      );
+    }
+
+    return json({
+      boost: record,
+      authorizationUrl,
+      bankTransfer: paymentMethod === 'Bank transfer'
+        ? {
+            bankName: 'Moniepoint MFB',
+            accountName: 'Yakaji Digital Hub',
+            accountNumber: '3005758913',
+            amount: breakdown.totalAmount,
+            reference,
+          }
+        : null,
+      cryptoPayment,
+    }, 201);
+  }],
+  'POST /api/vendor/boosts/paystack/verify': [requireAuth(), async ({ user, body }) => {
+    const vendor = await requireApprovedVendor({ user });
+    if (!vendor) return fail('Approved vendor account required.', 403);
+    const reference = String((body as { reference?: string }).reference || '').trim();
+    if (!reference) return fail('Missing Paystack payment reference.');
+    const allBoosts = await listAll<ProductBoostRecord>('product_boosts');
+    const boost = allBoosts.find(
+      (b) => String(b.vendorId || '') === user!.userId && b.paymentMethod === 'Paystack' && b.paymentReference === reference
+    );
+    if (!boost) return fail('Product boost payment record not found for this reference.', 404);
+    if (boost.paymentStatus === 'paid') {
+      return json({ verified: true, boost });
+    }
+    const keyCheck = await readValidatedPaystackKey();
+    if (!keyCheck.ok) return fail(keyCheck.configured ? keyCheck.reason : 'Paystack is not configured on the server.', 500);
+    const { responseOk, payload } = await fetchPaystackTransactionVerify(reference, keyCheck.key);
+    const verified = validatePaystackVerifyResponse({
+      responseOk,
+      payload,
+      expectedReference: reference,
+      expectedAmountNgn: Number(boost.feeAmount || 0),
+    });
+    if (!verified.ok) return fail('Paystack has not confirmed the full boost campaign payment.');
+    const now = new Date().toISOString();
+    const expiresAt = computeBoostExpiry(now, Number(boost.durationDays || 7));
+    const [ok] = await db.tx.update('product_boosts', [{
+      id: boost.id,
+      record: {
+        paymentStatus: 'paid',
+        paidAt: now,
+        paystackVerifiedAt: now,
+        status: 'active',
+        startsAt: now,
+        expiresAt,
+        updatedAt: now,
+      },
+      if: { paymentStatus: 'pending' },
+    }], { patch: true });
+    if (!ok) return fail('Payment verified but boost update conflicted. Refresh and retry.', 409);
+    invalidateCatalogBootstrapCache();
+    await notifyUser(
+      user!.userId,
+      'Product boost activated',
+      `Your ${boost.tierName} campaign for "${boost.productName}" is now promoted across Yakaji Digital Hub.`,
+      'vendor',
+      '/?view=vendor&tab=boosts',
+      { tab: 'boosts', boostId: boost.id }
+    );
+    const [updated] = await db.get<ProductBoostRecord>('product_boosts', [boost.id], { consistent: true });
+    return json({ verified: true, boost: updated });
+  }],
+  'PUT /api/vendor/boosts/:id/crypto-tx': [requireAuth(), async ({ user, params, body }) => {
+    const vendor = await requireApprovedVendor({ user });
+    if (!vendor) return fail('Approved vendor account required.', 403);
+    const [boost] = await db.get<ProductBoostRecord>('product_boosts', [params.id], { consistent: true });
+    if (!boost || String(boost.vendorId || '') !== user!.userId) return fail('Boost campaign not found.', 404);
+    if (boost.paymentMethod !== 'Crypto') return fail('Only crypto boost payments accept a transaction hash.');
+    if (boost.paymentStatus === 'paid') return fail('This boost payment is already confirmed.');
+    const checked = validateCryptoTxHash((body as { txHash?: unknown })?.txHash);
+    if (!checked.ok) return fail(checked.error);
+    const now = new Date().toISOString();
+    const [ok] = await db.tx.update('product_boosts', [{
+      id: boost.id,
+      record: { cryptoTxHash: checked.txHash, cryptoTxSubmittedAt: now, updatedAt: now },
+    }], { patch: true });
+    if (!ok) return fail('Could not save crypto TX hash.', 500);
+    await notifyAdmin(
+      'Product boost crypto TX hash submitted',
+      `${String(vendor.shopName || 'Vendor')} attached TX hash ${checked.txHash} for "${boost.productName}".`,
+      'vendor',
+      '/?view=admin&section=admin-boosts',
+      { section: 'admin-boosts', boostId: boost.id }
+    );
+    const [updated] = await db.get<ProductBoostRecord>('product_boosts', [boost.id], { consistent: true });
+    return json({ updated: true, boost: updated });
+  }],
+  'POST /api/vendor/boosts/:id/status': [requireAuth(), async ({ user, params, body }) => {
+    const vendor = await requireApprovedVendor({ user });
+    if (!vendor) return fail('Approved vendor account required.', 403);
+    const [boost] = await db.get<ProductBoostRecord>('product_boosts', [params.id], { consistent: true });
+    if (!boost || String(boost.vendorId || '') !== user!.userId) return fail('Boost campaign not found.', 404);
+    const action = String((body as { action?: string }).action || '').trim().toLowerCase();
+    const now = new Date().toISOString();
+    if (action === 'pause') {
+      if (resolveEffectiveBoostStatus(boost) !== 'active') return fail('Only active boosts can be paused.');
+      await db.tx.update('product_boosts', [{ id: boost.id, record: { status: 'paused', updatedAt: now } }], { patch: true });
+    } else if (action === 'resume') {
+      if (boost.status !== 'paused' || boost.paymentStatus !== 'paid') return fail('Only paid paused boosts can be resumed.');
+      if (boost.expiresAt && Date.parse(boost.expiresAt) <= Date.now()) return fail('This boost duration has expired.');
+      await db.tx.update('product_boosts', [{ id: boost.id, record: { status: 'active', updatedAt: now } }], { patch: true });
+    } else if (action === 'cancel') {
+      if (boost.paymentStatus === 'paid') return fail('Paid campaigns can be paused instead of cancelled.');
+      await db.tx.update('product_boosts', [{ id: boost.id, record: { status: 'cancelled', updatedAt: now } }], { patch: true });
+    } else {
+      return fail('Unsupported boost action. Use pause, resume, or cancel.');
+    }
+    invalidateCatalogBootstrapCache();
+    const [updated] = await db.get<ProductBoostRecord>('product_boosts', [boost.id], { consistent: true });
+    return json({ updated: true, boost: updated });
   }],
   'GET /api/vendor/wallet': [requireAuth(), async ({ user }) => {
     const vendor = await requireApprovedVendor({ user });
@@ -8287,6 +9255,129 @@ export const handler = router({
     const [updated] = await db.get<VendorVerificationRecord>('vendor_verifications', [params.id], { consistent: true });
     return json({ updated: true, verification: updated });
   }],
+  'GET /api/admin/boosts': [requireAdminPermission('marketing', 'view', { allowAlternative: [{ category: 'vendors', action: 'view' }, { category: 'financial', action: 'view' }] }), async () => {
+    const [allBoosts, vendors, products] = await Promise.all([
+      listAll<ProductBoostRecord>('product_boosts'),
+      listAll<Record<string, unknown>>('vendors'),
+      listAll<Record<string, unknown>>('products'),
+    ]);
+    const vendorMap = new Map(vendors.map((v) => [String(v.id), v]));
+    const productMap = new Map(products.map((p) => [String(p.id), p]));
+    const nowMs = Date.now();
+    const boosts = allBoosts
+      .map((b) => {
+        const vendor = vendorMap.get(String(b.vendorId || ''));
+        const product = productMap.get(String(b.productId || ''));
+        return {
+          ...b,
+          status: resolveEffectiveBoostStatus(b, nowMs),
+          shopName: String(vendor?.shopName || b.shopName || 'Vendor Shop'),
+          vendorEmail: String(vendor?.email || ''),
+          vendorPhone: String(vendor?.phone || ''),
+          productName: String(product?.name || b.productName || 'Product'),
+          productStatus: String(product?.status || 'approved'),
+        };
+      })
+      .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
+    return json({ boosts });
+  }],
+  'POST /api/admin/boosts/:id/confirm-payment': [requireAdminPermission('financial', 'approve', { allowAlternative: [{ category: 'marketing', action: 'approve' }, { category: 'vendors', action: 'approve' }] }), async ({ params, user, adminContext, req }) => {
+    const [boost] = await db.get<ProductBoostRecord>('product_boosts', [params.id], { consistent: true });
+    if (!boost) return fail('Product boost record not found.', 404);
+    if (!['Bank transfer', 'Crypto'].includes(boost.paymentMethod)) {
+      return fail('Only manual Bank transfer or Crypto boost payments require admin confirmation.');
+    }
+    if (boost.paymentStatus === 'paid') return json({ confirmed: true, alreadyConfirmed: true, boost });
+    if (boost.paymentStatus !== 'pending_confirmation') return fail('This boost payment is not awaiting confirmation.');
+    const now = new Date().toISOString();
+    const expiresAt = computeBoostExpiry(now, Number(boost.durationDays || 7));
+    const [ok] = await db.tx.update('product_boosts', [{
+      id: boost.id,
+      record: {
+        paymentStatus: 'paid',
+        paidAt: now,
+        reviewedBy: user!.userId,
+        reviewedAt: now,
+        status: 'active',
+        startsAt: now,
+        expiresAt,
+        updatedAt: now,
+      },
+      if: { paymentStatus: 'pending_confirmation' },
+    }], { patch: true });
+    if (!ok) return fail('Could not confirm boost payment.', 409);
+    invalidateCatalogBootstrapCache();
+    await notifyUser(
+      boost.vendorId,
+      'Product boost payment confirmed & live',
+      `Your ${boost.tierName} boost for "${boost.productName}" is now active across Yakaji Digital Hub until ${new Date(expiresAt).toLocaleDateString()}.`,
+      'vendor',
+      '/?view=vendor&tab=boosts',
+      { tab: 'boosts', boostId: boost.id }
+    );
+    if (adminContext) {
+      await recordAdminActivity({
+        actor: adminContext,
+        actionPerformed: 'product_boost_payment_confirmed',
+        category: 'marketing',
+        targetType: 'product_boost',
+        targetId: boost.id,
+        summary: `Confirmed ${boost.paymentMethod} boost payment (${money(boost.feeAmount)}) for ${boost.productName}.`,
+        req,
+      });
+    }
+    const [updated] = await db.get<ProductBoostRecord>('product_boosts', [boost.id], { consistent: true });
+    return json({ confirmed: true, boost: updated });
+  }],
+  'PUT /api/admin/boosts/:id/status': [requireAdminPermission('marketing', 'manage', { allowAlternative: [{ category: 'vendors', action: 'manage' }, { category: 'financial', action: 'approve' }] }), async ({ params, body, user, adminContext, req }) => {
+    const [boost] = await db.get<ProductBoostRecord>('product_boosts', [params.id], { consistent: true });
+    if (!boost) return fail('Product boost record not found.', 404);
+    const b = (body && typeof body === 'object' ? body : {}) as { status?: string; reason?: string };
+    const nextStatus = String(b.status || '').trim().toLowerCase();
+    if (!['active', 'paused', 'rejected', 'expired'].includes(nextStatus)) {
+      return fail('Boost status must be active, paused, rejected, or expired.');
+    }
+    const reason = String(b.reason || '').trim().slice(0, 500);
+    if (nextStatus === 'active' && boost.paymentStatus !== 'paid') {
+      return fail('Confirm boost payment before activating this campaign.');
+    }
+    const now = new Date().toISOString();
+    const patch: Record<string, unknown> = {
+      status: nextStatus,
+      reviewedBy: user!.userId,
+      reviewedAt: now,
+      updatedAt: now,
+      ...(reason ? { rejectionReason: reason } : {}),
+    };
+    if (nextStatus === 'active' && !boost.expiresAt) {
+      patch.startsAt = now;
+      patch.expiresAt = computeBoostExpiry(now, Number(boost.durationDays || 7));
+    }
+    const [ok] = await db.tx.update('product_boosts', [{ id: boost.id, record: patch }], { patch: true });
+    if (!ok) return fail('Could not update boost status.', 500);
+    invalidateCatalogBootstrapCache();
+    await notifyUser(
+      boost.vendorId,
+      `Product boost ${nextStatus}`,
+      reason || `Your boost campaign for "${boost.productName}" is now ${nextStatus}.`,
+      'vendor',
+      '/?view=vendor&tab=boosts',
+      { tab: 'boosts', boostId: boost.id }
+    );
+    if (adminContext) {
+      await recordAdminActivity({
+        actor: adminContext,
+        actionPerformed: `product_boost_${nextStatus}`,
+        category: 'marketing',
+        targetType: 'product_boost',
+        targetId: boost.id,
+        summary: `Set boost status for "${boost.productName}" to ${nextStatus}.`,
+        req,
+      });
+    }
+    const [updated] = await db.get<ProductBoostRecord>('product_boosts', [boost.id], { consistent: true });
+    return json({ updated: true, boost: updated });
+  }],
   'GET /api/admin/coupons': [requireAdminPermission('marketing', 'view'), async () => json({ coupons: await listAll<Record<string, unknown>>('coupons') })],
   'POST /api/admin/coupons': [requireAdminPermission('marketing', 'create'), async ({ user, body, adminContext, req }) => {
     const b = body as Record<string, unknown>;
@@ -8689,7 +9780,14 @@ export const handler = router({
     const [existing] = await db.get<OrderRecord>('orders', [params.id], { consistent: true });
     if (!existing) return fail('Order not found.', 404);
     if (existing.paymentStatus === 'completed') {
-      return json({ updated: true, alreadyPaid: true, order: existing, notificationsSent: !!existing.paymentNotificationSentAt, message: 'This order is already marked Successfully Paid.' });
+      if (!(existing as Record<string, unknown>).digitalDeliveryEmailSentAt) {
+        await ensureAutomaticDigitalDeliveryEmail(existing, {
+          originUrl: resolveCallbackOrigin(req),
+          trigger: 'admin_payment_confirm',
+        });
+      }
+      const [latestExisting] = await db.get<OrderRecord>('orders', [params.id], { consistent: true });
+      return json({ updated: true, alreadyPaid: true, order: latestExisting || existing, notificationsSent: !!existing.paymentNotificationSentAt, message: 'This order is already marked Successfully Paid.' });
     }
     if (existing.status === 'Cancelled' || existing.status === 'Refunded' || (existing as Record<string, unknown>).refundedAt) {
       return fail('A cancelled or refunded order cannot be marked as paid.');
@@ -8701,6 +9799,7 @@ export const handler = router({
     if (manualPaystackConfirmation && confirmationNote.length < 8) return fail('Add a short audit note confirming that you checked the matching successful transaction in your Paystack dashboard.');
     let paymentGatewayFee = Number((existing as Record<string, unknown>).paymentGatewayFee || 0);
     let paymentGatewayFeeSource = String((existing as Record<string, unknown>).paymentGatewayFeeSource || '');
+    let verifiedPaystackChannel = String((existing as Record<string, unknown>).paystackChannel || '');
     let paymentConfirmationMethod =
       methodKind === 'paystack'
         ? 'Paystack server verification'
@@ -8743,11 +9842,13 @@ export const handler = router({
         return fail('Paystack payment details do not match this order total, currency or reference. The order remains unpaid. Please investigate.');
       }
       paymentGatewayFee = verified.gatewayFeeNgn;
+      verifiedPaystackChannel = verified.channel || verifiedPaystackChannel;
       paymentGatewayFeeSource = 'Paystack verified transaction';
     } else if (methodKind !== 'bank' && methodKind !== 'crypto') {
       return fail('This payment method cannot be manually overridden here. Use its official verification process. The order remains unpaid.');
     }
     const completedAt = new Date().toISOString();
+    const resolvedPaymentRef = resolveOrderPaymentReference(existing as Record<string, unknown>);
     const reviewNote =
       confirmationNote ||
       (methodKind === 'crypto'
@@ -8755,6 +9856,7 @@ export const handler = router({
         : 'Yakaji Digital Hub confirmed manual bank transfer receipt.');
     const [paymentUpdated] = await db.tx.update('orders', [{ id: params.id, record: {
       paymentStatus: 'completed',
+      paymentReference: resolvedPaymentRef,
       paymentCompletedAt: completedAt,
       paymentReviewedAt: completedAt,
       paymentReviewedBy: user!.userId,
@@ -8764,7 +9866,12 @@ export const handler = router({
       paymentConfirmationMethod,
       updatedAt: completedAt,
       ...(methodKind === 'paystack'
-        ? { paymentGatewayFee, paymentGatewayFeeSource, ...(manualPaystackConfirmation ? { paymentConfirmationNote: confirmationNote } : {}) }
+        ? {
+            paymentGatewayFee,
+            paymentGatewayFeeSource,
+            ...(verifiedPaystackChannel ? { paystackChannel: verifiedPaystackChannel } : {}),
+            ...(manualPaystackConfirmation ? { paymentConfirmationNote: confirmationNote } : {}),
+          }
         : { paymentGatewayFeeSource: methodKind === 'crypto' ? 'Yakaji Digital Hub crypto transfer confirmation' : 'Yakaji Digital Hub bank transfer confirmation' })
     }, if: { paymentStatus: existing.paymentStatus } }], { patch: true });
     if (!paymentUpdated) {
@@ -8775,6 +9882,8 @@ export const handler = router({
     const updatedOrder = {
       ...existing,
       paymentStatus: 'completed',
+      paymentReference: resolvedPaymentRef,
+      ...(verifiedPaystackChannel ? { paystackChannel: verifiedPaystackChannel } : {}),
       paymentCompletedAt: completedAt,
       paymentReviewedAt: completedAt,
       paymentReviewedBy: user!.userId,
@@ -8788,7 +9897,28 @@ export const handler = router({
     } as OrderRecord;
     if (updatedOrder.status === 'Completed') await recordAffiliateCommissions(updatedOrder);
     const result = existing.paymentNotificationSentAt
-      ? { sent: true, attempted: 0, customerSent: true, customerEmailProvided: Boolean(existing.email), adminSent: true, vendorsSentCount: 0, vendorsAttemptedCount: 0, failures: [], results: [] }
+      ? await (async () => {
+          const autoOnly = !(updatedOrder as Record<string, unknown>).digitalDeliveryEmailSentAt
+            ? await ensureAutomaticDigitalDeliveryEmail(updatedOrder, {
+                originUrl: resolveCallbackOrigin(req),
+                trigger: 'admin_payment_confirm',
+              })
+            : null;
+          return {
+            sent: true,
+            attempted: autoOnly?.emailResult ? 1 : 0,
+            customerSent: true,
+            customerEmailProvided: Boolean(existing.email),
+            digitalProductEmailSent: Boolean(autoOnly?.sent || autoOnly?.alreadySent || (updatedOrder as Record<string, unknown>).digitalDeliveryEmailSentAt),
+            digitalProductEmailRecipient: autoOnly?.recipient || String(existing.email || ''),
+            digitalProductAttachedCount: Number(autoOnly?.attachedCount || 0),
+            adminSent: true,
+            vendorsSentCount: 0,
+            vendorsAttemptedCount: 0,
+            failures: [],
+            results: autoOnly?.emailResult ? [autoOnly.emailResult] : [],
+          };
+        })()
       : await notifyPaymentCompleted(updatedOrder, { trigger: 'admin_payment_confirm', originUrl: resolveCallbackOrigin(req) });
     if (result.sent && !existing.paymentNotificationSentAt) {
       await db.tx.update('orders', [{ id: params.id, record: { paymentNotificationSentAt: new Date().toISOString() } }], { patch: true });
@@ -8957,10 +10087,11 @@ export const handler = router({
         return fail('One or more selected orders could not be updated. Please refresh and try again.', 500);
       }
 
+      const bulkOrigin = resolveCallbackOrigin(req);
       for (const existing of ordersToUpdate) {
         const latestOrder = { ...existing, status: nextStatus, updatedAt: now } as OrderRecord;
         try {
-          await applyOrderStatusEffects(existing, latestOrder, nextStatus);
+          await applyOrderStatusEffects(existing, latestOrder, nextStatus, bulkOrigin);
         } catch (effectError) {
           console.error('Bulk order post-update effect warning:', existing.id, effectError);
         }
@@ -9051,8 +10182,10 @@ export const handler = router({
       await notifyUser(String(existing.customerUserId), 'Shipping tracking updated', `Tracking for order ${String(existing.orderNumber)}: ${trackDetails}`, 'order', '/?view=orders&orderId=' + encodeURIComponent(params.id));
     }
 
+    let orderEmailDelivery: Record<string, unknown> | null = null;
     if (markedPaidNow) {
       const delivery = await notifyPaymentCompleted(latestOrder, { trigger: 'admin_order_update', originUrl: resolveCallbackOrigin(req) });
+      orderEmailDelivery = delivery;
       if (delivery.sent) {
         await db.tx.update('orders', [{ id: params.id, record: { paymentNotificationSentAt: new Date().toISOString() } }], { patch: true });
       }
@@ -9066,9 +10199,19 @@ export const handler = router({
       }
     }
 
-    await applyOrderStatusEffects(existing, latestOrder, nextStatus);
+    const autoDigitalOutcome = await applyOrderStatusEffects(existing, latestOrder, nextStatus, resolveCallbackOrigin(req));
+    if (!orderEmailDelivery && autoDigitalOutcome?.hasDigitalProducts) {
+      orderEmailDelivery = {
+        sent: Boolean(autoDigitalOutcome.sent || autoDigitalOutcome.alreadySent),
+        digitalProductEmailSent: Boolean(autoDigitalOutcome.sent || autoDigitalOutcome.alreadySent),
+        digitalProductEmailRecipient: autoDigitalOutcome.recipient,
+        digitalProductAttachedCount: autoDigitalOutcome.attachedCount,
+        digitalProductEmailError: autoDigitalOutcome.emailResult && !autoDigitalOutcome.sent ? autoDigitalOutcome.emailResult.reason || '' : '',
+      };
+    }
+    const [refreshedOrder] = await db.get<OrderRecord>('orders', [params.id], { consistent: true });
 
-    return json({ updated: true, order: latestOrder });
+    return json({ updated: true, order: refreshedOrder || latestOrder, ...(orderEmailDelivery ? { emailDelivery: orderEmailDelivery } : {}) });
   }],
 
   'GET /api/notifications': [requireAuth(), async ({ user }) => {

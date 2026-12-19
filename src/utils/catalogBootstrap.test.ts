@@ -97,8 +97,11 @@ test('resolveInitialCatalogState prioritizes server-injected window bootstrap ov
     cachedCatalog: {
       products: [{ id: 'cached-1', name: 'Cached Item', status: 'approved' }],
       shops: [],
+      publicSettings: { commissionPercent: 8 },
+      paystackStatus: { paystackConfigured: true, paystackValid: true, mode: 'live' },
     },
   });
   assert.equal(fallback.hasPreloadedProducts, true);
   assert.equal((fallback.products[0] as { id: string }).id, 'cached-1');
+  assert.equal((fallback.paystackStatus as { paystackValid?: boolean }).paystackValid, true);
 });

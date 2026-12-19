@@ -56,6 +56,7 @@ test('resolveWorkspaceForAdminTarget maps notification sections and hashes clean
   assert.equal(resolveWorkspaceForAdminTarget('admin-payments', ownerChecker), 'orders');
   assert.equal(resolveWorkspaceForAdminTarget('#admin-withdrawals', ownerChecker), 'finance');
   assert.equal(resolveWorkspaceForAdminTarget('admin-verifications', ownerChecker), 'catalog');
+  assert.equal(resolveWorkspaceForAdminTarget('admin-boosts', ownerChecker), 'catalog');
   assert.equal(resolveWorkspaceForAdminTarget('admin-management', ownerChecker), 'team');
   assert.equal(resolveWorkspaceForAdminTarget('admin-support', ownerChecker), 'growth');
   assert.equal(resolveWorkspaceForAdminTarget('admin-users', ownerChecker), 'customers');
@@ -76,13 +77,14 @@ test('computeWorkspaceBadgeCount totals urgent pending items per workspace', () 
     pendingProducts: 4,
     pendingVendors: 1,
     pendingVerifications: 2,
+    pendingBoosts: 2,
     pendingWithdrawals: 5,
     pendingTopups: 1,
     pendingAffiliates: 2,
     waitingSupport: 3,
   };
   assert.equal(computeWorkspaceBadgeCount('orders', counts), 5);
-  assert.equal(computeWorkspaceBadgeCount('catalog', counts), 7);
+  assert.equal(computeWorkspaceBadgeCount('catalog', counts), 9);
   assert.equal(computeWorkspaceBadgeCount('finance', counts), 6);
   assert.equal(computeWorkspaceBadgeCount('growth', counts), 5);
   assert.equal(computeWorkspaceBadgeCount('overview', counts), 0);

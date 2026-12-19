@@ -101,8 +101,8 @@ export function DigitalAssetsEditor({
     const batch = files.slice(0, remainingSlots);
     setUploading(true);
 
+    const added: DigitalAssetRecord[] = [];
     try {
-      const added: DigitalAssetRecord[] = [];
       for (let i = 0; i < batch.length; i++) {
         const file = batch[i];
         const check = classifyDigitalAsset(file.name, file.type, file.size);
@@ -130,12 +130,24 @@ export function DigitalAssetsEditor({
         setUploadStatus(`${added.length} digital file${added.length === 1 ? '' : 's'} attached and secured for paying buyers.`);
       }
     } catch (err: unknown) {
+      if (added.length) {
+        onChangeAssets([...digitalAssets, ...added]);
+        if (digitalProductType === 'physical') {
+          const hasMedia = added.some((a) => a.kind === 'video' || a.kind === 'audio');
+          onChangeType(hasMedia ? 'course' : added.some((a) => a.kind === 'ebook') ? 'ebook' : 'digital_file');
+        }
+      }
       const axiosMsg =
         err && typeof err === 'object' && 'response' in err
           ? (err as { response?: { data?: { message?: string; error?: string } } }).response?.data?.message ||
             (err as { response?: { data?: { error?: string } } }).response?.data?.error
           : undefined;
-      setUploadError(axiosMsg || (err instanceof Error ? err.message : 'Digital upload failed.'));
+      const baseErr = axiosMsg || (err instanceof Error ? err.message : 'Digital upload failed.');
+      setUploadError(
+        added.length
+          ? `${added.length} earlier file${added.length === 1 ? '' : 's'} kept. Error: ${baseErr}`
+          : baseErr
+      );
       setUploadStatus('');
     } finally {
       setUploading(false);

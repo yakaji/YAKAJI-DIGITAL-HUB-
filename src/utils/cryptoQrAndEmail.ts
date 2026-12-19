@@ -37,8 +37,8 @@ export const EMAIL_ACTIVITY_META: Array<{
   },
   {
     key: 'paymentConfirmedEmails',
-    label: 'Payment Confirmation & Rejection',
-    description: 'Emails customer, vendor, and admin when payment is marked Successfully Paid, TX hash submitted, or payment rejected.',
+    label: 'Payment Confirmation & Digital Delivery',
+    description: 'Emails customer, vendor, and admin when payment is marked Successfully Paid, TX hash submitted, or digital products are auto-delivered.',
   },
   {
     key: 'orderStatusEmails',
@@ -77,8 +77,9 @@ export function normalizeEmailActivitySettings(raw: unknown): EmailActivitySetti
 
 export function resolveEmailActivityCategory(trigger?: string): EmailActivityKey | 'always' {
   const t = String(trigger || '').trim().toLowerCase();
-  if (!t || t === 'admin_test_email' || t === 'admin_manual_resend') return 'always';
+  if (!t || t === 'admin_test_email' || t === 'admin_manual_resend' || t === 'digital_delivery_copy') return 'always';
   if (t.includes('password') || t.includes('reset_code')) return 'passwordResetEmails';
+  if (t.includes('digital_delivery') || t.includes('digital_product')) return 'paymentConfirmedEmails';
   if (t.includes('wallet') || t.includes('topup') || t.includes('withdrawal')) return 'walletAndPayoutEmails';
   if (t.includes('vendor') || t.includes('affiliate') || t.includes('welcome')) return 'accountAndVendorEmails';
   if (t.includes('payment') || t.includes('crypto_tx') || t.includes('paystack')) return 'paymentConfirmedEmails';

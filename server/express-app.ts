@@ -92,7 +92,7 @@ export function createApiExpressApp(): Express {
     if (contentType.toLowerCase().startsWith('image/svg')) {
       res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'");
     }
-    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
     res.send(asset.buffer);
   });
 

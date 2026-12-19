@@ -1,6 +1,10 @@
 export type CatalogBootstrapData<P = Record<string, unknown>, S = Record<string, unknown>> = {
   products: P[];
   shops: S[];
+  publicSettings?: Record<string, unknown> | null;
+  publicCrypto?: Record<string, unknown> | null;
+  announcements?: Array<Record<string, unknown>>;
+  paystackStatus?: Record<string, unknown> | null;
   updatedAt?: number;
 };
 
@@ -25,17 +29,44 @@ export function normalizeCatalogBootstrapPayload<P = Record<string, unknown>, S 
   if (!raw || typeof raw !== 'object') {
     return { products: [], shops: [] };
   }
-  const obj = raw as { products?: unknown; shops?: unknown; updatedAt?: unknown };
+  const obj = raw as {
+    products?: unknown;
+    shops?: unknown;
+    publicSettings?: unknown;
+    publicCrypto?: unknown;
+    announcements?: unknown;
+    paystackStatus?: unknown;
+    updatedAt?: unknown;
+  };
   const products = Array.isArray(obj.products)
     ? (obj.products.filter(isApprovedProductCandidate) as unknown as P[])
     : [];
   const shops = Array.isArray(obj.shops)
     ? (obj.shops.filter(isValidShopCandidate) as unknown as S[])
     : [];
+  const publicSettings =
+    obj.publicSettings && typeof obj.publicSettings === 'object' && !Array.isArray(obj.publicSettings)
+      ? (obj.publicSettings as Record<string, unknown>)
+      : undefined;
+  const publicCrypto =
+    obj.publicCrypto && typeof obj.publicCrypto === 'object' && !Array.isArray(obj.publicCrypto)
+      ? (obj.publicCrypto as Record<string, unknown>)
+      : undefined;
+  const announcements = Array.isArray(obj.announcements)
+    ? (obj.announcements.filter((a) => Boolean(a && typeof a === 'object')) as Array<Record<string, unknown>>)
+    : undefined;
+  const paystackStatus =
+    obj.paystackStatus && typeof obj.paystackStatus === 'object' && !Array.isArray(obj.paystackStatus)
+      ? (obj.paystackStatus as Record<string, unknown>)
+      : undefined;
   const updatedAt = typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : undefined;
   return {
     products,
     shops,
+    ...(publicSettings ? { publicSettings } : {}),
+    ...(publicCrypto ? { publicCrypto } : {}),
+    ...(announcements ? { announcements } : {}),
+    ...(paystackStatus ? { paystackStatus } : {}),
     ...(updatedAt !== undefined ? { updatedAt } : {}),
   };
 }
@@ -44,6 +75,10 @@ export function serializeCatalogBootstrapScript(payload: CatalogBootstrapData): 
   const normalized = normalizeCatalogBootstrapPayload({
     products: payload.products,
     shops: payload.shops,
+    publicSettings: payload.publicSettings,
+    publicCrypto: payload.publicCrypto,
+    announcements: payload.announcements,
+    paystackStatus: payload.paystackStatus,
     updatedAt: payload.updatedAt || Date.now(),
   });
   const safeJson = JSON.stringify(normalized)
@@ -99,6 +134,10 @@ export function writeCachedCatalog<P = Record<string, unknown>, S = Record<strin
     const normalized = normalizeCatalogBootstrapPayload<P, S>({
       products: payload.products,
       shops: payload.shops,
+      publicSettings: payload.publicSettings,
+      publicCrypto: payload.publicCrypto,
+      announcements: payload.announcements,
+      paystackStatus: payload.paystackStatus,
       updatedAt: now,
     });
     storage.setItem(CATALOG_CACHE_STORAGE_KEY, JSON.stringify(normalized));
@@ -116,10 +155,18 @@ export function resolveInitialCatalogState<P = Record<string, unknown>, S = Reco
 
   const products = fromWindow.products.length > 0 ? fromWindow.products : fromCache.products;
   const shops = fromWindow.shops.length > 0 ? fromWindow.shops : fromCache.shops;
+  const publicSettings = fromWindow.publicSettings ?? fromCache.publicSettings;
+  const publicCrypto = fromWindow.publicCrypto ?? fromCache.publicCrypto;
+  const announcements = fromWindow.announcements ?? fromCache.announcements;
+  const paystackStatus = fromWindow.paystackStatus ?? fromCache.paystackStatus;
 
   return {
     products,
     shops,
+    ...(publicSettings ? { publicSettings } : {}),
+    ...(publicCrypto ? { publicCrypto } : {}),
+    ...(announcements ? { announcements } : {}),
+    ...(paystackStatus ? { paystackStatus } : {}),
     hasPreloadedProducts: products.length > 0,
   };
 }

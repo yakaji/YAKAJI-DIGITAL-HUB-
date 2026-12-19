@@ -148,6 +148,7 @@ const ELEMENT_TO_WORKSPACE: Record<string, AdminWorkspaceId> = {
   'product-editor': 'catalog',
   'admin-vendors': 'catalog',
   'admin-verifications': 'catalog',
+  'admin-boosts': 'catalog',
   'admin-coupons': 'catalog',
 
   'admin-withdrawals': 'finance',
@@ -204,6 +205,7 @@ export type AdminAttentionCounts = {
   pendingProducts: number;
   pendingVendors: number;
   pendingVerifications: number;
+  pendingBoosts: number;
   pendingWithdrawals: number;
   pendingTopups: number;
   pendingAffiliates: number;
@@ -218,7 +220,7 @@ export function computeWorkspaceBadgeCount(
     case 'orders':
       return counts.pendingOrders + counts.pendingPayments;
     case 'catalog':
-      return counts.pendingProducts + counts.pendingVendors + counts.pendingVerifications;
+      return counts.pendingProducts + counts.pendingVendors + counts.pendingVerifications + counts.pendingBoosts;
     case 'finance':
       return counts.pendingWithdrawals + counts.pendingTopups;
     case 'growth':

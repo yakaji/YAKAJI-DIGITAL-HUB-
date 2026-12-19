@@ -61,6 +61,7 @@ export interface AdminOrderDetailRecord {
   paymentReviewNote?: string;
   paymentRejectedAt?: string;
   paystackReference?: string;
+  paystackChannel?: string;
   paymentReference?: string;
   cryptoWalletId?: string;
   cryptoCoin?: string;
@@ -86,6 +87,11 @@ export interface AdminOrderDetailRecord {
   customerAccount?: AdminOrderCustomerAccount | null;
   digitalDownloads?: OrderDigitalProductBundle[];
   digitalAccessToken?: string;
+  digitalDeliveryEmailSentAt?: string;
+  digitalDeliveryAutoRecipient?: string;
+  digitalDeliveryAutoAttachedCount?: number;
+  digitalDeliveryEmailLastAttemptAt?: string;
+  digitalDeliveryEmailLastError?: string;
 }
 
 export interface OrderFinancialSummary {

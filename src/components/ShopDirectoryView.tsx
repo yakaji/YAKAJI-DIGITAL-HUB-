@@ -15,17 +15,19 @@ import {
   Store,
   Users,
 } from 'lucide-react';
+import { ShopAvatar } from './ShopAvatar';
 import { VerifiedShopBadge } from './VerifiedShopBadge';
 import {
   collectShopSpecialties,
   filterAndSortShops,
   formatShopLocation,
   getFollowedShopProducts,
-  getShopMonogram,
   type PublicShop,
   type ShopFilterMode,
   type ShopSortMode,
 } from '../utils/shopDirectory';
+
+export { ShopAvatar };
 
 export interface ShopProductLike {
   id: string;
@@ -35,34 +37,6 @@ export interface ShopProductLike {
   vendorId: string;
   vendorName: string;
   status?: string;
-}
-
-export function ShopAvatar({
-  shopName,
-  iconUrl,
-  size = 'md',
-}: {
-  shopName: string;
-  iconUrl?: string;
-  size?: 'sm' | 'md' | 'lg';
-}) {
-  const [failed, setFailed] = useState(false);
-  const showImg = Boolean(iconUrl) && !failed;
-  return (
-    <div className={`shop-avatar shop-avatar-${size}`}>
-      {showImg ? (
-        <img
-          src={iconUrl}
-          alt={`${shopName} shop icon`}
-          onError={() => setFailed(true)}
-        />
-      ) : (
-        <span className="shop-avatar-fallback" aria-hidden="true">
-          {getShopMonogram(shopName)}
-        </span>
-      )}
-    </div>
-  );
 }
 
 export function ShopCoverBanner({

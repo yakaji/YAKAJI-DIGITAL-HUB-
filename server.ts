@@ -184,6 +184,7 @@ async function startServer() {
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Yakaji Digital Hub running on http://0.0.0.0:${PORT}`);
+    void getInitialCatalogHtmlBootstrap().catch(() => {});
   });
 }
 

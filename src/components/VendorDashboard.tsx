@@ -17,6 +17,7 @@ import {
   Package,
   Plus,
   RefreshCw,
+  Rocket,
   Search,
   ShieldCheck,
   ShoppingBag,
@@ -34,6 +35,25 @@ import { ProductMediaPicker } from './ProductMediaPicker';
 import { VerifiedShopBadge } from './VerifiedShopBadge';
 import { VendorAnnouncementPanel } from './VendorAnnouncementPanel';
 import { VendorVerificationWizard } from './VendorVerificationWizard';
+import {
+  VendorProductBoostManager,
+  type BoostCreatePayload,
+  type BoostCreateResponse,
+} from './VendorProductBoostManager';
+import {
+  BOOST_PACKAGES,
+  isProductBoostActive,
+  resolveEffectiveBoostStatus,
+  type ProductBoostRecord,
+} from '../utils/productBoost';
+import {
+  DEFAULT_CRYPTO_SETTINGS,
+  DEFAULT_USDT_NGN_RATE,
+  DEFAULT_WITHDRAWAL_USDT_NETWORKS,
+  formatUsdt,
+  type CryptoWithdrawalNetworkConfig,
+  type PublicCryptoSettings,
+} from '../utils/cryptoPayments';
 import { DigitalAssetsEditor } from './DigitalAssetsEditor';
 import { SocialMediaListingEditor } from './SocialMediaListingEditor';
 import { CategorySpecsEditor } from './CategorySpecsEditor';
@@ -43,12 +63,6 @@ import {
   summarizeCategorySpecsLine,
   type CategorySpecsRecord,
 } from '../utils/categoryListingDetails';
-import {
-  DEFAULT_USDT_NGN_RATE,
-  DEFAULT_WITHDRAWAL_USDT_NETWORKS,
-  formatUsdt,
-  type CryptoWithdrawalNetworkConfig,
-} from '../utils/cryptoPayments';
 import {
   CRYPTO_WITHDRAWAL_MAX_USDT,
   VENDOR_CRYPTO_WITHDRAWAL_FEE_USDT,
@@ -78,7 +92,7 @@ import {
   type VerificationTierId,
 } from '../utils/vendorVerification';
 
-export type VendorTab = 'overview' | 'products' | 'orders' | 'coupons' | 'payouts' | 'announcements' | 'shop' | 'verification';
+export type VendorTab = 'overview' | 'products' | 'boosts' | 'orders' | 'coupons' | 'payouts' | 'announcements' | 'shop' | 'verification';
 
 export type VendorUser = { userId: string; email?: string; name?: string; picture?: string };
 export type VendorAccount = {
@@ -152,6 +166,12 @@ export type VendorProduct = {
   digitalAssetsMeta?: PublicDigitalAssetMeta[];
   socialMediaDetails?: SocialMediaListingDetails;
   categorySpecs?: CategorySpecsRecord;
+  isBoosted?: boolean;
+  boostId?: string;
+  boostTier?: string;
+  boostTierName?: string;
+  boostPriorityRank?: number;
+  boostExpiresAt?: string;
 };
 export type VendorOrder = {
   id: string;
@@ -274,6 +294,16 @@ export function VendorDashboard({
   onOpenMessages,
   activeUsdtRate = DEFAULT_USDT_NGN_RATE,
   enabledWithdrawalNetworks,
+  vendorBoosts = [],
+  vendorBoostWalletBalance,
+  vendorBoostBusy = false,
+  publicCrypto = DEFAULT_CRYPTO_SETTINGS,
+  onCreateProductBoost,
+  onVerifyBoostPaystack,
+  onSubmitBoostCryptoTx,
+  onUpdateBoostStatus,
+  onRefreshBoosts,
+  onNotify,
 }: {
   user: VendorUser | null;
   vendor: VendorAccount | null;
@@ -359,8 +389,19 @@ export function VendorDashboard({
   onCancelVendorAnnouncement: (id: string) => Promise<void>;
   onRefreshVendorAnnouncements: () => Promise<void>;
   onOpenMessages?: () => void;
+  vendorBoosts?: ProductBoostRecord[];
+  vendorBoostWalletBalance?: number;
+  vendorBoostBusy?: boolean;
+  publicCrypto?: PublicCryptoSettings;
+  onCreateProductBoost?: (payload: BoostCreatePayload) => Promise<BoostCreateResponse | null>;
+  onVerifyBoostPaystack?: (reference: string) => Promise<void>;
+  onSubmitBoostCryptoTx?: (boostId: string, txHash: string) => Promise<void>;
+  onUpdateBoostStatus?: (boostId: string, action: 'pause' | 'resume' | 'cancel') => Promise<void>;
+  onRefreshBoosts?: () => Promise<void>;
+  onNotify?: (msg: string) => void;
 }) {
   const [activeTab, setActiveTab] = useState<VendorTab>('overview');
+  const [preselectedBoostProductId, setPreselectedBoostProductId] = useState<string>('');
   const [productSearch, setProductSearch] = useState('');
   const [productStatusFilter, setProductStatusFilter] = useState<'all' | 'approved' | 'pending' | 'rejected'>('all');
   const [productCategoryFilter, setProductCategoryFilter] = useState('All');
@@ -427,6 +468,9 @@ export function VendorDashboard({
   ).length;
   const activeCouponsCount = vendorCoupons.filter(
     c => c.status === 'active' && new Date(c.expiresAt).getTime() > Date.now()
+  ).length;
+  const activeBoostsCount = vendorBoosts.filter(
+    b => resolveEffectiveBoostStatus(b) === 'active'
   ).length;
 
   const entitlements = useMemo(() => getVendorEntitlements(vendor), [vendor]);
@@ -507,6 +551,14 @@ export function VendorDashboard({
     startEdit(p);
     window.setTimeout(() => {
       document.getElementById('product-editor')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  }
+
+  function handleBoostProductShortcut(p: VendorProduct) {
+    setPreselectedBoostProductId(p.id);
+    setActiveTab('boosts');
+    window.setTimeout(() => {
+      document.getElementById('vendor-boosts-studio')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }, 60);
   }
 
@@ -697,6 +749,13 @@ export function VendorDashboard({
                 onClick={() => setActiveTab('products')}
               >
                 <ShoppingBag size={15} /> Products ({myProducts.length})
+              </button>
+              <button
+                type="button"
+                className={activeTab === 'boosts' ? 'active' : ''}
+                onClick={() => setActiveTab('boosts')}
+              >
+                <Rocket size={15} /> Boost Products ({activeBoostsCount})
               </button>
               <button
                 type="button"
@@ -1046,6 +1105,15 @@ export function VendorDashboard({
                               {money(p.price)} · Stock {p.stock} · {p.status}
                             </small>
                           </div>
+                          {p.status === 'approved' && (
+                            <button
+                              type="button"
+                              className="secondary-btn compact-btn"
+                              onClick={() => handleBoostProductShortcut(p)}
+                            >
+                              <Rocket size={13} /> {isProductBoostActive(p) ? 'Boosted' : 'Boost'}
+                            </button>
+                          )}
                           <button type="button" onClick={() => handleEditProduct(p)}>Edit</button>
                         </div>
                       ))}
@@ -1434,6 +1502,15 @@ export function VendorDashboard({
                         <span className={'status ' + (p.status === 'approved' ? 'approved' : p.status === 'rejected' ? 'rejected' : 'pending')}>
                           {p.status}
                         </span>
+                        {p.status === 'approved' && (
+                          <button
+                            type="button"
+                            className="secondary-btn compact-btn"
+                            onClick={() => handleBoostProductShortcut(p)}
+                          >
+                            <Rocket size={14} /> {isProductBoostActive(p) ? 'Boosted' : 'Boost'}
+                          </button>
+                        )}
                         <button type="button" onClick={() => handleEditProduct(p)}>Edit</button>
                         <button type="button" className="danger-icon" onClick={() => void deleteProduct(p.id)}>
                           <Trash2 size={16} />
@@ -2377,6 +2454,28 @@ export function VendorDashboard({
               onCancel={onCancelVendorAnnouncement}
               onRefresh={onRefreshVendorAnnouncements}
               onOpenPublicShop={() => openPublicShop(vendor.id)}
+            />
+          )}
+
+          {activeTab === 'boosts' && onCreateProductBoost && onVerifyBoostPaystack && onSubmitBoostCryptoTx && onUpdateBoostStatus && onRefreshBoosts && (
+            <VendorProductBoostManager
+              products={myProducts}
+              boosts={vendorBoosts}
+              packages={BOOST_PACKAGES}
+              spendableWalletBalance={Number(vendorBoostWalletBalance ?? wallet?.walletBalance ?? 0)}
+              paystackConfigured={paystackConfigured}
+              publicCrypto={publicCrypto}
+              activeUsdtRate={activeUsdtRate}
+              preselectedProductId={preselectedBoostProductId}
+              money={money}
+              busy={vendorBoostBusy}
+              onCreateBoost={onCreateProductBoost}
+              onVerifyPaystack={onVerifyBoostPaystack}
+              onSubmitCryptoTx={onSubmitBoostCryptoTx}
+              onUpdateStatus={onUpdateBoostStatus}
+              onRefresh={onRefreshBoosts}
+              onOpenWallet={openWallet}
+              onNotify={onNotify}
             />
           )}
 

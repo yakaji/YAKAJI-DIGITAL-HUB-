@@ -17,6 +17,7 @@ export type VendorTargetTab =
   | ''
   | 'overview'
   | 'products'
+  | 'boosts'
   | 'orders'
   | 'coupons'
   | 'payouts'
@@ -54,6 +55,7 @@ export interface ParsedNotificationTarget {
 const VENDOR_TABS = new Set<string>([
   'overview',
   'products',
+  'boosts',
   'orders',
   'coupons',
   'payouts',

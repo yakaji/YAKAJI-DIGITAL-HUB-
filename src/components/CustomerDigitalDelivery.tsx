@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useState } from 'react';
 import {
   BookOpen,
   CheckCircle2,
@@ -8,7 +8,6 @@ import {
   FileText,
   Film,
   Headphones,
-  Loader2,
   Mail,
   Play,
   Send,
@@ -18,7 +17,6 @@ import { api } from '../lib/appdeploy-client';
 import {
   formatDigitalFileSize,
   getDigitalKindLabel,
-  isValidRecipientEmail,
   type DigitalAssetKind,
   type OrderDigitalAssetLink,
   type OrderDigitalProductBundle,
@@ -48,6 +46,15 @@ export function DigitalAssetPreviewModal({
   productName?: string;
   onClose: () => void;
 }) {
+  useEffect(() => {
+    if (!asset || !asset.previewUrl) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [asset, onClose]);
+
   if (!asset || !asset.previewUrl) return null;
 
   return (
@@ -81,14 +88,14 @@ export function DigitalAssetPreviewModal({
 
         <div className="digital-preview-stage">
           {asset.kind === 'video' && (
-            <video src={asset.previewUrl} controls autoPlay playsInline className="digital-preview-video" />
+            <video src={asset.previewUrl} controls autoPlay playsInline preload="metadata" className="digital-preview-video" />
           )}
           {asset.kind === 'audio' && (
             <div className="digital-preview-audio-wrap">
               <Headphones size={34} />
               <b>{asset.title}</b>
               <small>{asset.fileName}</small>
-              <audio src={asset.previewUrl} controls autoPlay className="digital-preview-audio" />
+              <audio src={asset.previewUrl} controls autoPlay preload="metadata" className="digital-preview-audio" />
             </div>
           )}
           {(asset.kind === 'ebook' || asset.kind === 'document') && (
@@ -128,66 +135,84 @@ export function CustomerDigitalDownloadsBlock({
   defaultEmail,
   digitalDownloads,
   digitalAccessToken,
+  autoEmailSent,
+  autoEmailedTo,
+  autoAttachedCount,
+  autoEmailError,
+  emailServiceConfigured,
+  onEmailSent,
   onToast,
   compact = false,
 }: {
-  orderId: string;
+  orderId?: string;
   orderNumber: string;
   defaultEmail?: string;
   digitalDownloads: OrderDigitalProductBundle[];
   digitalAccessToken?: string;
+  autoEmailSent?: boolean;
+  autoEmailedTo?: string;
+  autoAttachedCount?: number;
+  autoEmailError?: string;
+  emailServiceConfigured?: boolean;
+  onEmailSent?: (info: { recipient: string; attachedCount: number; sentAt: string }) => void;
   onToast?: (message: string) => void;
   compact?: boolean;
 }) {
-  const [recipientEmail, setRecipientEmail] = useState(defaultEmail || '');
-  const [sending, setSending] = useState(false);
-  const [copyFeedback, setCopyFeedback] = useState<{ type: 'ok' | 'warn' | 'err'; text: string } | null>(null);
   const [previewTarget, setPreviewTarget] = useState<{ asset: OrderDigitalAssetLink; productName: string } | null>(null);
-
-  useEffect(() => {
-    if (!recipientEmail && defaultEmail) {
-      setRecipientEmail(defaultEmail);
-    }
-  }, [defaultEmail, recipientEmail]);
+  const [sendingCopy, setSendingCopy] = useState(false);
+  const [sendError, setSendError] = useState('');
+  const [manualSentInfo, setManualSentInfo] = useState<{ recipient: string; attachedCount: number } | null>(null);
 
   if (!Array.isArray(digitalDownloads) || digitalDownloads.length === 0) return null;
 
-  async function handleSendExtraCopy(e: FormEvent) {
-    e.preventDefault();
-    const targetEmail = recipientEmail.trim().toLowerCase();
-    if (!isValidRecipientEmail(targetEmail)) {
-      setCopyFeedback({ type: 'err', text: 'Enter a valid email address to send your digital copy.' });
-      return;
-    }
-    setSending(true);
-    setCopyFeedback(null);
+  const lockedOrderEmail = String(autoEmailedTo || defaultEmail || '').trim();
+  const isEmailConfirmedSent = Boolean(autoEmailSent || manualSentInfo);
+  const confirmedRecipient = manualSentInfo?.recipient || lockedOrderEmail;
+  const confirmedAttachedCount =
+    manualSentInfo !== null ? manualSentInfo.attachedCount : autoAttachedCount;
+  const notConfigured =
+    emailServiceConfigured === false ||
+    String(autoEmailError || '').toLowerCase().includes('not configured');
+
+  async function handleManualSendCopy() {
+    if (!orderId || !lockedOrderEmail || sendingCopy) return;
+    setSendingCopy(true);
+    setSendError('');
     try {
-      const res = await api.post(`/api/customer/orders/${encodeURIComponent(orderId)}/send-digital-copy`, {
-        recipientEmail: targetEmail,
-        ...(digitalAccessToken ? { token: digitalAccessToken } : {}),
-      });
-      if (res.data?.sent) {
-        const msg = res.data?.message || `Download links sent to ${targetEmail}.`;
-        setCopyFeedback({ type: 'ok', text: msg });
-        onToast?.(msg);
+      const r = await api.post(
+        `/api/customer/orders/${encodeURIComponent(orderId)}/send-digital-copy`,
+        digitalAccessToken ? { token: digitalAccessToken } : {}
+      );
+      if (r.data?.sent) {
+        const recipient = String(r.data.recipient || lockedOrderEmail);
+        const attachedCount = Number(r.data.attachedCount || 0);
+        const sentAt = String(r.data.sentAt || new Date().toISOString());
+        setManualSentInfo({ recipient, attachedCount });
+        onEmailSent?.({ recipient, attachedCount, sentAt });
+        onToast?.(
+          String(
+            r.data.message ||
+              `Exact digital product sent to your order email ${recipient}.`
+          )
+        );
       } else {
-        setCopyFeedback({
-          type: 'warn',
-          text: res.data?.message || 'Email delivery unavailable right now — use the direct download buttons above.',
-        });
+        const fallbackMsg = String(
+          r.data?.message ||
+            'Could not send your email copy right now. Your direct downloads above remain active.'
+        );
+        setSendError(fallbackMsg);
+        onToast?.(fallbackMsg);
       }
     } catch (err: unknown) {
-      const axiosMsg =
-        err && typeof err === 'object' && 'response' in err
-          ? (err as { response?: { data?: { message?: string; error?: string } } }).response?.data?.message ||
-            (err as { response?: { data?: { error?: string } } }).response?.data?.error
-          : undefined;
-      setCopyFeedback({
-        type: 'err',
-        text: axiosMsg || 'Could not email digital copy. Please verify the address and try again.',
-      });
+      const maybeResp = (err as { response?: { data?: { error?: string; message?: string } } })?.response?.data;
+      const msg =
+        maybeResp?.error ||
+        maybeResp?.message ||
+        (err instanceof Error ? err.message : '') ||
+        'Could not send your email copy right now. Your direct downloads above remain active.';
+      setSendError(msg);
     } finally {
-      setSending(false);
+      setSendingCopy(false);
     }
   }
 
@@ -202,6 +227,63 @@ export function CustomerDigitalDownloadsBlock({
           <CheckCircle2 size={15} /> Unlocked
         </span>
       </div>
+
+      {lockedOrderEmail && (
+        isEmailConfirmedSent ? (
+          <div className="digital-inline-notice success" role="status">
+            <CheckCircle2 size={15} aria-hidden="true" />{' '}
+            <span>
+              Exact digital product sent to your order email <b>{confirmedRecipient}</b>
+              {typeof confirmedAttachedCount === 'number' && confirmedAttachedCount > 0
+                ? ` (${confirmedAttachedCount} file${confirmedAttachedCount === 1 ? '' : 's'} attached + backup download links).`
+                : ' (with instant download links).'}
+            </span>
+          </div>
+        ) : (
+          <div className="digital-manual-fallback" role="status">
+            <div className="digital-manual-fallback-copy">
+              <Mail size={16} aria-hidden="true" />
+              <div>
+                <b>
+                  {notConfigured
+                    ? 'Automatic email is unavailable — direct access ready'
+                    : 'Automatic email not confirmed yet — send copy manually'}
+                </b>
+                <small>
+                  {notConfigured
+                    ? 'Marketplace email sending is not configured yet. Once enabled, click below to email your attached file(s) to your order email.'
+                    : autoEmailError
+                      ? `${autoEmailError} Click below to resend your attached copy to your locked order email.`
+                      : 'We try to send your exact attached file(s) automatically after payment. If it did not arrive, use the manual button below.'}
+                </small>
+              </div>
+            </div>
+
+            {orderId && (
+              <div className="digital-manual-fallback-row">
+                <span className="digital-manual-fallback-email" title="Locked to your order email">
+                  {lockedOrderEmail}
+                </span>
+                <button
+                  type="button"
+                  className="secondary-btn digital-action-btn"
+                  onClick={handleManualSendCopy}
+                  disabled={sendingCopy}
+                >
+                  <Send size={14} aria-hidden="true" />{' '}
+                  {sendingCopy ? 'Sending...' : 'Send copy to email'}
+                </button>
+              </div>
+            )}
+
+            {sendError && (
+              <div className="digital-inline-notice error" role="alert">
+                <span>{sendError}</span>
+              </div>
+            )}
+          </div>
+        )
+      )}
 
       <div className="digital-bundle-list">
         {digitalDownloads.map((bundle) => (
@@ -269,34 +351,6 @@ export function CustomerDigitalDownloadsBlock({
         ))}
       </div>
 
-      <form className="digital-send-copy-form" onSubmit={handleSendExtraCopy}>
-        <div className="digital-send-copy-head">
-          <Mail size={15} />
-          <div>
-            <b>Send an extra copy to your email</b>
-            <small>Email instant download links to your inbox, secondary address, or team recipient.</small>
-          </div>
-        </div>
-        <div className="digital-send-copy-controls">
-          <input
-            type="email"
-            required
-            aria-label={`Email address to receive extra digital copy for ${orderNumber}`}
-            value={recipientEmail}
-            onChange={(e) => setRecipientEmail(e.target.value)}
-            placeholder="customer@example.com"
-          />
-          <button type="submit" className="secondary-btn" disabled={sending}>
-            {sending ? <Loader2 size={15} className="spin" /> : <Send size={15} />}
-            <span>{sending ? 'Sending...' : 'Send copy to email'}</span>
-          </button>
-        </div>
-        {copyFeedback && (
-          <div className={`digital-inline-notice ${copyFeedback.type === 'err' ? 'error' : 'success'}`} role="status">
-            {copyFeedback.text}
-          </div>
-        )}
-      </form>
 
       <DigitalAssetPreviewModal
         asset={previewTarget?.asset || null}
@@ -311,6 +365,7 @@ export function DigitalPurchaseSuccessModal({
   payload,
   onClose,
   onOpenLibrary,
+  onEmailSent,
   onToast,
 }: {
   payload: {
@@ -319,9 +374,15 @@ export function DigitalPurchaseSuccessModal({
     email?: string;
     digitalDownloads: OrderDigitalProductBundle[];
     digitalAccessToken?: string;
+    autoEmailSent?: boolean;
+    autoEmailedTo?: string;
+    autoAttachedCount?: number;
+    autoEmailError?: string;
+    emailServiceConfigured?: boolean;
   } | null;
   onClose: () => void;
   onOpenLibrary?: () => void;
+  onEmailSent?: (info: { recipient: string; attachedCount: number; sentAt: string }) => void;
   onToast?: (message: string) => void;
 }) {
   if (!payload || !payload.digitalDownloads?.length) return null;
@@ -344,15 +405,21 @@ export function DigitalPurchaseSuccessModal({
         </div>
 
         <p className="digital-modal-lead">
-          Order <b>{payload.orderNumber}</b> is paid. Download your files directly below, stream course lessons, or send an extra backup copy to your email.
+          Order <b>{payload.orderNumber}</b> is paid. Download your files directly below, stream course lessons, and check your order email for your digital copy.
         </p>
 
         <CustomerDigitalDownloadsBlock
           orderId={payload.orderId}
           orderNumber={payload.orderNumber}
-          defaultEmail={payload.email}
+          defaultEmail={payload.autoEmailedTo || payload.email}
           digitalDownloads={payload.digitalDownloads}
           digitalAccessToken={payload.digitalAccessToken}
+          autoEmailSent={payload.autoEmailSent}
+          autoEmailedTo={payload.autoEmailedTo}
+          autoAttachedCount={payload.autoAttachedCount}
+          autoEmailError={payload.autoEmailError}
+          emailServiceConfigured={payload.emailServiceConfigured}
+          onEmailSent={onEmailSent}
           onToast={onToast}
           compact
         />

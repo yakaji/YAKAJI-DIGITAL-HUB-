@@ -54,4 +54,12 @@ test('SendGrid email activity settings default to all active and honor per-trigg
   assert.equal(isEmailActivityEnabled(customized, 'order_status_update'), false);
   assert.equal(isEmailActivityEnabled(customized, 'password_reset'), true);
   assert.equal(isEmailActivityEnabled(customized, 'admin_test_email'), true);
+  assert.equal(isEmailActivityEnabled(customized, 'digital_delivery_auto'), true);
+  assert.equal(isEmailActivityEnabled(customized, 'digital_delivery_copy'), true);
+
+  const pausedPayments = normalizeEmailActivitySettings({
+    paymentConfirmedEmails: false,
+  });
+  assert.equal(isEmailActivityEnabled(pausedPayments, 'digital_delivery_auto'), false);
+  assert.equal(isEmailActivityEnabled(pausedPayments, 'digital_delivery_copy'), true);
 });
